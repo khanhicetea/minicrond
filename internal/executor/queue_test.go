@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -306,6 +307,11 @@ func TestResumedBacklogIsRateBoundedAndExpiresStaleItems(t *testing.T) {
 			t.Fatalf("queue: %s, %v", r.Status, err)
 		}
 		ids = append(ids, r.ID)
+	}
+	// Only a backlog found at start is paced (ADR-25): recover it as a daemon
+	// start does, while the blocker still holds the slot.
+	if err := s.ResumeQueue(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 	var starts []time.Time
 	for _, id := range ids {
@@ -690,5 +696,106 @@ func TestShutdownBeforeDequeueKeepsItemQueued(t *testing.T) {
 	}
 	if stats, _ := st.QueueStats(t.Context()); stats.Depth != 1 {
 		t.Fatalf("queue depth = %d", stats.Depth)
+	}
+}
+
+// Runs queued since the daemon started are not paced at drain_rate: with the
+// default 5/s, a rate below the arrival rate would keep the queue from ever
+// emptying while slots sit free (ADR-25).
+func TestLiveQueueDrainsAtCapacityNotDrainRate(t *testing.T) {
+	_, st, s := resilienceService(t, Options{MaxConcurrentRuns: 2})
+	blocker, bh := putJob(t, st, parallelJob("blocker", "sleep 0.3"))
+	a, ah := putJob(t, st, parallelJob("a", "true"))
+	for range 2 {
+		if _, err := s.Trigger(t.Context(), blocker, bh, "manual", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ids []string
+	for range 15 {
+		r, err := s.Trigger(t.Context(), a, ah, "manual", nil)
+		if err != nil || r.Status != "queued" {
+			t.Fatalf("queue: %s, %v", r.Status, err)
+		}
+		ids = append(ids, r.ID)
+	}
+	var starts []time.Time
+	for _, id := range ids {
+		got := waitTerminal(t, st, id, 15*time.Second)
+		if got.Status != "succeeded" || got.StartedAt == nil {
+			t.Fatalf("run %s = %+v", id, got)
+		}
+		starts = append(starts, *got.StartedAt)
+	}
+	// At 5 starts/second the 15 runs would spread over 2.8 s.
+	if spread := slices.MaxFunc(starts, time.Time.Compare).Sub(slices.MinFunc(starts, time.Time.Compare)); spread > 1500*time.Millisecond {
+		t.Fatalf("15 live queued runs took %v to start; they must not be paced at drain_rate", spread)
+	}
+	if d := s.Diagnostics(t.Context()); d.Queue.Depth != 0 {
+		t.Fatalf("queue depth after drain = %d", d.Queue.Depth)
+	}
+}
+
+// A database outage with a run still queued must not stop execution: with a
+// free slot, a scheduled job and a worker start at once and their history is
+// deferred, instead of waiting behind an enqueue that cannot succeed (ADR-25).
+func TestQueuedRunDoesNotBlockExecutionDuringOutage(t *testing.T) {
+	dir, st, s := resilienceService(t, Options{MaxConcurrentRuns: 2})
+	blocker, bh := putJob(t, st, parallelJob("blocker", "sleep 0.5"))
+	a, ah := putJob(t, st, parallelJob("a", "true"))
+	marker := filepath.Join(t.TempDir(), "ran")
+	b, bhash := putJob(t, st, parallelJob("b", "touch "+marker))
+	w, wh := putJob(t, st, model.Definition{Name: "w", Kind: model.KindWorker, Command: "sleep 30", Shell: "/bin/sh", SuccessCodes: []int{0}})
+	for range 2 {
+		if _, err := s.Trigger(t.Context(), blocker, bh, "manual", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queued, err := s.Trigger(t.Context(), a, ah, "manual", nil)
+	if err != nil || queued.Status != "queued" {
+		t.Fatalf("queue: %s, %v", queued.Status, err)
+	}
+	saboteur, err := sqlite.Open(filepath.Join(dir, "minicrond.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer saboteur.Close()
+	if _, err := saboteur.Exec(`BEGIN EXCLUSIVE`); err != nil {
+		t.Fatal(err)
+	}
+	// The blockers end; their terminal writes fail and mark storage degraded.
+	eventually(t, 20*time.Second, "blockers never ended", func() bool { return len(s.capacity) == 0 && s.StorageDegraded() })
+
+	at := time.Now().UTC().Truncate(time.Second)
+	begin := time.Now()
+	run, err := s.Trigger(t.Context(), b, bhash, "schedule", &at)
+	if err != nil || run.Status != "pending" {
+		t.Fatalf("scheduled trigger during the outage = %s, %v; want a started run", run.Status, err)
+	}
+	worker, err := s.Trigger(t.Context(), w, wh, "startup", nil)
+	if err != nil {
+		t.Fatalf("worker start during the outage: %v", err)
+	}
+	if took := time.Since(begin); took > 2*time.Second {
+		t.Fatalf("starts waited %s for the locked database", took)
+	}
+	waitDone(t, s, run.ID)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("scheduled job did not run during the outage: %v", err)
+	}
+	if got := runStatus(t, st, queued.ID); got.Status != "queued" {
+		t.Fatalf("queued run during the outage = %s", got.Status)
+	}
+	if _, err := saboteur.Exec(`COMMIT`); err != nil {
+		t.Fatal(err)
+	}
+	// After recovery the queued run drains and the deferred history lands.
+	eventually(t, 60*time.Second, "queue and history never recovered", func() bool {
+		q, errQ := st.Run(t.Context(), queued.ID)
+		r, errR := st.Run(t.Context(), run.ID)
+		return errQ == nil && errR == nil && q.Status == "succeeded" && r.Status == "succeeded"
+	})
+	if err := s.Stop(worker.ID); err != nil {
+		t.Fatal(err)
 	}
 }

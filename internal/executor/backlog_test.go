@@ -222,7 +222,9 @@ func TestSustainedFailuresWithDegradedMetadataStayBounded(t *testing.T) {
 		switch {
 		case err == nil:
 			accepted++
-		case errors.Is(err, ErrQueueFull):
+		case errors.Is(err, ErrQueueFull), errors.Is(err, ErrQueueUnavailable):
+			// While history is waiting on failing storage the queue refuses
+			// without trying the database (ADR-25).
 			rejected++
 		default:
 			t.Fatal(err)

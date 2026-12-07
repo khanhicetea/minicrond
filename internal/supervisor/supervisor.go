@@ -44,7 +44,11 @@ type Supervisor struct {
 	workerDone    map[string]chan struct{}
 	workerDefs    map[string]model.Definition
 	retiring      map[string]bool // committed to leaving the loop; reload must replace it
-	loops         sync.WaitGroup
+	// settled holds the definition of each worker whose loop ended on its own
+	// (operator stop, restart policy, exhaustion). Reconcile leaves such a
+	// worker down until its definition changes; Reload and Start clear it.
+	settled map[string]model.Definition
+	loops   sync.WaitGroup
 }
 
 // workerExecutor is the process lifecycle surface used by supervision.
@@ -86,6 +90,7 @@ func New(st *store.Store, ex *executor.Service, onExhausted ...func(model.Defini
 		workerDone:    make(map[string]chan struct{}),
 		workerDefs:    make(map[string]model.Definition),
 		retiring:      make(map[string]bool),
+		settled:       make(map[string]model.Definition),
 	}
 }
 
@@ -98,6 +103,7 @@ func (s *Supervisor) startLocked(d model.Definition) workerLoop {
 	s.workerDone[d.Name] = make(chan struct{})
 	s.workerDefs[d.Name] = d
 	delete(s.retiring, d.Name)
+	delete(s.settled, d.Name)
 	return workerLoop{ctx: ctx, def: d}
 }
 
@@ -171,7 +177,91 @@ func (s *Supervisor) Reload(defs []model.Definition) error {
 		return executor.ErrShutdown
 	}
 	clear(s.holds)
+	clear(s.settled)
 	for _, d := range desired {
+		s.launch(s.startLocked(d))
+	}
+	return nil
+}
+
+// Reconcile applies a registry change (an API or UI edit, an import) without
+// the operator reset a reload performs. Workers whose definition is unchanged
+// are left exactly as they are: running ones keep running, and one that was
+// stopped by an operator, finished under its restart policy or exhausted its
+// restart budget stays down. Only new and changed workers are started (which
+// lifts their own hold and exhaustion), and removed or disabled ones stopped.
+func (s *Supervisor) Reconcile(defs []model.Definition) error {
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	enabled := make(map[string]model.Definition) // every enabled worker
+	desired := make(map[string]model.Definition) // those to start if not running
+	for _, d := range defs {
+		if d.Kind == model.KindWorker && d.IsEnabled() {
+			enabled[d.Name] = d
+			if d.DoesAutostart() {
+				desired[d.Name] = d
+			}
+		}
+	}
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return executor.ErrShutdown
+	}
+	if s.ctx == nil {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
+	}
+	var waits []<-chan struct{}
+	for name, cancel := range s.workerCancels {
+		// A manually started worker without autostart is kept as well.
+		if want, ok := enabled[name]; ok && sameDefinition(s.workerDefs[name], want) {
+			delete(desired, name)
+			continue
+		}
+		cancel()
+		if done := s.workerDone[name]; done != nil {
+			waits = append(waits, done)
+		}
+	}
+	s.mu.Unlock()
+	for _, done := range waits {
+		select {
+		case <-done:
+		case <-s.stopped:
+			return executor.ErrShutdown
+		}
+	}
+	s.mu.Lock()
+	for name := range s.settled {
+		if _, ok := enabled[name]; !ok {
+			delete(s.settled, name)
+			delete(s.holds, name)
+		}
+	}
+	var start []model.Definition
+	for _, d := range desired {
+		if prev, ok := s.settled[d.Name]; ok && sameDefinition(prev, d) {
+			continue
+		}
+		start = append(start, d)
+	}
+	s.mu.Unlock()
+	for _, d := range start {
+		if err := s.resetExhaustion(d.Name); err != nil {
+			if errors.Is(err, executor.ErrShutdown) {
+				return err
+			}
+			// ADR-16: a database that cannot clear stored exhaustion must not
+			// keep a worker from starting.
+			slog.Error("supervisor: clearing stored worker exhaustion failed; starting the worker anyway", "worker", d.Name, "error", err)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return executor.ErrShutdown
+	}
+	for _, d := range start {
 		s.launch(s.startLocked(d))
 	}
 	return nil
@@ -190,6 +280,9 @@ func (s *Supervisor) loop(ctx context.Context, d model.Definition) {
 			s.exec.TakeOutcome(id)
 		}
 		s.mu.Lock()
+		if ctx.Err() == nil {
+			s.settled[d.Name] = d // ended on its own, not replaced or shut down
+		}
 		delete(s.active, d.Name)
 		delete(s.workerCancels, d.Name)
 		delete(s.workerDefs, d.Name)

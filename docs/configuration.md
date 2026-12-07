@@ -36,7 +36,7 @@ max_items = 100                # total queued runs (1..10000)
 max_per_job = 25               # queued runs per definition (1..max_items)
 max_bytes = 256                # ceiling on accounted queue payload, KiB (1..65536); ~250 B per item
 max_age = 900                  # seconds a run may wait before it expires (1..604800)
-drain_rate = 5                 # queued runs started per second at most (1..1000)
+drain_rate = 5                 # after a restart: queued runs started per second at most (1..1000)
 max_pending_retries = 500      # retries waiting for retry_delay (1..100000)
 
 [storage]
@@ -141,8 +141,9 @@ and `max_concurrent_runs` are unitless.
 - `[queue]` — the bounded durable execution queue ([ADR-9](adr/0009-durable-execution-queue.md)).
   A queued trigger is a run with status `queued`, persisted before the trigger is
   acknowledged and started later, oldest first with round-robin fairness across
-  definitions, at most `drain_rate` per second and only into a free
-  `max_concurrent_runs` slot. A run that waits longer than `max_age` becomes
+  definitions, only into a free `max_concurrent_runs` slot. The backlog found at
+  a restart is also limited to `drain_rate` starts per second; runs queued while
+  the daemon is up are not paced ([ADR-25](adr/0025-queue-liveness.md)). A run that waits longer than `max_age` becomes
   `skipped` with end reason `queue_expired`. When `max_items`, `max_per_job` or
   `max_bytes` is reached a manual trigger is refused (HTTP 429 `queue_full`) and a
   scheduled/retry trigger is recorded `skipped` / `queue_full`. Items survive a

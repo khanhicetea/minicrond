@@ -260,8 +260,10 @@ Design and limits: [ADR-9](adr/0009-durable-execution-queue.md); settings: the
 `[queue]` section of [configuration](configuration.md). A job trigger
 (`schedule`, `manual`, `retry`) that finds `scheduler.max_concurrent_runs` full
 is persisted as a run with status `queued` and started later, oldest first with
-round-robin fairness across definitions, at most `queue.drain_rate` per second.
-Workers and `[[init]]` jobs are never queued.
+round-robin fairness across definitions, as slots free up. Only the backlog
+found at a restart is paced at `queue.drain_rate` per second
+([ADR-25](adr/0025-queue-liveness.md)). Workers and `[[init]]` jobs are never
+queued.
 
 - **Outcomes you can see.** `queued` (waiting), then the usual run lifecycle with
   `started_at - queued_at` as the wait; or a terminal `skipped` run whose
@@ -275,10 +277,20 @@ Workers and `[[init]]` jobs are never queued.
   is terminal or the wait `timeout` ends (then `202` with the current run).
 - **Restart.** Queued runs survive a restart; `pending`/`running` runs are marked
   `interrupted` as before and never re-queued, so a command that may have started
-  is not replayed. A backlog drains at `drain_rate` into free slots and expires
+  is not replayed. The backlog found at startup drains at `drain_rate` into free
+  slots (runs queued after the start are not counted against it) and expires
   after `max_age`, so a long outage ends with expired records, not a start storm.
   There is no exactly-once guarantee. The current definition is used when an item
   is taken (an edit applies; the run records the revision that actually ran).
+- **Database outage.** The queue needs the metadata database. While it is
+  failing (`diagnostics.run_history` shows degraded storage), triggers do not
+  wait behind queued runs: a scheduled or manual trigger without an idempotency
+  key takes a free slot directly and its history is deferred, as ADR-16
+  describes. With every slot busy and history already waiting it is refused at
+  once (`queue_unavailable` for a manual trigger, an error log for a scheduled
+  one, both counted in the queue's `unavailable` counter; no run row). Runs queued before the outage stay
+  queued and start, or expire, once the database is back, so during an outage a
+  newer trigger can run before an older queued one.
 - **Retries.** Failed runs wait for `retry_delay` in one in-memory scheduler,
   capped by `queue.max_pending_retries`; they are still lost on restart. Beyond
   the cap a retry is dropped with evidence: an error log, the `dropped` counter
@@ -418,7 +430,9 @@ minicrond as a container's process manager:
   stays down (with an alert). Revive it with `minicrond start <name>`
   (config-owned workers accept start/stop/restart; only edits are refused) or a
   reload (`docker kill -s HUP <container>`), which leaves healthy workers
-  running. To never give up on a container's main service, set
+  running. Saving, importing or deleting another definition (API, UI, alert
+  channels) does not revive it and does not restart a worker you stopped or one
+  that finished under `restart = "never"`; editing the worker itself does. To never give up on a container's main service, set
   `restart_backoff_max` (for example `300`): the worker then keeps restarting
   with exponential backoff instead of retiring.
 - **Time zones.** The binary embeds the IANA time zone database, so

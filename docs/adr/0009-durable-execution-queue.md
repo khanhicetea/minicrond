@@ -78,7 +78,10 @@ The drain goroutine exists once per daemon and is **armed only while the queue i
 non-empty**: it wakes on enqueue, on a capacity slot being released, and on a timer
 for the next expiry or the next rate-limit slot. It never polls. It starts at most
 `drain_rate` items per second and only when a capacity slot is free, so a backlog
-after downtime cannot create an execution storm.
+after downtime cannot create an execution storm. *Amended by
+[ADR-25](0025-queue-liveness.md): only the backlog found at startup is paced;
+items queued while the daemon is up start as slots free up, and the queue is
+bypassed while the metadata database is failing.*
 
 An item whose `expires_us` has passed is not started: in one transaction its run
 becomes terminal `skipped` with end reason `queue_expired` and its queue row is

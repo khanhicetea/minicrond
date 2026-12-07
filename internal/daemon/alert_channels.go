@@ -48,7 +48,7 @@ func (d *Daemon) DeleteAlertChannel(ctx context.Context, name string, removeRefe
 	if err := d.reloadAlertChannels(postCtx); err != nil {
 		return err
 	}
-	return d.reconcile(postCtx)
+	return d.reconcile(postCtx, false)
 }
 
 // Post-commit reload is independent of request cancellation. Failure is reported

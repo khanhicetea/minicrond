@@ -674,7 +674,7 @@ func (d *Daemon) Reload(ctx context.Context) error {
 	d.logs.SetGroupSync(time.Duration(cfg.Logs.SyncInterval)*time.Millisecond, int64(cfg.Logs.SyncMaxDirty)<<10)
 	d.applyDiskPolicy(cfg.Logs)
 	d.requestDiskCheck()
-	return d.reconcile(ctx)
+	return d.reconcile(ctx, true)
 }
 
 func validateAlertReferences(defs []model.Definition, channels []model.AlertChannel) error {
@@ -702,7 +702,7 @@ func (d *Daemon) Reconcile(ctx context.Context) error {
 	if _, err := d.readyConfig(); err != nil {
 		return err
 	}
-	return d.reconcile(ctx)
+	return d.reconcile(ctx, false)
 }
 
 // readyConfig reports the current settings of a running daemon. Components
@@ -718,7 +718,11 @@ func (d *Daemon) readyConfig() (*config.Config, error) {
 
 // reconcile is called with reloadMu held and d.mu released: stopping loops
 // waits for runs whose completion callbacks must not block on daemon locks.
-func (d *Daemon) reconcile(ctx context.Context) error {
+//
+// reload is set for a daemon reload (SIGHUP, POST /daemon/reload): it also
+// lifts operator holds and revives exhausted and finished workers. A registry
+// edit leaves workers whose definition did not change alone.
+func (d *Daemon) reconcile(ctx context.Context, reload bool) error {
 	defs, err := d.store.Definitions(ctx)
 	if err != nil {
 		return err
@@ -726,10 +730,10 @@ func (d *Daemon) reconcile(ctx context.Context) error {
 	if err := d.sched.Reload(ctx, defs); err != nil {
 		return err
 	}
-	if err := d.super.Reload(defs); err != nil {
-		return err
+	if reload {
+		return d.super.Reload(defs)
 	}
-	return nil
+	return d.super.Reconcile(defs)
 }
 func (d *Daemon) retentionLoop(ctx context.Context) {
 	d.sweepRetention(ctx)

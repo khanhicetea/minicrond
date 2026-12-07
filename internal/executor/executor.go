@@ -287,14 +287,28 @@ func (s *Service) trigger(ctx context.Context, d model.Definition, hash, trigger
 		return s.recordSkipped(ctx, d, hash, trigger, scheduled, idem, attempt, parent, "overlap_skip")
 	}
 	if d.Kind == model.KindJob {
+		// The queue needs the database. While metadata storage is failing a
+		// trigger that needs no durable admission takes a free slot directly
+		// and its history is deferred (ADR-16, ADR-25): queued items cannot be
+		// started anyway, so waiting behind them would stop every job.
+		degraded := s.health.down.Load() && (idem == nil || idem.Key == "")
 		// Newer work never overtakes queued work: while the queue is
 		// non-empty a queueable trigger joins it even if a slot is free.
-		if s.queueable(trigger) && s.queue.depth.Load() > 0 {
+		if s.queueable(trigger) && s.queue.depth.Load() > 0 && !degraded {
 			return s.enqueue(ctx, d, hash, trigger, scheduled, idem, attempt, parent)
 		}
 		select {
 		case s.capacity <- struct{}{}:
 		default:
+			// With history already waiting the enqueue is not tried at all,
+			// like admitRow; otherwise it is the probe that notices recovery.
+			if s.queueable(trigger) && degraded && s.historyPending() {
+				s.queue.unavailable.Add(1)
+				if trigger == "retry" {
+					return model.Run{}, false, errCapacity
+				}
+				return model.Run{}, false, fmt.Errorf("%w: metadata storage is failing", ErrQueueUnavailable)
+			}
 			if s.queueable(trigger) {
 				return s.enqueue(ctx, d, hash, trigger, scheduled, idem, attempt, parent)
 			}

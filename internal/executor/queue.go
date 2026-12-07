@@ -27,7 +27,9 @@ type QueueOptions struct {
 	MaxItems, MaxPerJob int
 	MaxBytes            int64
 	MaxAge              time.Duration
-	// DrainRate is the most queued runs started per second.
+	// DrainRate is the most queued runs started per second while the backlog a
+	// restart found is draining (ADR-25). Runs queued since the start are not
+	// paced: they start as capacity frees up.
 	DrainRate int
 	// MaxPendingRetries caps retries waiting for their delay.
 	MaxPendingRetries int
@@ -70,6 +72,11 @@ type queueState struct {
 	depth   atomic.Int64
 	wake    chan struct{}
 	started bool // guarded by Service.mu
+	// backlog is how many more items leave the queue paced at DrainRate: the
+	// number ResumeQueue found after a restart (ADR-25). Zero in normal
+	// operation, where a rate below the arrival rate would keep the queue
+	// from ever emptying while slots sit free.
+	backlog atomic.Int64
 	// Loop-owned.
 	served    map[int64]uint64 // definition -> tick of its last service
 	tick      uint64
@@ -113,12 +120,17 @@ func (s *Service) enqueue(ctx context.Context, d model.Definition, hash, trigger
 	if idem != nil && idem.Key != "" {
 		key = &store.Idempotency{Principal: idem.Principal, Operation: idem.Operation, Key: idem.Key, RequestHash: idem.RequestHash}
 	}
-	replay, err := s.store.EnqueueRun(ctx, r, key, s.queueLimits(), d.OnOverlap == "skip")
+	// The caller holds the admission lock: a stalled database must not hold up
+	// every other trigger and worker start behind this write (ADR-25).
+	wctx, cancel := context.WithTimeout(ctx, createRunTimeout)
+	replay, err := s.store.EnqueueRun(wctx, r, key, s.queueLimits(), d.OnOverlap == "skip")
+	cancel()
 	switch {
 	case err == nil && replay != "":
 		existing, err := s.store.Run(ctx, replay)
 		return existing, true, err
 	case err == nil:
+		s.storageRecovered()
 		s.queue.depth.Add(1)
 		if !s.startLoop(&s.queue.started, s.queueLoop) {
 			// Shutting down: the item is durable and drains after restart.
@@ -148,6 +160,10 @@ func (s *Service) enqueue(ctx context.Context, d model.Definition, hash, trigger
 			return existing, true, nil
 		}
 	}
+	// Later triggers skip the queue while storage is failing (see trigger).
+	if storageUnavailable(ctx, err) {
+		s.storageFailed(err)
+	}
 	s.queue.unavailable.Add(1)
 	if trigger == "retry" {
 		return model.Run{}, false, errCapacity
@@ -167,6 +183,7 @@ func (s *Service) ResumeQueue(ctx context.Context) error {
 		return fmt.Errorf("read execution queue: %w", err)
 	}
 	s.queue.depth.Store(int64(st.Depth))
+	s.queue.backlog.Store(int64(st.Depth))
 	if st.Depth > 0 {
 		slog.Info("execution queue recovered", "queued", st.Depth, "bytes", st.Bytes)
 		if s.startLoop(&s.queue.started, s.queueLoop) {
@@ -182,6 +199,15 @@ const (
 	queueBackoffMin  = time.Second
 	queueBackoffMax  = 30 * time.Second
 )
+
+// left records that n items left the queue (started, dropped or expired).
+// Only the drain loop calls it.
+func (q *queueState) left(n int64) {
+	q.depth.Add(-n)
+	if q.backlog.Load() > 0 && q.backlog.Add(-n) < 0 {
+		q.backlog.Store(0)
+	}
+}
 
 // queueLoop is the single drain goroutine. It sleeps with no timer while the
 // queue is empty and otherwise wakes on enqueue, on a freed capacity slot, or at
@@ -233,7 +259,7 @@ func (s *Service) drainStep() (time.Duration, error) {
 		return 0, fmt.Errorf("expire queued runs: %w", err)
 	}
 	if n := len(ids); n > 0 {
-		s.queue.depth.Add(int64(-n))
+		s.queue.left(int64(n))
 		s.queue.expired.Add(int64(n))
 		slog.Warn("queued runs expired before capacity freed up", "count", n, "max_age", s.queueOpt.MaxAge)
 		if n == queueExpireBatch {
@@ -243,7 +269,10 @@ func (s *Service) drainStep() (time.Duration, error) {
 	if s.queue.depth.Load() <= 0 {
 		return -1, nil
 	}
-	if wait := time.Until(s.queue.nextStart); wait > 0 {
+	// Only a backlog recovered at start is paced: it must not start as a
+	// storm. Live items are bounded by the capacity gate alone (ADR-25).
+	paced := s.queue.backlog.Load() > 0
+	if wait := time.Until(s.queue.nextStart); paced && wait > 0 {
 		return s.untilExpiry(ctx, wait)
 	}
 	select {
@@ -283,6 +312,7 @@ func (s *Service) drainStep() (time.Duration, error) {
 			return 0, err
 		}
 		s.queue.depth.Store(int64(st.Depth))
+		s.queue.backlog.Store(min(s.queue.backlog.Load(), int64(st.Depth)))
 		return 0, nil
 	}
 	s.queue.tick++
@@ -291,14 +321,16 @@ func (s *Service) drainStep() (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	s.queue.depth.Add(-1)
+	s.queue.left(1)
 	if len(s.queue.served) > 4096 {
 		clear(s.queue.served)
 	}
 	if started {
 		consumedSlot = true
 		failedStart, failedDef = failed, def
-		s.queue.nextStart = time.Now().Add(time.Second / time.Duration(s.queueOpt.DrainRate))
+		if paced {
+			s.queue.nextStart = time.Now().Add(time.Second / time.Duration(s.queueOpt.DrainRate))
+		}
 	}
 	return 0, nil
 }

@@ -121,7 +121,11 @@ func (l *LogDB) PruneOldest(ctx context.Context, wantBytes int64, protect func(r
 			if err != nil {
 				return err
 			}
-			batch.Chunks, gone, err = scanDeleted(rows)
+			var touched []any
+			if batch.Chunks, gone, touched, err = scanDeleted(rows); err != nil {
+				return err
+			}
+			batch.Runs, err = deleteEmptied(ctx, tx, touched)
 			return err
 		})
 		if err != nil {
@@ -131,15 +135,9 @@ func (l *LogDB) PruneOldest(ctx context.Context, wantBytes int64, protect func(r
 		cursorUS, cursorRow = nextUS, nextRow
 		res.Chunks += batch.Chunks
 		res.Bytes += batch.Bytes
+		res.Runs += batch.Runs
 		if scanned == 0 {
 			break
-		}
-	}
-	if res.Chunks > 0 {
-		runs, err := l.deleteEmptyRuns(ctx)
-		res.Runs = runs
-		if err != nil {
-			return res, err
 		}
 	}
 	return res, nil
