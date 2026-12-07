@@ -52,14 +52,18 @@ func TestStaleScheduleStateUsesNewestScheduledRun(t *testing.T) {
 			if r.ScheduledFor == nil || !r.ScheduledFor.Equal(anchor.Add(180*time.Minute)) {
 				t.Fatalf("missed run scheduled_for = %v, want %v", r.ScheduledFor, anchor.Add(180*time.Minute))
 			}
+			// The state is written after the missed row is committed, so it
+			// can trail the row for a moment.
 			_, last, _, _, err := st.ScheduleState(t.Context(), d.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !last.Equal(anchor.Add(180 * time.Minute)) {
+			if last.Equal(anchor.Add(180 * time.Minute)) {
+				return
+			}
+			if time.Now().After(deadline) {
 				t.Fatalf("stored last fire = %v, want it advanced to %v", last, anchor.Add(180*time.Minute))
 			}
-			return
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("no missed run recorded; runs: %+v", runs)
