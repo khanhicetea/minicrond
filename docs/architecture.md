@@ -225,7 +225,7 @@ authorization. See [ADR-7](adr/0007-unix-only-and-proxy-ui.md).
 
 ## Design records
 
-All accepted decisions are in [`adr/`](adr/) (ADR-5 to ADR-21; earlier numbers
+All accepted decisions are in [`adr/`](adr/) (ADR-5 to ADR-26; earlier numbers
 were retired drafts). Start with:
 
 - [ADR-5: foundations](adr/0005-v01-foundations.md) — stack, SQLite

@@ -33,6 +33,8 @@
 
 **Tried and not adopted (2026-11-13):** skipping `index.json` for in-memory handoffs, releasing the concurrency slot before the terminal commit, `wal_autocheckpoint` 4000, dropping the per-fire `schedule_state` write, lazy running state (no `running` write for jobs that end within 1 s: no fsync saved, more CPU), and releasing the admission lock before the run-row insert (this one collapses the large tier into the queue). Measurements and reasons are in [docs/benchmarks/2026-11-13-happy-path](docs/benchmarks/2026-11-13-happy-path/README.md); read it before proposing them again.
 
+**Tried and not adopted (2026-12-23, [ADR-26](docs/adr/0026-keep-pure-go-sqlite-and-zstd.md)):** replacing `modernc.org/sqlite` and `klauspost/compress/zstd` with CGo `mattn/go-sqlite3` and native `libzstd`. Pure SQLite/zstd microbenchmarks improved 1.3–2.1× and `BenchmarkDaemonLoaded` rose 28.6%, but real-disk zero-viewer daemon CPU moved only −1.8% on 5A (`active`) and −3.7% on `tier-large` (user CPU −17.7%, RSS −17.1%) because kernel syscalls dominate. Not worth giving up `CGO_ENABLED=0` static builds and memory-safe Go log handling; read ADR-26 before proposing CGo again.
+
 Chosen defaults are in ADR-8 and ADR-9/10/11/16; they are not capacity guarantees. Still unmeasured: the 5A small-server profile, power-loss behavior of batched fsync, and numerical log-volume targets. The earlier 5 GiB disk example is not a selected default.
 
 ## System design defaults
