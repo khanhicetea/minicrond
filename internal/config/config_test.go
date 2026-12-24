@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -235,6 +236,156 @@ func TestValidateDefinition(t *testing.T) {
 	if err := ValidateDefinition(&bad); err == nil || !strings.Contains(err.Error(), "exactly one") {
 		t.Fatalf("unexpected validation result: %v", err)
 	}
+}
+
+func TestValidateDefinitionKind(t *testing.T) {
+	tests := []struct {
+		name    string
+		kind    string
+		wantErr bool
+	}{
+		{"empty defaults to job", "", false},
+		{"job", model.KindJob, false},
+		{"worker", model.KindWorker, false},
+		{"bogus", "bogus", true},
+		{"uppercase JOB", "JOB", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := model.Definition{Name: "example", Kind: tt.kind, Command: "true"}
+			err := ValidateDefinition(&d)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ValidateDefinition(kind=%q) err = %v, wantErr %v", tt.kind, err, tt.wantErr)
+			}
+			if tt.wantErr && !strings.Contains(err.Error(), ".kind") {
+				t.Fatalf("error should identify kind: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateRunAsGroupAndUser(t *testing.T) {
+	cur, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	grp, err := user.LookupGroupId(cur.Gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name    string
+		value   string
+		euid    int
+		wantErr bool
+	}{
+		{"empty non-root", "", 1000, false},
+		{"non-empty non-root rejected", cur.Username, 1000, true},
+		{"valid username", cur.Username, 0, false},
+		{"valid uid", cur.Uid, 0, false},
+		{"valid user and group name", cur.Username + ":" + grp.Name, 0, false},
+		{"valid user and gid", cur.Username + ":" + cur.Gid, 0, false},
+		{"valid uid and gid", cur.Uid + ":" + cur.Gid, 0, false},
+		{"empty group after colon", cur.Username + ":", 0, true},
+		{"empty user before colon", ":" + grp.Name, 0, true},
+		{"only colon", ":", 0, true},
+		{"unknown user", "definitely-not-a-user-xyz", 0, true},
+		{"unknown group", cur.Username + ":definitely-not-a-group-xyz", 0, true},
+		{"unknown numeric group", cur.Username + ":99999999", 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateRunAsForEUID(tt.value, tt.euid)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("validateRunAsForEUID(%q, %d) err = %v, wantErr %v", tt.value, tt.euid, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateServerBindPort(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "minicrond.toml")
+	tests := []struct {
+		name    string
+		bind    string
+		wantErr bool
+	}{
+		{"default port", "127.0.0.1:7423", false},
+		{"min port", "127.0.0.1:1", false},
+		{"max port", "127.0.0.1:65535", false},
+		{"localhost", "localhost:8080", false},
+		{"ipv6 loopback", "[::1]:7423", false},
+		{"zero port", "127.0.0.1:0", true},
+		{"negative port", "127.0.0.1:-1", true},
+		{"port above 65535", "127.0.0.1:65536", true},
+		{"port 99999", "127.0.0.1:99999", true},
+		{"non-numeric port", "127.0.0.1:abc", true},
+		{"empty port", "127.0.0.1:", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mustWrite(t, path, "[server]\nbind="+`"`+tt.bind+`"`+"\n")
+			_, err := Load(path)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Load(bind=%q) err = %v, wantErr %v", tt.bind, err, tt.wantErr)
+			}
+			if tt.wantErr && !strings.Contains(err.Error(), "server.bind") {
+				t.Fatalf("error should identify server.bind: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateDefinitionArgv0AndEnvKeys(t *testing.T) {
+	t.Run("argv0", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			argv    []string
+			wantErr bool
+		}{
+			{"valid executable with empty arg", []string{"/bin/echo", ""}, false},
+			{"empty argv0 only", []string{""}, true},
+			{"empty argv0 with args", []string{"", "arg"}, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				d := model.Definition{Name: "exec", Argv: tc.argv}
+				err := ValidateDefinition(&d)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("ValidateDefinition(argv=%q) err = %v, wantErr %v", tc.argv, err, tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("env keys", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			key     string
+			wantErr bool
+		}{
+			{"valid key", "MY_VAR", false},
+			{"empty key", "", true},
+			{"equals in key", "BAD=KEY", true},
+			{"nul in key", "BAD\x00KEY", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				d := model.Definition{Name: "envjob", Command: "true", Env: map[string]string{tc.key: "v"}}
+				err := ValidateDefinition(&d)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("ValidateDefinition(env key=%q) err = %v, wantErr %v", tc.key, err, tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("secret_env keys", func(t *testing.T) {
+		for _, badKey := range []string{"", "BAD=KEY", "BAD\x00KEY"} {
+			d := model.Definition{Name: "secjob", Command: "true", SecretEnv: map[string]string{badKey: "env:OK"}}
+			if err := ValidateDefinition(&d); err == nil {
+				t.Fatalf("accepted invalid secret_env key %q", badKey)
+			}
+		}
+	})
 }
 
 func mustWrite(t *testing.T, path, content string) {

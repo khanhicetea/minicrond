@@ -64,6 +64,8 @@ func TestUnitContent(t *testing.T) {
 		serviceUnitHeader,
 		"Description=minicrond job scheduler (system)",
 		"ExecStart=/usr/local/bin/minicrond daemon --config /etc/minicrond/config.toml --data-dir /var/lib/minicrond",
+		"ExecReload=/bin/kill -HUP $MAINPID",
+		"KillMode=mixed",
 		"WantedBy=multi-user.target",
 	} {
 		if !strings.Contains(got, want) {
@@ -87,9 +89,27 @@ func TestUnitContent(t *testing.T) {
 		"User=alice",
 		"Group=1000",
 		"ExecStart=/usr/local/bin/minicrond daemon --config /home/alice/.minicrond/config.toml --data-dir /home/alice/.local/share/minicrond",
+		"ExecReload=/bin/kill -HUP $MAINPID",
+		"KillMode=mixed",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("user unit missing %q in:\n%s", want, got)
+		}
+	}
+}
+
+func TestExampleSystemdUnitDirectives(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "examples", "systemd", "minicrond.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(raw)
+	for _, want := range []string{
+		"ExecReload=/bin/kill -HUP $MAINPID",
+		"KillMode=mixed",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("examples/systemd/minicrond.service missing %q:\n%s", want, content)
 		}
 	}
 }

@@ -476,10 +476,11 @@ func (s *Server) middleware(next http.Handler, local bool) http.Handler {
 			return
 		}
 		if isAPI && !local {
-			provided := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			provided, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 			sum := sha256.Sum256([]byte(provided))
 			expected, _ := hex.DecodeString(s.currentTokenHash())
-			if len(expected) != len(sum) || subtle.ConstantTimeCompare(sum[:], expected) != 1 {
+			if !ok || len(expected) != len(sum) || subtle.ConstantTimeCompare(sum[:], expected) != 1 {
+				w.Header().Set("WWW-Authenticate", "Bearer")
 				writeError(w, 401, "unauthorized", "valid bearer token required")
 				return
 			}

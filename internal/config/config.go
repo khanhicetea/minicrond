@@ -551,9 +551,13 @@ func validateConfig(c *Config) error {
 		return errors.New("server: tcp_enabled and unix_socket cannot both be false")
 	}
 	if c.Server.TCPOn() {
-		host, _, err := net.SplitHostPort(c.Server.Bind)
+		host, portStr, err := net.SplitHostPort(c.Server.Bind)
 		if err != nil {
 			return fmt.Errorf("server.bind: %w", err)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("server.bind: invalid port %q (must be 1-65535)", portStr)
 		}
 		ip := net.ParseIP(host)
 		if !c.Server.AllowInsecureRemote && host != "localhost" && (ip == nil || !ip.IsLoopback()) {
@@ -691,8 +695,14 @@ func validateDefinitions(definitions []model.Definition, schedulerTimezone strin
 			return fmt.Errorf("duplicate definition %q", d.Name)
 		}
 		seen[d.Name] = true
+		if d.Kind != model.KindJob && d.Kind != model.KindWorker {
+			return fmt.Errorf("%s.kind must be job or worker", d.Name)
+		}
 		if (d.Command == "") == (len(d.Argv) == 0) {
 			return fmt.Errorf("%s: exactly one of command or argv is required", d.Name)
+		}
+		if len(d.Argv) > 0 && d.Argv[0] == "" {
+			return fmt.Errorf("%s.argv[0]: executable cannot be empty", d.Name)
 		}
 		for field, value := range map[string]int{"timeout": d.Timeout, "grace": d.Grace, "restart_delay": d.RestartDelay, "healthy_after": d.HealthyAfter} {
 			if value < 0 || (field != "timeout" && value == 0) {
@@ -781,8 +791,13 @@ func validateDefinitions(definitions []model.Definition, schedulerTimezone strin
 		if d.EnvFile != "" && !filepath.IsAbs(d.EnvFile) {
 			return fmt.Errorf("%s.env_file must be an absolute path", d.Name)
 		}
+		for key := range d.Env {
+			if !validEnvKey(key) {
+				return fmt.Errorf("%s.env: invalid variable name %q", d.Name, key)
+			}
+		}
 		for key, ref := range d.SecretEnv {
-			if key == "" || !validSecretRef(ref) {
+			if !validEnvKey(key) || !validSecretRef(ref) {
 				return fmt.Errorf("%s.secret_env.%s must be env:NAME or file:/absolute/path", d.Name, key)
 			}
 		}
@@ -876,28 +891,52 @@ func ValidateSchedule(value string) error {
 	_, err := cronParser.Parse(value)
 	return err
 }
+func validEnvKey(key string) bool {
+	return key != "" && !strings.ContainsAny(key, "=\x00")
+}
+
 func validSecretRef(ref string) bool {
 	if name, ok := strings.CutPrefix(ref, "env:"); ok {
-		return name != "" && !strings.ContainsAny(name, "=\x00")
+		return validEnvKey(name)
 	}
 	path, ok := strings.CutPrefix(ref, "file:")
 	return ok && filepath.IsAbs(path)
 }
 
 func validateRunAs(value string) error {
-	if err := validateRunAsPrivilege(value, os.Geteuid()); err != nil {
+	return validateRunAsForEUID(value, os.Geteuid())
+}
+
+func validateRunAsForEUID(value string, euid int) error {
+	if err := validateRunAsPrivilege(value, euid); err != nil {
 		return err
 	}
 	if value == "" {
 		return nil
 	}
-	name, _, _ := strings.Cut(value, ":")
+	name, group, hasGroup := strings.Cut(value, ":")
+	if name == "" {
+		return errors.New("user is required")
+	}
 	if _, err := strconv.Atoi(name); err == nil {
-		_, err = user.LookupId(name)
+		if _, err = user.LookupId(name); err != nil {
+			return err
+		}
+	} else if _, err := user.Lookup(name); err != nil {
 		return err
 	}
-	_, err := user.Lookup(name)
-	return err
+	if !hasGroup {
+		return nil
+	}
+	if group == "" {
+		return errors.New("group cannot be empty after ':'")
+	}
+	if _, err := user.LookupGroup(group); err != nil {
+		if _, err = user.LookupGroupId(group); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateRunAsPrivilege(value string, euid int) error {

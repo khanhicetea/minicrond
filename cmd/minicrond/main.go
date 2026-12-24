@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -28,6 +29,7 @@ import (
 	"github.com/khanhicetea/minicrond/internal/config"
 	"github.com/khanhicetea/minicrond/internal/daemon"
 	"github.com/khanhicetea/minicrond/internal/fault"
+	"github.com/khanhicetea/minicrond/internal/logstore"
 )
 
 var version = "0.7.1"
@@ -109,6 +111,9 @@ func runDaemon(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
 	// The daemon's heap is dominated by per-run state that comes and goes, so
 	// the default GOGC=100 lets the heap roughly double between collections and
 	// holds resident memory well above live data. Collecting at +50% cut median
@@ -165,6 +170,9 @@ func initConfig(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
 	if err := os.MkdirAll(filepath.Dir(*path), 0o700); err != nil && filepath.Dir(*path) != "." {
 		return err
 	}
@@ -211,16 +219,31 @@ func validate(args []string) error {
 	return writeOutput("valid configuration\n")
 }
 func trigger(args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: minicrond run NAME [--wait]")
-	}
+	var name string
 	wait := false
-	for _, a := range args[1:] {
-		if a == "--wait" {
+	for _, a := range args {
+		switch {
+		case a == "--wait" || a == "-wait":
 			wait = true
+		case strings.HasPrefix(a, "--wait=") || strings.HasPrefix(a, "-wait="):
+			_, val, _ := strings.Cut(a, "=")
+			v, err := strconv.ParseBool(val)
+			if err != nil {
+				return fmt.Errorf("invalid boolean value %q for --wait", val)
+			}
+			wait = v
+		case strings.HasPrefix(a, "-"):
+			return fmt.Errorf("unknown flag %q (usage: minicrond run NAME [--wait])", a)
+		case name == "":
+			name = a
+		default:
+			return fmt.Errorf("unexpected argument %q (usage: minicrond run NAME [--wait])", a)
 		}
 	}
-	path := "/api/v1/jobs/" + args[0] + "/trigger"
+	if name == "" {
+		return fmt.Errorf("usage: minicrond run NAME [--wait]")
+	}
+	path := "/api/v1/jobs/" + url.PathEscape(name) + "/trigger"
 	if !wait {
 		return postPrint(path, nil)
 	}
@@ -240,7 +263,7 @@ func trigger(args []string) error {
 			return err
 		}
 		next := map[string]any{}
-		if err := requestJSON("GET", "/api/v1/runs/"+id, nil, &next); err != nil {
+		if err := requestJSON("GET", "/api/v1/runs/"+url.PathEscape(id), nil, &next); err != nil {
 			return err
 		}
 		run = next
@@ -263,16 +286,31 @@ func runActive(run map[string]any) bool {
 	return false
 }
 func logs(args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: minicrond logs RUN_ID [--follow]")
-	}
+	var runID string
 	follow := false
-	for _, a := range args[1:] {
-		if a == "--follow" || a == "-f" {
+	for _, a := range args {
+		switch {
+		case a == "--follow" || a == "-follow" || a == "-f":
 			follow = true
+		case strings.HasPrefix(a, "--follow=") || strings.HasPrefix(a, "-follow=") || strings.HasPrefix(a, "-f="):
+			_, val, _ := strings.Cut(a, "=")
+			v, err := strconv.ParseBool(val)
+			if err != nil {
+				return fmt.Errorf("invalid boolean value %q for --follow", val)
+			}
+			follow = v
+		case strings.HasPrefix(a, "-"):
+			return fmt.Errorf("unknown flag %q (usage: minicrond logs RUN_ID [--follow])", a)
+		case runID == "":
+			runID = a
+		default:
+			return fmt.Errorf("unexpected argument %q (usage: minicrond logs RUN_ID [--follow])", a)
 		}
 	}
-	return followLogs(args[0], follow, sleepFor)
+	if runID == "" {
+		return fmt.Errorf("usage: minicrond logs RUN_ID [--follow]")
+	}
+	return followLogs(runID, follow, sleepFor)
 }
 
 // followPollInterval is the pause between polls once a followed log has been
@@ -299,12 +337,12 @@ func followLogs(runID string, follow bool, wait func(time.Duration) error) error
 	for {
 		var response struct {
 			Items []struct {
-				Sequence uint64 `json:"sequence"`
-				Stream   byte   `json:"stream"`
-				Payload  string `json:"payload"`
+				Sequence uint64          `json:"sequence"`
+				Stream   logstore.Stream `json:"stream"`
+				Payload  string          `json:"payload"`
 			} `json:"items"`
 		}
-		if err := requestJSON("GET", fmt.Sprintf("/api/v1/runs/%s/log?after=%d&limit=1000", runID, after), nil, &response); err != nil {
+		if err := requestJSON("GET", fmt.Sprintf("/api/v1/runs/%s/log?after=%d&limit=1000", url.PathEscape(runID), after), nil, &response); err != nil {
 			var busy *busyError
 			if !errors.As(err, &busy) || (!follow && busyAttempts >= maxBusyAttempts) {
 				return err
@@ -322,8 +360,11 @@ func followLogs(runID string, follow bool, wait func(time.Duration) error) error
 				return fmt.Errorf("decode log frame %d: %w", f.Sequence, err)
 			}
 			prefix := ""
-			if f.Stream == 2 {
+			switch f.Stream {
+			case logstore.Stderr:
 				prefix = "[err] "
+			case logstore.System:
+				prefix = "[minicrond] "
 			}
 			if err := writeOutput("%s%s\n", prefix, b); err != nil {
 				return err
@@ -372,14 +413,16 @@ func importConfig(args []string) error {
 	return writeOutput("imported %d definitions\n", result.Applied)
 }
 func exportConfig(args []string) (err error) {
-	format := "toml"
-	for i, arg := range args {
-		if arg == "--format" && i+1 < len(args) {
-			format = args[i+1]
-		}
+	fs := flag.NewFlagSet("export", flag.ContinueOnError)
+	format := fs.String("format", "toml", "export format (toml or json)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
 	base := apiBaseURL()
-	req, err := http.NewRequest("GET", base+"/api/v1/export?format="+format, nil)
+	req, err := http.NewRequest("GET", base+"/api/v1/export?format="+url.QueryEscape(*format), nil)
 	if err != nil {
 		return fmt.Errorf("create export request: %w", err)
 	}

@@ -5,6 +5,8 @@ After=network.target
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/minicrond daemon --config %h/.config/minicrond/minicrond.toml
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=mixed
 Restart=on-failure
 NoNewPrivileges=true
 PrivateTmp=true

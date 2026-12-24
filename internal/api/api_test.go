@@ -303,11 +303,30 @@ func TestTCPRequiresBearerToken(t *testing.T) {
 	if rec.Code != 401 {
 		t.Fatalf("no token: %d", rec.Code)
 	}
+	if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
+		t.Fatalf("missing token WWW-Authenticate = %q, want Bearer", got)
+	}
 	if code := decode(t, rec)["error"].(map[string]any)["code"]; code != "unauthorized" {
 		t.Fatalf("code %v", code)
 	}
-	if rec := call(s, false, "GET", "/api/v1/daemon", "wrong", "", nil); rec.Code != 401 {
-		t.Fatal("bad token accepted")
+	if rec := call(s, false, "GET", "/api/v1/daemon", "wrong", "", nil); rec.Code != 401 || rec.Header().Get("WWW-Authenticate") != "Bearer" {
+		t.Fatalf("bad token: code=%d www-auth=%q", rec.Code, rec.Header().Get("WWW-Authenticate"))
+	}
+	for name, header := range map[string]string{
+		"raw token without Bearer prefix": token,
+		"lowercase bearer scheme":         "bearer " + token,
+		"basic scheme":                    "Basic " + token,
+		"empty Bearer token":              "Bearer ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := call(s, false, "GET", "/api/v1/daemon", "", "", map[string]string{"Authorization": header})
+			if rec.Code != 401 {
+				t.Fatalf("status = %d, want 401", rec.Code)
+			}
+			if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
+				t.Fatalf("WWW-Authenticate = %q, want Bearer", got)
+			}
+		})
 	}
 	if rec := call(s, false, "GET", "/api/v1/daemon", token, "", nil); rec.Code != 200 {
 		t.Fatal("valid token rejected")
@@ -317,6 +336,26 @@ func TestTCPRequiresBearerToken(t *testing.T) {
 	}
 	if rec := call(s, true, "GET", "/api/v1/daemon", "", "", nil); rec.Code != 200 {
 		t.Fatal("unix socket must use peer auth, not a token")
+	}
+}
+
+func TestPutJobRejectsInvalidKindWith422(t *testing.T) {
+	s, token, _ := setup(t)
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{"POST", "/api/v1/jobs", `{"name":"bogus-kind","kind":"bogus","command":"true"}`},
+		{"PUT", "/api/v1/jobs/bogus-kind", `{"kind":"bogus","command":"true"}`},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			rec := call(s, false, tc.method, tc.path, token, tc.body, nil)
+			if rec.Code != 422 {
+				t.Fatalf("status = %d, want 422; body: %s", rec.Code, rec.Body.String())
+			}
+			if code := decode(t, rec)["error"].(map[string]any)["code"]; code != "validation_failed" {
+				t.Fatalf("error code = %v, want validation_failed", code)
+			}
+		})
 	}
 }
 

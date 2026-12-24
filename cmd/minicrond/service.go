@@ -203,7 +203,7 @@ func (p *servicePlan) unit(execPath string) string {
 		fmt.Fprintf(&b, "User=%s\nGroup=%s\n", p.runAs.Username, p.runAs.Gid)
 	}
 	fmt.Fprintf(&b, "ExecStart=%s daemon --config %s --data-dir %s\n", execPath, p.configPath, p.dataDir)
-	b.WriteString("Restart=on-failure\nRestartSec=5s\n\n[Install]\nWantedBy=multi-user.target\n")
+	b.WriteString("ExecReload=/bin/kill -HUP $MAINPID\nKillMode=mixed\nRestart=on-failure\nRestartSec=5s\n\n[Install]\nWantedBy=multi-user.target\n")
 	return b.String()
 }
 

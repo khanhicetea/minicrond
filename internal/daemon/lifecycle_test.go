@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,16 @@ import (
 	"github.com/khanhicetea/minicrond/internal/executor"
 	"github.com/khanhicetea/minicrond/internal/model"
 )
+
+func occupiedLoopbackBind(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	return ln.Addr().String()
+}
 
 func TestBasePathEnvironment(t *testing.T) {
 	for _, tc := range []struct {
@@ -25,7 +37,8 @@ func TestBasePathEnvironment(t *testing.T) {
 			t.Setenv("MINICROND_BASE_PATH", tc.current)
 			dir := t.TempDir()
 			path := filepath.Join(dir, "minicrond.toml")
-			if err := os.WriteFile(path, []byte("[server]\nbind='127.0.0.1:99999'\nunix_socket=false\n"), 0o600); err != nil {
+			cfg := fmt.Sprintf("[server]\nbind=%q\nunix_socket=false\n", occupiedLoopbackBind(t))
+			if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			d := &Daemon{ConfigPath: path, DataDir: filepath.Join(dir, "data")}
@@ -40,7 +53,7 @@ func TestBasePathEnvironment(t *testing.T) {
 func TestStartupFailureStopsExecutionAndReleasesLock(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "minicrond.toml")
-	config := "[server]\nbind='127.0.0.1:99999'\nunix_socket=false\n"
+	config := fmt.Sprintf("[server]\nbind=%q\nunix_socket=false\n", occupiedLoopbackBind(t))
 	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
