@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # minicrond as a container process manager. See docs/operations.md#containers.
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 
 FROM golang:${GO_VERSION}-bookworm AS build
 WORKDIR /src

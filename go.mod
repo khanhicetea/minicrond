@@ -1,6 +1,6 @@
 module github.com/khanhicetea/minicrond
 
-go 1.27.4
+go 1.27.5
 
 // Keep MPTCP off by default, including in release binaries.
 godebug multipathtcp=0

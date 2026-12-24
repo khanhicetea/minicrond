@@ -42,6 +42,9 @@ func TestConfiguredTrustedLookupDoesNotUseAmbientPATH(t *testing.T) {
 	if _, err := os.Stat("/usr/sbin/nologin"); err != nil {
 		t.Skip("requires /usr/sbin/nologin")
 	}
+	if _, err := os.Stat("/usr/bin/nologin"); err == nil {
+		t.Skip("requires /usr/sbin/nologin to not also exist in /usr/bin (merged /usr/sbin)")
+	}
 	t.Setenv("PATH", t.TempDir())
 	d := model.Definition{Name: "worker", Kind: model.KindWorker, Argv: []string{"nologin"}, EnvBase: "inherit"}
 	if _, _, err := buildCommand(d, model.Run{}); err == nil {

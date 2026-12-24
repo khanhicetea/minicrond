@@ -22,7 +22,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           # Use the patched Go toolchain required by the module.
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: true
       - name: Test and vet
         run: |
@@ -116,7 +116,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           # Use the patched Go toolchain required by the module.
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: true
       - name: Build Linux binary
         env:
