@@ -195,10 +195,10 @@ export default function Jobs() {
     const isWorker = definition.kind === 'worker';
     return [
       { label: 'Run now', icon: 'play', primary: true, hidden: isWorker || configOwned, disabled: !enabled || busy, onSelect: () => runNow(definition.name) },
-      { label: 'Restart worker', icon: 'rotate-ccw', primary: true, hidden: !isWorker || configOwned, disabled: !enabled || busy, onSelect: () => controlWorker(definition.name, 'restart') },
-      { label: worker?.active ? 'Stop worker' : 'Start worker', icon: worker?.active ? 'square' : 'play', hidden: !isWorker || configOwned, disabled: !enabled || busy, onSelect: () => controlWorker(definition.name, worker?.active ? 'stop' : 'start') },
+      { label: 'Restart worker', icon: 'rotate-ccw', primary: true, hidden: !isWorker, disabled: !enabled || busy, onSelect: () => controlWorker(definition.name, 'restart') },
+      { label: worker?.active ? 'Stop worker' : 'Start worker', icon: worker?.active ? 'square' : 'play', hidden: !isWorker, disabled: !enabled || busy, onSelect: () => controlWorker(definition.name, worker?.active ? 'stop' : 'start') },
       { label: enabled ? 'Disable' : 'Enable', checked: enabled, hidden: configOwned, disabled: busy, onSelect: () => setEnabled.mutate({ name: definition.name, enabled: !enabled }, { onError: err => setActionError(errorText(err)) }) },
-      { label: configOwned ? 'View definition' : 'Edit definition', icon: configOwned ? 'eye' : 'pencil', separatorBefore: !configOwned, onSelect: () => navigate(jobPath(definition.name)) },
+      { label: configOwned ? 'View definition' : 'Edit definition', icon: configOwned ? 'eye' : 'pencil', separatorBefore: !configOwned || isWorker, onSelect: () => navigate(jobPath(definition.name)) },
       { label: 'Run history', icon: 'history', onSelect: () => navigate(`/runs?job=${encodeURIComponent(definition.name)}`) },
       { label: 'Clone', icon: 'copy', onSelect: () => navigate(`/jobs/new?from=${encodeURIComponent(definition.name)}`) },
       { label: 'Export TOML', icon: 'download', onSelect: () => exportOne(definition) },
@@ -392,6 +392,7 @@ function Legend({ className, label }: { className: string; label: string }) {
 function AttentionRow({ item, busy, onRunNow, onRestart }: { item: AttentionItem; busy: boolean; onRunNow: (name: string) => void; onRestart: (name: string) => void }) {
   const { definition, run, worker } = item;
   const configOwned = definition.source === 'config';
+  const isWorker = definition.kind === 'worker';
   let badge = 'Needs attention';
   let detail = '';
   let logRun = '';
@@ -425,12 +426,12 @@ function AttentionRow({ item, busy, onRunNow, onRestart }: { item: AttentionItem
             View runs
           </Link>
         )}
-        {!configOwned && run && (
+        {!isWorker && !configOwned && run && (
           <Button size="sm" variant="danger" icon="play" disabled={busy} onClick={() => onRunNow(definition.name)}>
             Run again
           </Button>
         )}
-        {!configOwned && worker && !run && (
+        {isWorker && definition.enabled !== false && (
           <Button size="sm" variant="danger" icon="rotate-ccw" disabled={busy} onClick={() => onRestart(definition.name)}>
             Restart
           </Button>

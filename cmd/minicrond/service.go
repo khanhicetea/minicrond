@@ -348,13 +348,9 @@ func unitConfigPath(unitPath string) string {
 var bindPattern = regexp.MustCompile(`(?m)^\s*bind\s*=\s*"([^"]+)"`)
 
 // configBindPort reads server.bind from a config file and returns its port
-// (0 when the file is missing or has no usable bind).
+// (0 when the file is missing, unsafe, oversized, or has no usable bind).
 func configBindPort(configPath string) int {
-	b, err := os.ReadFile(configPath)
-	if err != nil {
-		return 0
-	}
-	return bindPortFromContent(b)
+	return readConfigBindPort(configPath)
 }
 
 var userNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*\$?$`)

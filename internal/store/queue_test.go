@@ -343,3 +343,97 @@ func TestRecoverRepairsQueuedRunWithoutQueueRow(t *testing.T) {
 		t.Fatalf("queued run = %s", r.Status)
 	}
 }
+
+func TestQueuedRunsDroppedOnConfigSyncEditAndImport(t *testing.T) {
+	ctx := t.Context()
+	boolPtr := func(v bool) *bool { return &v }
+
+	t.Run("config_sync_remove", func(t *testing.T) {
+		st, _, _ := queueFixture(t)
+		cfgDef := model.Definition{Name: "cfg-rm", Kind: model.KindJob, Command: "true", Shell: "/bin/sh", Schedule: "* * * * *"}
+		if err := st.SyncConfigDefinitions(ctx, []model.Definition{cfgDef}); err != nil {
+			t.Fatal(err)
+		}
+		d, _, err := st.Definition(ctx, "cfg-rm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.EnqueueRun(ctx, queuedRun(d, "q-cfg-rm"), nil, testLimits, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SyncConfigDefinitions(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		r, err := st.Run(ctx, "q-cfg-rm")
+		if err != nil || r.Status != "skipped" || r.EndReason != "definition_removed" {
+			t.Fatalf("run = %+v, %v", r, err)
+		}
+		if stats, err := st.QueueStats(ctx); err != nil || stats.Depth != 0 {
+			t.Fatalf("queue stats = %+v, %v", stats, err)
+		}
+	})
+
+	t.Run("config_sync_disable", func(t *testing.T) {
+		st, _, _ := queueFixture(t)
+		cfgDef := model.Definition{Name: "cfg-dis", Kind: model.KindJob, Command: "true", Shell: "/bin/sh", Schedule: "* * * * *"}
+		if err := st.SyncConfigDefinitions(ctx, []model.Definition{cfgDef}); err != nil {
+			t.Fatal(err)
+		}
+		d, _, err := st.Definition(ctx, "cfg-dis")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.EnqueueRun(ctx, queuedRun(d, "q-cfg-dis"), nil, testLimits, false); err != nil {
+			t.Fatal(err)
+		}
+		cfgDef.Enabled = boolPtr(false)
+		if err := st.SyncConfigDefinitions(ctx, []model.Definition{cfgDef}); err != nil {
+			t.Fatal(err)
+		}
+		r, err := st.Run(ctx, "q-cfg-dis")
+		if err != nil || r.Status != "skipped" || r.EndReason != "definition_disabled" {
+			t.Fatalf("run = %+v, %v", r, err)
+		}
+		if stats, err := st.QueueStats(ctx); err != nil || stats.Depth != 0 {
+			t.Fatalf("queue stats = %+v, %v", stats, err)
+		}
+	})
+
+	t.Run("put_definition_disable", func(t *testing.T) {
+		st, _, defs := queueFixture(t, "edit-dis")
+		d := defs["edit-dis"]
+		if _, err := st.EnqueueRun(ctx, queuedRun(d, "q-edit-dis"), nil, testLimits, false); err != nil {
+			t.Fatal(err)
+		}
+		d.Enabled = boolPtr(false)
+		if _, err := st.PutDefinition(ctx, d, d.Revision, "test"); err != nil {
+			t.Fatal(err)
+		}
+		r, err := st.Run(ctx, "q-edit-dis")
+		if err != nil || r.Status != "skipped" || r.EndReason != "definition_disabled" {
+			t.Fatalf("run = %+v, %v", r, err)
+		}
+		if stats, err := st.QueueStats(ctx); err != nil || stats.Depth != 0 {
+			t.Fatalf("queue stats = %+v, %v", stats, err)
+		}
+	})
+
+	t.Run("import_definitions_disable", func(t *testing.T) {
+		st, _, defs := queueFixture(t, "imp-dis")
+		d := defs["imp-dis"]
+		if _, err := st.EnqueueRun(ctx, queuedRun(d, "q-imp-dis"), nil, testLimits, false); err != nil {
+			t.Fatal(err)
+		}
+		d.Enabled = boolPtr(false)
+		if err := st.ImportDefinitions(ctx, []model.Definition{d}, "test"); err != nil {
+			t.Fatal(err)
+		}
+		r, err := st.Run(ctx, "q-imp-dis")
+		if err != nil || r.Status != "skipped" || r.EndReason != "definition_disabled" {
+			t.Fatalf("run = %+v, %v", r, err)
+		}
+		if stats, err := st.QueueStats(ctx); err != nil || stats.Depth != 0 {
+			t.Fatalf("queue stats = %+v, %v", stats, err)
+		}
+	})
+}

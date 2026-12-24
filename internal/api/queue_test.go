@@ -219,3 +219,88 @@ func TestTriggerWaitFollowsQueuedRunToTerminal(t *testing.T) {
 		t.Fatalf("timed-out wait: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// #15: if a queued run starts running right before waitForRun observes it,
+// waitForRun continues to wait on s.exec.Wait instead of returning 202 early.
+func TestWaitForRunDoesNotReturnPrematurelyWhenRunStartsBeforePoll(t *testing.T) {
+	old := queuedWaitPoll
+	queuedWaitPoll = 10 * time.Millisecond
+	t.Cleanup(func() { queuedWaitPoll = old })
+	s, st, _ := queueServer(t, executor.QueueOptions{DrainRate: 100})
+	mustCreate(t, s, "slow", "sleep 0.3")
+	rec := call(s, true, "POST", "/api/v1/jobs/slow/trigger", "", "", nil)
+	if rec.Code != 202 {
+		t.Fatalf("trigger: %d %s", rec.Code, rec.Body.String())
+	}
+	id := decode(t, rec)["run_id"].(string)
+	run, err := st.ReadRun(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass a stale "queued" snapshot while the run is already running in exec
+	// (simulating the race where Wait missed the initial start or status moved
+	// to "running" right before ReadRun).
+	run.Status = "queued"
+	got := s.waitForRun(t.Context(), run, 10*time.Second)
+	if got.Status != "succeeded" {
+		t.Fatalf("waitForRun returned %q, want succeeded", got.Status)
+	}
+}
+
+// #17: BeginShutdown promptly wakes both waitForRun and an SSE stream waiting
+// on a queued run, without waiting for poll timers or timeouts.
+func TestBeginShutdownUnblocksStreamAndWaitForRun(t *testing.T) {
+	oldWait := queuedWaitPoll
+	queuedWaitPoll = 10 * time.Second
+	t.Cleanup(func() { queuedWaitPoll = oldWait })
+	oldStream := streamPollInterval
+	streamPollInterval = 10 * time.Second
+	t.Cleanup(func() { streamPollInterval = oldStream })
+
+	s, st, _ := queueServer(t, executor.QueueOptions{})
+	mustCreate(t, s, "blocker", "sleep 30")
+	mustCreate(t, s, "later", "true")
+	if rec := call(s, true, "POST", "/api/v1/jobs/blocker/trigger", "", "", nil); rec.Code != 202 {
+		t.Fatalf("blocker: %d", rec.Code)
+	}
+	queued := decode(t, call(s, true, "POST", "/api/v1/jobs/later/trigger", "", "", nil))
+	id := queued["run_id"].(string)
+	run, err := st.ReadRun(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		_ = s.waitForRun(t.Context(), run, 30*time.Second)
+	}()
+
+	ts := httptest.NewServer(s.middleware(s.routes(), true))
+	defer ts.Close()
+	events, cancel := openStream(t, ts, "/api/v1/runs/"+id+"/log/stream", nil)
+	defer cancel()
+	if ev := nextEvent(t, events, 5*time.Second); ev.name != "backlog_done" {
+		t.Fatalf("expected backlog_done, got %+v", ev)
+	}
+
+	// Give waitForRun a moment to enter its poll select, then trigger shutdown.
+	time.Sleep(50 * time.Millisecond)
+	s.BeginShutdown()
+
+	select {
+	case <-waitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitForRun did not wake on BeginShutdown")
+	}
+	select {
+	case _, ok := <-events:
+		if ok {
+			// Drain until closed.
+			for range events {
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE stream did not wake on BeginShutdown")
+	}
+}

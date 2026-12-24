@@ -1,11 +1,9 @@
 import { useState, type FormEvent } from 'react';
-import { useLocation } from 'wouter';
 import { Icon } from '../components/Icon';
 import { api, errorText } from '../api';
 import { auth } from '../auth';
 
 export default function Login() {
-  const [, navigate] = useLocation();
   const [token, setToken] = useState('');
   const [reveal, setReveal] = useState(false);
   const [error, setError] = useState('');
@@ -20,7 +18,6 @@ export default function Login() {
     try {
       await api.validateToken(candidate);
       auth.login(candidate);
-      navigate('/');
     } catch (err) {
       setError(
         err instanceof Error && err.message.includes('Failed to fetch')

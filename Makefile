@@ -4,7 +4,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 
 LOCAL_TEST_HOST ?= 100.117.173.93
 
-.PHONY: build build-web generate-types restart-example-local local-test test check contracts release-check
+.PHONY: build build-web generate-types restart-example-local local local-test test check contracts release-check
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o bin/minicrond ./cmd/minicrond
 
@@ -18,8 +18,8 @@ restart-example-local:
 	cd examples/local-test && ./stop.sh && ./start.sh
 
 local:
-	$(MAKE) build
 	$(MAKE) build-web
+	$(MAKE) build
 	$(MAKE) restart-example-local
 	@echo "web ui: http://$(LOCAL_TEST_HOST):7423"
 

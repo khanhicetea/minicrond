@@ -28,6 +28,7 @@ export function definitionToToml(def: Definition): { text: string; lineOf: Recor
 
   lines.push(`[[${header}]]`);
   if (def.name) emit('name', 'name', literal(def.name));
+  if (def.enabled === false) emit('enabled', 'enabled', 'false');
   if (def.command) emit('command', 'command', literal(def.command));
   if (def.argv && def.argv.length > 0) {
     lineMap.argv = lines.length + 1;
@@ -55,6 +56,7 @@ export function definitionToToml(def: Definition): { text: string; lineOf: Recor
   if (def.run_as) emit('run_as', 'run_as', literal(def.run_as));
   if (def.working_dir) emit('working_dir', 'working_dir', literal(def.working_dir));
   if (def.env_base && def.env_base !== 'clean') emit('env_base', 'env_base', literal(def.env_base));
+  if (def.env_file) emit('env_file', 'env_file', literal(def.env_file));
   if (def.timeout !== undefined) emit('timeout', 'timeout', String(def.timeout));
   if (def.grace !== undefined) emit('grace', 'grace', String(def.grace));
   if (def.stop_signal) emit('stop_signal', 'stop_signal', literal(def.stop_signal));
@@ -87,7 +89,6 @@ export function definitionToToml(def: Definition): { text: string; lineOf: Recor
       lines.push(`${/^[A-Za-z0-9_]+$/.test(key) ? key : literal(key)} = ${literal(value)}`);
     }
   }
-  if (def.env_file) emit('env_file', 'env_file', literal(def.env_file));
   if (def.labels && Object.keys(def.labels).length > 0) {
     lines.push('');
     lines.push(`[${header}.labels]`);

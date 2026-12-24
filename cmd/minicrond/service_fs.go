@@ -246,6 +246,27 @@ func readExistingConfigPort(fd int, path string, uid int) (int, error) {
 	return bindPortFromContent(b), nil
 }
 
+// readConfigBindPort opens configPath without following symlinks or blocking on
+// FIFOs, verifies it is a regular file within maxServiceConfigRead, and returns
+// its configured bind port (0 when missing, rejected, or without a usable bind).
+func readConfigBindPort(configPath string) int {
+	fd, err := openat(unix.AT_FDCWD, configPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return 0
+	}
+	f := os.NewFile(uintptr(fd), configPath)
+	defer f.Close()
+	st, err := fstat(fd)
+	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size > maxServiceConfigRead {
+		return 0
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxServiceConfigRead+1))
+	if err != nil || len(b) > maxServiceConfigRead {
+		return 0
+	}
+	return bindPortFromContent(b)
+}
+
 func bindPortFromContent(b []byte) int {
 	m := bindPattern.FindSubmatch(b)
 	if m == nil {

@@ -257,7 +257,8 @@ and `max_concurrent_runs` are unitless.
   its definitions. Removed config-owned entries are disabled and hidden; their
   run history is retained. Listener changes still require a restart.
 - Config-owned entries appear in the UI as view-only. API edits, deletion,
-  enable/disable, import takeover, and manual trigger/start are rejected.
+  enable/disable, import takeover, and manual job triggers are rejected;
+  config-owned workers still accept runtime `start`, `stop`, and `restart`.
 
 Validate any file with `minicrond validate PATH`. The JSON Schema is
 `schema/minicrond.schema.json` (also: `minicrond schema`).

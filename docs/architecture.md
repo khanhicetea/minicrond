@@ -214,7 +214,7 @@ the oldest logs first while keeping each running worker's recent tail (ADR-10).
 
 ## Web UI
 
-A React 19 SPA (React Compiler, wouter, daisyUI 5, TanStack Query) built
+A React 19 SPA (React Compiler, wouter, Tailwind CSS 4, TanStack Query) built
 ahead of time and embedded into the binary — deploying the UI means
 deploying the daemon. TypeScript model types are generated from the Go
 model with Tygo (`make generate-types`). The UI shell is public; every

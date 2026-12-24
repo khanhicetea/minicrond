@@ -567,6 +567,7 @@ func (s *Store) StopArchiver(ctx context.Context) error {
 	a := &s.archiver
 	if !a.running {
 		s.mu.Unlock()
+		s.stopSyncTimer()
 		return syncErr
 	}
 	a.running = false
@@ -582,12 +583,40 @@ func (s *Store) StopArchiver(ctx context.Context) error {
 	select {
 	case <-done:
 		a.cancel()
-		return syncErr
 	case <-ctx.Done():
 		a.cancel()
 		<-done
+		s.stopSyncTimer()
 		return ctx.Err()
 	}
+	// Archiver workers draining above may have placed file chunks in
+	// log-archive/ and deferred their directory fsyncs; flush them now.
+	s.syncMu.Lock()
+	needFinalSync := len(s.sealed) > 0 || len(s.dirty) > 0
+	s.syncMu.Unlock()
+	if needFinalSync && ctx.Err() == nil {
+		finalDone := make(chan struct{})
+		go func() {
+			s.SyncAll()
+			close(finalDone)
+		}()
+		select {
+		case <-finalDone:
+		case <-ctx.Done():
+			syncErr = ctx.Err()
+		}
+	}
+	s.stopSyncTimer()
+	return syncErr
+}
+
+func (s *Store) stopSyncTimer() {
+	s.syncMu.Lock()
+	if s.syncTimer != nil {
+		s.syncTimer.Stop()
+		s.syncTimer = nil
+	}
+	s.syncMu.Unlock()
 }
 
 // ArchivePoolStats reports the archive database's connection waits.
@@ -1602,7 +1631,7 @@ func (w *Writer) dropPending() {
 // it when it stops early; the normal path flushes with the last line of each
 // read.
 func (w *Writer) flushPending() {
-	lock := w.store.lockRunTimed(w.runID)
+	lock, own := w.lockRunTimed()
 	w.lockTimed()
 	var needSync bool
 	if w.pendFrames > 0 && !w.closed {
@@ -1612,7 +1641,7 @@ func (w *Writer) flushPending() {
 		}
 	}
 	w.mu.Unlock()
-	w.store.unlockRun(w.runID, lock, true)
+	w.unlockRun(lock, own)
 	if needSync {
 		_ = w.Sync()
 	}
@@ -1733,24 +1762,35 @@ func (w *Writer) writeLocked(stream Stream, payload []byte, flags Flags, flush b
 	if w.maxBytes > 0 && w.buffered+int64(frameSize) > w.maxBytes {
 		if w.dropNew || int64(frameSize) > w.maxBytes {
 			w.truncated = true
+			if (flush || w.frameSync) && w.pendFrames > 0 {
+				return w.flushLocked(0)
+			}
 			return false, nil
 		}
 		// Make the current segment evictable before dropping old data. This is
 		// essential when maxBytes is smaller than the normal chunk threshold.
 		if w.chunkRaw > 0 {
 			if err := w.rotate(); err != nil {
+				w.dropPending()
 				return false, err
 			}
 		}
 		w.truncated = true
-		for len(w.idx.Chunks) > 0 && w.buffered+int64(frameSize) > w.maxBytes {
-			oldest := w.idx.Chunks[0]
+		evicted := 0
+		for evicted < len(w.idx.Chunks) && w.buffered+int64(frameSize) > w.maxBytes {
+			oldest := w.idx.Chunks[evicted]
 			if err := os.Remove(w.chunkPath(oldest.Number)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				if evicted > 0 {
+					w.idx.Chunks = slices.Delete(w.idx.Chunks, 0, evicted)
+				}
 				return false, err
 			}
 			w.total -= oldest.Raw
 			w.buffered -= oldest.Raw
-			w.idx.Chunks = w.idx.Chunks[1:]
+			evicted++
+		}
+		if evicted > 0 {
+			w.idx.Chunks = slices.Delete(w.idx.Chunks, 0, evicted)
 		}
 	}
 	if w.plain && w.chunkRaw+frameSize > plainLimit {
@@ -1807,6 +1847,11 @@ func (w *Writer) flushLocked(frameSize int) (bool, error) {
 	}
 	if err != nil {
 		w.dropPending()
+		if frameSize > 0 {
+			w.chunkRaw -= frameSize
+			w.total -= int64(frameSize)
+			w.buffered -= int64(frameSize)
+		}
 		return false, err
 	}
 	w.lastStored = w.seq
@@ -2109,7 +2154,11 @@ func (w *Writer) Pipe(stream Stream, r io.Reader) error {
 		}
 		return false
 	}
-	defer w.flushPending()
+	defer func() {
+		if batched > 0 {
+			w.flushPending()
+		}
+	}()
 	for {
 		fragment, err := br.ReadSlice('\n')
 		hasNewline := len(fragment) > 0 && fragment[len(fragment)-1] == '\n'
@@ -2394,6 +2443,7 @@ func plainRecords(chunk []byte) ([]byte, error) {
 		return nil, errors.New("not a plain log chunk")
 	}
 	rest := chunk[len(plainFrameHeader):]
+	var first []byte
 	var out []byte
 	for len(rest) >= 3 {
 		v := uint32(rest[0]) | uint32(rest[1])<<8 | uint32(rest[2])<<16
@@ -2401,13 +2451,28 @@ func plainRecords(chunk []byte) ([]byte, error) {
 		if (v>>1)&3 != 0 || len(rest) < 3+size {
 			return nil, errors.New("malformed plain log chunk")
 		}
-		out = append(out, rest[3:3+size]...)
+		block := rest[3 : 3+size]
 		rest = rest[3+size:]
+		if len(block) > 0 {
+			if first == nil && out == nil {
+				first = block
+			} else {
+				if out == nil {
+					out = make([]byte, 0, len(first)+len(block)+len(rest))
+					out = append(out, first...)
+					first = nil
+				}
+				out = append(out, block...)
+			}
+		}
 		if v&1 == 1 {
 			if len(rest) != 0 {
 				return nil, errors.New("data after the end of a plain log chunk")
 			}
-			return out, nil
+			if out != nil {
+				return out, nil
+			}
+			return first, nil
 		}
 	}
 	return nil, errors.New("plain log chunk without its last block")
@@ -2415,7 +2480,12 @@ func plainRecords(chunk []byte) ([]byte, error) {
 
 func encodeFrames(frames []Frame) ([]byte, error) {
 	var buf bytes.Buffer
-	enc, err := zstd.NewWriter(&buf, zstd.WithEncoderLevel(zstd.SpeedFastest))
+	enc, err := zstd.NewWriter(&buf,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithWindowSize(encoderWindow),
+		zstd.WithLowerEncoderMem(true),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -2478,6 +2548,9 @@ func (r *StreamReader) Close() {
 }
 
 func (s *Store) readContext(ctx context.Context, runID string, after uint64, limit, maxResponseBytes int, decoder **zstd.Decoder) ([]Frame, error) {
+	if !validRunID(runID) {
+		return nil, fmt.Errorf("invalid log run id %q", runID)
+	}
 	if decoder == nil {
 		var owned *zstd.Decoder
 		decoder = &owned
@@ -2694,6 +2767,9 @@ func (s *Store) Delete(runID string) error { return s.DeleteContext(context.Back
 // DeleteContext is Delete that gives up, including mid-transaction, when ctx
 // ends.
 func (s *Store) DeleteContext(ctx context.Context, runID string) error {
+	if !validRunID(runID) {
+		return fmt.Errorf("invalid log run id %q", runID)
+	}
 	if err := s.claimWaitContext(ctx, runID); err != nil {
 		return err
 	}
@@ -2736,6 +2812,10 @@ func (s *Store) DeleteRunsContext(ctx context.Context, runIDs []string) ([]strin
 			continue
 		}
 		seen[id] = true
+		if !validRunID(id) {
+			errs = append(errs, fmt.Errorf("invalid log run id %q", id))
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
 			break

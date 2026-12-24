@@ -48,8 +48,10 @@ type Server struct {
 	reconcile func(context.Context) error
 	started   time.Time
 	version   string
-	ready     atomic.Bool
-	closing   atomic.Bool
+	ready        atomic.Bool
+	closing      atomic.Bool
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{}
 	// tokenHash holds the hex SHA-256 of the active bearer token; the raw
 	// token exists only at rotation time.
 	tokenHash          atomic.Pointer[string]
@@ -167,7 +169,7 @@ type apiError struct {
 }
 
 func New(st *store.Store, logs *logstore.Store, ex *executor.Service, sup *supervisor.Supervisor, reload, reconcile func(context.Context) error, version string) *Server {
-	return &Server{store: st, logs: logs, exec: ex, super: sup, reload: reload, reconcile: reconcile, started: time.Now(), version: version, streamSlots: make(chan struct{}, 64), tcpEnabled: true, serveErrors: make(chan error, 2)}
+	return &Server{store: st, logs: logs, exec: ex, super: sup, reload: reload, reconcile: reconcile, started: time.Now(), version: version, shutdownCh: make(chan struct{}), streamSlots: make(chan struct{}, 64), tcpEnabled: true, serveErrors: make(chan error, 2)}
 }
 
 // Errors reports unexpected listener failures so the daemon can stop cleanly.
@@ -293,6 +295,11 @@ func (s *Server) SetReady(v bool) { s.ready.Store(v) }
 func (s *Server) BeginShutdown() {
 	s.closing.Store(true)
 	s.ready.Store(false)
+	s.shutdownOnce.Do(func() {
+		if s.shutdownCh != nil {
+			close(s.shutdownCh)
+		}
+	})
 }
 
 func (s *Server) Start(bind, socket string) error {
@@ -780,7 +787,7 @@ func (s *Server) putJob(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if err := s.reconcile(context.WithoutCancel(r.Context())); err != nil {
+	if err := s.reconcileCommitted(context.WithoutCancel(r.Context())); err != nil {
 		internal(w, r, fmt.Errorf("reconcile saved definition %s: %w", d.Name, err))
 		return
 	}
@@ -799,7 +806,7 @@ func (s *Server) deleteJob(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if err := s.reconcile(context.WithoutCancel(r.Context())); err != nil {
+	if err := s.reconcileCommitted(context.WithoutCancel(r.Context())); err != nil {
 		internal(w, r, err)
 		return
 	}
@@ -820,7 +827,7 @@ func (s *Server) enable(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if err := s.reconcile(context.WithoutCancel(r.Context())); err != nil {
+	if err := s.reconcileCommitted(context.WithoutCancel(r.Context())); err != nil {
 		internal(w, r, err)
 		return
 	}
@@ -952,16 +959,23 @@ func (s *Server) waitForRun(ctx context.Context, run model.Run, timeout time.Dur
 		}
 	}()
 	for {
-		if done := s.exec.Wait(run.ID); done != nil {
+		if s.closing.Load() {
+			return run
+		}
+		done := s.exec.Wait(run.ID)
+		waited := done != nil
+		if waited {
 			select {
 			case <-done:
 			case <-ctx.Done():
+				return run
+			case <-s.shutdownCh:
 				return run
 			case <-deadline.C:
 				return run
 			}
 		}
-		current, err := s.store.Run(ctx, run.ID)
+		current, err := s.store.ReadRun(ctx, run.ID)
 		if err == nil && model.Terminal(current.Status) {
 			return current
 		}
@@ -970,6 +984,15 @@ func (s *Server) waitForRun(ctx context.Context, run model.Run, timeout time.Dur
 				slog.Error("read completed trigger run failed", "run", run.ID, "error", err)
 			}
 			return run
+		}
+		if !waited && current.Status == "running" {
+			run = current
+			if s.exec.Wait(run.ID) != nil {
+				continue
+			}
+			if latest, err := s.store.ReadRun(ctx, run.ID); err == nil && model.Terminal(latest.Status) {
+				return latest
+			}
 		}
 		if current.Status != "queued" && current.Status != "pending" {
 			return current
@@ -983,6 +1006,8 @@ func (s *Server) waitForRun(ctx context.Context, run model.Run, timeout time.Dur
 		select {
 		case <-poll.C:
 		case <-ctx.Done():
+			return run
+		case <-s.shutdownCh:
 			return run
 		case <-deadline.C:
 			return run
@@ -1406,6 +1431,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if s.closing.Load() {
+			return
+		}
 		if timer == nil {
 			timer = time.NewTimer(streamPollInterval)
 		} else {
@@ -1413,6 +1441,8 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		}
 		select {
 		case <-r.Context().Done():
+			return
+		case <-s.shutdownCh:
 			return
 		case <-timer.C:
 		}

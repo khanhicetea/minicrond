@@ -47,8 +47,11 @@ type Supervisor struct {
 	// settled holds the definition of each worker whose loop ended on its own
 	// (operator stop, restart policy, exhaustion). Reconcile leaves such a
 	// worker down until its definition changes; Reload and Start clear it.
-	settled map[string]model.Definition
-	loops   sync.WaitGroup
+	settled     map[string]model.Definition
+	restartSeq  map[string]uint64
+	restartDefs map[string]model.Definition
+	restartGen  uint64
+	loops       sync.WaitGroup
 }
 
 // workerExecutor is the process lifecycle surface used by supervision.
@@ -91,11 +94,24 @@ func New(st *store.Store, ex *executor.Service, onExhausted ...func(model.Defini
 		workerDefs:    make(map[string]model.Definition),
 		retiring:      make(map[string]bool),
 		settled:       make(map[string]model.Definition),
+		restartSeq:    make(map[string]uint64),
+		restartDefs:   make(map[string]model.Definition),
 	}
+}
+
+func (s *Supervisor) bumpRestartLocked(name string) uint64 {
+	s.restartGen++
+	if s.restartSeq == nil {
+		s.restartSeq = make(map[string]uint64)
+	}
+	s.restartSeq[name] = s.restartGen
+	return s.restartGen
 }
 
 func (s *Supervisor) startLocked(d model.Definition) workerLoop {
 	d = d.Clone()
+	s.bumpRestartLocked(d.Name)
+	delete(s.restartDefs, d.Name)
 	s.failures[d.Name] = 0
 	delete(s.holds, d.Name)
 	ctx, cancel := context.WithCancel(s.ctx)
@@ -156,9 +172,19 @@ func (s *Supervisor) Reload(defs []model.Definition) error {
 			delete(desired, name)
 			continue
 		}
+		s.bumpRestartLocked(name)
+		delete(s.restartDefs, name)
 		cancel()
 		if done := s.workerDone[name]; done != nil {
 			waits = append(waits, done)
+		}
+	}
+	for name := range s.restartSeq {
+		want, ok := desired[name]
+		cur, running := s.workerDefs[name]
+		if !ok || !running || !sameDefinition(cur, want) {
+			s.bumpRestartLocked(name)
+			delete(s.restartDefs, name)
 		}
 	}
 	s.mu.Unlock()
@@ -218,9 +244,26 @@ func (s *Supervisor) Reconcile(defs []model.Definition) error {
 			delete(desired, name)
 			continue
 		}
+		s.bumpRestartLocked(name)
+		delete(s.restartDefs, name)
 		cancel()
 		if done := s.workerDone[name]; done != nil {
 			waits = append(waits, done)
+		}
+	}
+	for name := range s.restartSeq {
+		want, ok := enabled[name]
+		if !ok {
+			s.bumpRestartLocked(name)
+			delete(s.restartDefs, name)
+			continue
+		}
+		if cur, hasCur := s.workerDefs[name]; hasCur && !sameDefinition(cur, want) {
+			s.bumpRestartLocked(name)
+			delete(s.restartDefs, name)
+		} else if prev, hasPrev := s.restartDefs[name]; hasPrev && !sameDefinition(prev, want) {
+			s.bumpRestartLocked(name)
+			delete(s.restartDefs, name)
 		}
 	}
 	s.mu.Unlock()
@@ -510,6 +553,8 @@ func (s *Supervisor) held(name string) bool { s.mu.Lock(); defer s.mu.Unlock(); 
 func (s *Supervisor) Stop(name string) error {
 	s.mu.Lock()
 	s.holds[name] = true
+	s.bumpRestartLocked(name)
+	delete(s.restartDefs, name)
 	id := s.active[name]
 	s.mu.Unlock()
 	if id != "" {
@@ -527,6 +572,10 @@ func (s *Supervisor) StartDefinition(d model.Definition) error {
 	if err := s.resetExhaustion(d.Name); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	s.bumpRestartLocked(d.Name)
+	delete(s.restartDefs, d.Name)
+	s.mu.Unlock()
 	return s.startDefinitionLocked(d)
 }
 
@@ -585,6 +634,11 @@ func (s *Supervisor) Restart(d model.Definition) error {
 		return executor.ErrShutdown
 	}
 	epoch := s.epochLocked(d.Name)
+	seq := s.bumpRestartLocked(d.Name)
+	if s.restartDefs == nil {
+		s.restartDefs = make(map[string]model.Definition)
+	}
+	s.restartDefs[d.Name] = d
 	s.loops.Go(func() {
 		if done != nil {
 			select {
@@ -596,11 +650,14 @@ func (s *Supervisor) Restart(d model.Definition) error {
 		s.lifecycle.Lock()
 		defer s.lifecycle.Unlock()
 		s.mu.Lock()
-		current := !s.closing && s.epochLocked(d.Name) == epoch
+		current := !s.closing && s.epochLocked(d.Name) == epoch && s.restartSeq[d.Name] == seq
+		if s.restartSeq[d.Name] == seq {
+			delete(s.restartDefs, d.Name)
+		}
 		s.mu.Unlock()
 		if !current {
 			return
-		} // a newer start/reload owns this worker now
+		} // a newer stop/start/reconcile/reload owns this worker now
 		if err := s.startDefinitionLocked(d); err != nil {
 			slog.Error("starting replacement worker failed", "worker", d.Name, "error", err)
 		}

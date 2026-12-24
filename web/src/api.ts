@@ -174,6 +174,7 @@ export const api = {
 
 export type LogStreamEvent =
   | { type: 'line'; frame: Frame }
+  | { type: 'gap'; after: number; first: number }
   | { type: 'backlog_done' }
   | { type: 'done' }
   | { type: 'dropped' };
@@ -242,6 +243,18 @@ export async function streamRunLogs(
       case 'done':
         onEvent({ type: 'done' });
         return;
+      case 'gap': {
+        if (data.length === 0) return;
+        try {
+          const parsed = JSON.parse(data.join('\n')) as { after?: unknown; first?: unknown };
+          if (typeof parsed.after === 'number' && typeof parsed.first === 'number') {
+            onEvent({ type: 'gap', after: parsed.after, first: parsed.first });
+          }
+        } catch {
+          // Ignore malformed gap payload.
+        }
+        return;
+      }
       case 'dropped':
         onEvent({ type: 'dropped' });
         return;

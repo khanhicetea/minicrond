@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -502,5 +503,63 @@ func TestBatchedRemoveFailureQuarantinesWithoutDeadlock(t *testing.T) {
 	}
 	if bufferExists(t, dir, "other") {
 		t.Fatal("the other run of the batch was not archived and removed")
+	}
+}
+
+func TestStopArchiverSyncsFinalArchiveRenamesAndStopsTimer(t *testing.T) {
+	smallFileChunks(t, 4<<10)
+	s, ldb, _ := newArchiveStore(t)
+	// Long sync interval so the background timer will not fire on its own.
+	s.syncInterval.Store(int64(time.Hour))
+	s.syncMaxDirty.Store(1 << 30)
+	var syncedMu sync.Mutex
+	var synced []string
+	s.syncFile = func(f *os.File) error {
+		syncedMu.Lock()
+		synced = append(synced, f.Name())
+		syncedMu.Unlock()
+		return nil
+	}
+	s.StartArchiver()
+	w, err := s.Open("run2", "job", model.KindJob, WriterOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Pipe(Stdout, bytes.NewReader(randomLines(10, 200))); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close("run2"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := s.StopArchiver(ctx); err != nil {
+		t.Fatalf("StopArchiver: %v", err)
+	}
+	s.syncMu.Lock()
+	timer := s.syncTimer
+	sealedLen := len(s.sealed)
+	dirtyLen := len(s.dirty)
+	unsyncedLen := len(s.unsyncedSeals)
+	s.syncMu.Unlock()
+	if timer != nil {
+		t.Fatal("s.syncTimer is still armed after StopArchiver")
+	}
+	if sealedLen != 0 || dirtyLen != 0 || unsyncedLen != 0 {
+		t.Fatalf("unsynced state after StopArchiver: sealed=%d dirty=%d unsyncedSeals=%d", sealedLen, dirtyLen, unsyncedLen)
+	}
+	wantChunk := ldb.ChunkPath("run2", 1)
+	syncedMu.Lock()
+	foundChunk := false
+	for _, p := range synced {
+		if p == wantChunk {
+			foundChunk = true
+			break
+		}
+	}
+	gotSynced := append([]string(nil), synced...)
+	syncedMu.Unlock()
+	if !foundChunk {
+		t.Fatalf("StopArchiver did not sync archive file chunk %q; synced=%v", wantChunk, gotSynced)
 	}
 }

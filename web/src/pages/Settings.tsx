@@ -448,7 +448,10 @@ function ImportTab() {
           className="hidden"
           onChange={async event => {
             const file = event.target.files?.[0];
-            if (file) setContent(await file.text());
+            if (file) {
+              setContent(await file.text());
+              setPreview(null);
+            }
           }}
         />
         <button type="button" className="btn-sub mb-2" onClick={() => fileRef.current?.click()}>
@@ -457,7 +460,10 @@ function ImportTab() {
         <textarea
           className="mc-input min-h-[10rem]"
           value={content}
-          onChange={event => setContent(event.target.value)}
+          onChange={event => {
+            setContent(event.target.value);
+            setPreview(null);
+          }}
           placeholder={'[[job]]\nname = "example"\nschedule = "@every 10m"\ncommand = "echo hello"'}
           spellCheck={false}
         />

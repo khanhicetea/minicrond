@@ -948,7 +948,7 @@ func (s *Service) finishRun(id string, synced bool, status, reason string, code 
 		if err == nil {
 			return nil
 		}
-		if ctx.Err() != nil {
+		if errors.Is(err, store.ErrInvalidTransition) || ctx.Err() != nil {
 			return fmt.Errorf("persist terminal run state: %w", err)
 		}
 		if attempt < 4 {

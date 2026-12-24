@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'wouter';
 import { useQuery } from '@tanstack/react-query';
 import { Icon } from '../components/Icon';
@@ -7,7 +7,7 @@ import { RunStatusDot } from '../components/RunsTable';
 import { Badge, Button, Card, CardHeader, Facts, InlineAlert, KeyValues, Segmented, buttonClass, isFailedStatus, runStatusMeta } from '../components/ui';
 import { api, errorText } from '../api';
 import { useAuthState } from '../auth';
-import { jobQuery, runAlertsQuery, runQuery, runsQuery, useStopRun, useTriggerJob } from '../queries';
+import { jobQuery, runAlertsQuery, runQuery, runsQuery, useStopRun, useTriggerJob, useWorkerAction } from '../queries';
 import { downloadFile } from '../lib/download';
 import { formatBytes, formatDayTime, formatSpan, formatTimestamp, shortId, shortRunId } from '../lib/format';
 import { jobPath } from '../lib/routes';
@@ -32,9 +32,19 @@ export default function RunDetail() {
   const id = params.id ?? '';
   const [, navigate] = useLocation();
   const run = useQuery(runQuery(id));
-  const alerts = useQuery({ ...runAlertsQuery(id), enabled: Boolean(id) && run.isSuccess });
+  const active = run.data ? isActiveRun(run.data) : false;
+  const alerts = useQuery({ ...runAlertsQuery(id, active), enabled: Boolean(id) && run.isSuccess });
+  const prevActive = useRef<{ id: string; active: boolean }>({ id, active });
+  useEffect(() => {
+    const was = prevActive.current;
+    prevActive.current = { id, active };
+    if (was.id === id && was.active && !active) {
+      void alerts.refetch();
+    }
+  }, [id, active, alerts.refetch]);
   const stop = useStopRun();
   const trigger = useTriggerJob();
+  const workerAction = useWorkerAction();
   const [actionError, setActionError] = useState('');
   const [copied, setCopied] = useState<'' | 'id' | 'curl'>('');
   const [filter, setFilter] = useState<FilterKey>('all');
@@ -48,7 +58,6 @@ export default function RunDetail() {
 
   const data = run.data;
   const meta = runStatusMeta(data.status);
-  const active = isActiveRun(data);
   const failed = isFailedStatus(data.status);
   const definition = jobDetail.data?.definition;
   const configOwned = definition?.source === 'config';
@@ -78,6 +87,14 @@ export default function RunDetail() {
       onSuccess: next => navigate(`/runs/${encodeURIComponent(next.run_id)}`),
       onError: err => setActionError(errorText(err)),
     });
+  };
+
+  const restartWorker = () => {
+    setActionError('');
+    workerAction.mutate(
+      { name: data.job, action: 'restart' },
+      { onError: err => setActionError(errorText(err)) },
+    );
   };
 
   const summary = [
@@ -132,6 +149,10 @@ export default function RunDetail() {
           {active ? (
             <Button variant="danger" icon="square" busy={stop.isPending} onClick={() => stop.mutate(id, { onError: err => setActionError(errorText(err)) })}>
               Stop
+            </Button>
+          ) : data.kind === 'worker' ? (
+            <Button variant="primary" icon="rotate-ccw" busy={workerAction.isPending} disabled={definition?.enabled === false} onClick={restartWorker}>
+              Restart worker
             </Button>
           ) : (
             !configOwned && (

@@ -49,6 +49,7 @@ export default function LogViewer({ runId, footer, errorTail = false }: { runId:
   const [lines, setLines] = useState<LogLine[]>([]);
   const [phase, setPhase] = useState<Phase>('loading');
   const [error, setError] = useState('');
+  const [gap, setGap] = useState<{ after: number; first: number } | null>(null);
   const [streamFilter, setStreamFilter] = useState<StreamFilter>('all');
   const [query, setQuery] = useState('');
   const [wrap, setWrap] = useState(true);
@@ -72,6 +73,7 @@ export default function LogViewer({ runId, footer, errorTail = false }: { runId:
     setLines([]);
     setPhase('loading');
     setError('');
+    setGap(null);
     stickRef.current = true;
     setFollow(true);
     setPage(0);
@@ -110,22 +112,33 @@ export default function LogViewer({ runId, footer, errorTail = false }: { runId:
     });
 
     (async () => {
-      for (let attempt = 0; !closed && !controller.signal.aborted; attempt += 1) {
+      let attempt = 0;
+      while (!closed && !controller.signal.aborted) {
         try {
           if (sequence === 0) {
             const backlog = await api.logFrames(runId, 0, 5000, controller.signal);
             if (controller.signal.aborted) return;
             push(backlog.items);
-            if (backlog.items.length > 0) sequence = Math.max(...backlog.items.map(item => item.sequence));
+            if (backlog.items.length > 0) {
+              if (backlog.items[0].sequence > 1) {
+                setGap({ after: 0, first: backlog.items[0].sequence });
+              }
+              sequence = Math.max(...backlog.items.map(item => item.sequence));
+            }
           }
           await streamRunLogs(runId, sequence, event => {
             switch (event.type) {
               case 'line':
                 if (event.frame.sequence <= sequence) break;
+                attempt = 0;
                 sequence = event.frame.sequence;
                 push([event.frame]);
                 break;
+              case 'gap':
+                setGap({ after: event.after, first: event.first });
+                break;
               case 'backlog_done':
+                attempt = 0;
                 setPhase('live');
                 break;
               case 'done':
@@ -144,6 +157,7 @@ export default function LogViewer({ runId, footer, errorTail = false }: { runId:
           if (attempt < MAX_RETRIES) {
             setPhase('backlog');
             await retry(attempt);
+            attempt += 1;
           } else {
             setPhase('error');
             setError('Log stream disconnected. Reload this run to retry.');
@@ -159,6 +173,7 @@ export default function LogViewer({ runId, footer, errorTail = false }: { runId:
           if (attempt < MAX_RETRIES) {
             setPhase('backlog');
             await retry(attempt);
+            attempt += 1;
             continue;
           }
           setPhase('error');
@@ -322,6 +337,11 @@ export default function LogViewer({ runId, footer, errorTail = false }: { runId:
 
       <div className="flex flex-wrap items-center gap-2 border-b border-line-subtle px-4 py-1.5 text-xs">
         <Badge tone={phaseTone}>{phaseLabel}</Badge>
+        {gap && (
+          <Badge tone="warn">
+            {gap.after > 0 ? `Gap: lines #${gap.after + 1}–#${gap.first - 1} pruned` : `Earlier lines pruned (starts at #${gap.first})`}
+          </Badge>
+        )}
         <span className="faint">{`${visible.length} shown · ${filtered.length} matching · ${lines.length} buffered`}</span>
         {pageCount > 1 && (
           <div className="ml-auto flex items-center gap-2">

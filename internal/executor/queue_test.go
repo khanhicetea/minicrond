@@ -191,6 +191,7 @@ func TestQueuedItemRevalidatesDefinition(t *testing.T) {
 	blocker, bh := putJob(t, st, parallelJob("blocker", "sleep 1"))
 	disabled, dh := putJob(t, st, parallelJob("to-disable", "echo should-not-run"))
 	deleted, delh := putJob(t, st, parallelJob("to-delete", "echo should-not-run"))
+	converted, ch := putJob(t, st, parallelJob("to-worker", "echo should-not-run"))
 	edited, eh := putJob(t, st, parallelJob("to-edit", "echo old"))
 	if _, err := s.Trigger(t.Context(), blocker, bh, "manual", nil); err != nil {
 		t.Fatal(err)
@@ -199,7 +200,7 @@ func TestQueuedItemRevalidatesDefinition(t *testing.T) {
 	for _, q := range []struct {
 		d model.Definition
 		h string
-	}{{disabled, dh}, {deleted, delh}, {edited, eh}} {
+	}{{disabled, dh}, {deleted, delh}, {converted, ch}, {edited, eh}} {
 		r, err := s.Trigger(t.Context(), q.d, q.h, "manual", nil)
 		if err != nil || r.Status != "queued" {
 			t.Fatalf("queue %s: %s, %v", q.d.Name, r.Status, err)
@@ -207,8 +208,9 @@ func TestQueuedItemRevalidatesDefinition(t *testing.T) {
 		ids[q.d.Name] = r.ID
 	}
 	ctx := t.Context()
-	// Disabling through a definition update is only noticed when the drain takes
-	// the item; DeleteDefinition drops its queued items immediately (store).
+	// PutDefinition (when disabling) and DeleteDefinition drop queued items
+	// immediately in the store; changing a job into a worker is noticed when
+	// the drain loop revalidates the item.
 	off := disabled
 	disabledFlag := false
 	off.Enabled = &disabledFlag
@@ -216,6 +218,13 @@ func TestQueuedItemRevalidatesDefinition(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := st.DeleteDefinition(ctx, "to-delete", "test"); err != nil {
+		t.Fatal(err)
+	}
+	asWorker := converted
+	asWorker.Kind = model.KindWorker
+	asWorker.Schedule = ""
+	asWorker.Restart = "never"
+	if _, err := st.PutDefinition(ctx, asWorker, converted.Revision, "test"); err != nil {
 		t.Fatal(err)
 	}
 	newDef := edited
@@ -233,6 +242,9 @@ func TestQueuedItemRevalidatesDefinition(t *testing.T) {
 	}
 	if got := waitTerminal(t, st, ids["to-delete"], 10*time.Second); got.Status != "skipped" || got.EndReason != "definition_removed" {
 		t.Fatalf("deleted item = %s/%s", got.Status, got.EndReason)
+	}
+	if got := waitTerminal(t, st, ids["to-worker"], 10*time.Second); got.Status != "skipped" || got.EndReason != "definition_removed" {
+		t.Fatalf("converted item = %s/%s", got.Status, got.EndReason)
 	}
 	got := waitTerminal(t, st, ids["to-edit"], 10*time.Second)
 	if got.Status != "succeeded" || got.Revision != saved.Revision || got.DefinitionHash != newHash {

@@ -106,3 +106,62 @@ func TestPipeLongLineSpansReads(t *testing.T) {
 		t.Fatalf("payloads: %q, %d bytes, %q flags %v", frames[0].Payload, len(frames[1].Payload), frames[2].Payload, frames[2].Flags)
 	}
 }
+
+func TestPipeDropNewFlushesPriorPendingFrames(t *testing.T) {
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each frame is 24 + len(payload). Allow two 5-byte frames (58 bytes),
+	// so the third line hits drop_new on the flushing end of the read batch.
+	w, err := s.Open("run", "job", model.KindJob, WriterOptions{MaxBytes: 60, DropNew: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close("run")
+	if err := w.Pipe(Stdout, bytes.NewReader([]byte("line1\nline2\nline3\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if w.pendFrames != 0 || w.pendRaw != 0 {
+		t.Fatalf("pending after drop_new batch: %d frames, %d bytes", w.pendFrames, w.pendRaw)
+	}
+	if !w.truncated {
+		t.Fatal("expected writer to be marked truncated")
+	}
+	frames, err := s.Read("run", 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 2 || string(frames[0].Payload) != "line1" || string(frames[1].Payload) != "line2" {
+		t.Fatalf("readable frames before Close = %+v, want line1 and line2", frames)
+	}
+}
+
+func TestFlushLockedFailureRollsBackAccounting(t *testing.T) {
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := s.Open("run", "job", model.KindJob, WriterOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close("run")
+	if err := w.Write(Stdout, []byte("ok"), 0); err != nil {
+		t.Fatal(err)
+	}
+	w.mu.Lock()
+	totalBefore, bufferedBefore, chunkRawBefore := w.total, w.buffered, w.chunkRaw
+	// Close the underlying chunk file so flushLocked fails on write.
+	_ = w.file.Close()
+	_, writeErr := w.writeLocked(Stdout, []byte("fail-line"), 0, true)
+	totalAfter, bufferedAfter, chunkRawAfter := w.total, w.buffered, w.chunkRaw
+	w.mu.Unlock()
+	if writeErr == nil {
+		t.Fatal("expected writeLocked to fail on closed file")
+	}
+	if totalAfter != totalBefore || bufferedAfter != bufferedBefore || chunkRawAfter != chunkRawBefore {
+		t.Fatalf("accounting after flushLocked failure = (total=%d buffered=%d chunkRaw=%d), want (%d, %d, %d)",
+			totalAfter, bufferedAfter, chunkRawAfter, totalBefore, bufferedBefore, chunkRawBefore)
+	}
+}

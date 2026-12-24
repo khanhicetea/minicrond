@@ -2,8 +2,8 @@
 
 A small, trustworthy local job scheduler and process supervisor in a
 single binary: durable cron jobs, supervised workers, compressed tagged
-logs, a REST + SSE API, and an embedded web UI. Linux. Current release: 0.7.1
-([release notes](docs/releases/v0.7.1.md)).
+logs, a REST + SSE API, and an embedded web UI. Linux
+([release notes](docs/releases/)).
 
 ```
 CGO_ENABLED=0 go build -o minicrond ./cmd/minicrond
@@ -47,7 +47,7 @@ database or log storage fails ([ADR-16](docs/adr/0016-execution-first.md)).
 | API | REST `/api/v1/*` + SSE log stream, OpenAPI 3.1 contract served at `/openapi.json`, `/healthz` + `/readyz` |
 | Web UI | Jobs & Workers, definition editor (schema-validated) with cloning, run history + live logs, run metrics (15m–30d), settings & diagnostics — embedded in the binary |
 | Alerts | DB-backed Telegram channels managed in the UI/API; jobs/workers opt in with `alerts`; each channel picks the run statuses it delivers (`notify_on`: failed, timeout, skipped, missed, succeeded, worker exhausted), asynchronously with retries |
-| CLI | `list`, `run --wait`, `logs -f`, `status`, `reload`, `import`, `crontab` (interactive migration), `export`, `token --rotate`, `schema`, `service install/uninstall` (systemd) |
+| CLI | `list`, `run --wait`, `start`/`stop`/`restart`, `runs`, `logs -f`, `delete`, `status`, `reload`, `import`, `crontab` (interactive migration), `export`, `token --rotate`, `schema`, `service install/uninstall` (systemd) |
 
 ## Usage
 

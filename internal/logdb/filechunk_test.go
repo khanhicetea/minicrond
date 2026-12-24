@@ -3,6 +3,7 @@ package logdb
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -132,4 +133,50 @@ func TestDeletionsRemoveArchivedFiles(t *testing.T) {
 			t.Fatal("run deletion did not remove exactly the run's files")
 		}
 	})
+}
+
+func TestDeleteRunsRejectsInvalidRunIDsAndRemovesFileChunkDirs(t *testing.T) {
+	dir := t.TempDir()
+	l, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	now := time.Now().UTC()
+
+	sentinel := filepath.Join(dir, "sentinel.txt")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	putFileChunk(t, l, "keep", 1, 128, now)
+	putFileChunk(t, l, "file-del", 1, 128, now)
+	if err := l.PutChunks(t.Context(), "blob-del", "job", "job", now, []Chunk{
+		{Number: 1, First: 1, Last: 1, RawBytes: 10, Blob: []byte("blob")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []string{"", ".", "..", "a/b", `a\b`, "a.b"} {
+		if err := l.DeleteRuns(t.Context(), []string{bad}); err == nil {
+			t.Errorf("DeleteRuns(%q) succeeded, want error", bad)
+		}
+		if !exists(t, l.ChunkPath("keep", 1)) {
+			t.Fatalf("DeleteRuns(%q) deleted log-archive/keep", bad)
+		}
+		if !exists(t, sentinel) {
+			t.Fatalf("DeleteRuns(%q) deleted dataDir sentinel", bad)
+		}
+	}
+
+	// Deleting a mix of blob-only and file-chunk runs removes only the file-chunk
+	// run's directory and leaves other runs untouched.
+	if err := l.DeleteRuns(t.Context(), []string{"blob-del", "file-del"}); err != nil {
+		t.Fatalf("DeleteRuns valid: %v", err)
+	}
+	if exists(t, l.RunFilesDir("file-del")) {
+		t.Fatal("file-del archive directory was not removed")
+	}
+	if !exists(t, l.ChunkPath("keep", 1)) || !exists(t, sentinel) {
+		t.Fatal("unrelated files were removed")
+	}
 }

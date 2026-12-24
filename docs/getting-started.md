@@ -101,15 +101,17 @@ provides:
 
 - **Jobs & Workers** — default page; list, create, clone, and edit definitions with schema-
   validated forms; enable/disable; trigger; start/stop/restart workers
-- **Runs** — searchable history with filters
-- **Run detail** — metadata plus live SSE log streaming (stdout/stderr
+- **Runs** — two-pane searchable history with inline live log output
+- **Run detail** — metadata, alert deliveries, and live SSE log streaming (stdout/stderr
   tagged, ANSI rendered)
 - **Metrics** — run counts by outcome over 15m…30d windows
-- **Settings** — token fingerprint, schema version, diagnostics
+- **Monitor** — live daemon and host resource view
+- **Settings** — daemon diagnostics, alert channels, and TOML import/export
 
 To clone a job or worker, choose **Clone** from its actions menu or editor.
 The editor copies its settings and leaves the name blank. Enter a unique name,
-adjust any settings, then click **Save** to create the new definition.
+adjust any settings, then click **Create job** (or **Create worker**) to create
+the new definition.
 
 The UI shell and its bundled assets are public; every `/api/` endpoint
 requires the bearer token.

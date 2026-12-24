@@ -255,3 +255,45 @@ func TestRemoveRunWithoutBuffer(t *testing.T) {
 		t.Fatalf("removeRun on a read-only root = %v, want EACCES", err)
 	}
 }
+
+func TestInvalidRunIDRejectedOnReadAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "logs")
+	s, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(dir, "keep.txt")
+	if err := os.WriteFile(sentinel, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := s.Open("good", "job", model.KindJob, WriterOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Write(Stdout, []byte("hello"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close("good"); err != nil {
+		t.Fatal(err)
+	}
+	badIDs := []string{"", ".", "..", "a/b", `a\b`, "a.b"}
+	for _, id := range badIDs {
+		if _, err := s.ReadContext(t.Context(), id, 0, 10); err == nil {
+			t.Errorf("ReadContext(%q) succeeded, want error", id)
+		}
+		if err := s.DeleteContext(t.Context(), id); err == nil {
+			t.Errorf("DeleteContext(%q) succeeded, want error", id)
+		}
+	}
+	deleted, err := s.DeleteRunsContext(t.Context(), append([]string{"good"}, badIDs...))
+	if err == nil {
+		t.Fatal("DeleteRunsContext with invalid IDs succeeded without error")
+	}
+	if len(deleted) != 1 || deleted[0] != "good" {
+		t.Fatalf("DeleteRunsContext deleted = %v, want [good]", deleted)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("sentinel file removed by invalid run id: %v", err)
+	}
+}

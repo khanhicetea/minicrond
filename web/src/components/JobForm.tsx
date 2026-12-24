@@ -5,7 +5,7 @@ import { alertChannelsQuery } from '../queries';
 import { Icon } from './Icon';
 import { Button, ChoiceCards, Field, FormSection, Segmented, SwitchRow, UnitInput } from './ui';
 import type { Definition } from '../types';
-import { buildCron, cronSelectValues, humanizeSchedule, nextFires, parseSchedule } from '../lib/cron';
+import { buildCron, cronSelectValues, humanizeSchedule, isValidTimezone, nextFires, parseSchedule } from '../lib/cron';
 import { TIMEZONES } from '../lib/timezones';
 import { commandToArgv } from '../lib/command-argv';
 
@@ -507,7 +507,7 @@ function ScheduleSection({ draft, disabled, id, sectionId, step, errors, now, on
               {fires.map((fire, index) => (
                 <li key={fire}>
                   <Icon name="clock" size={12} className="faint shrink-0" />
-                  {new Date(fire).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                  {new Date(fire).toLocaleString(undefined, { timeZone: isValidTimezone(tz) ? tz : 'UTC', weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
                   {index === 0 && <span className="chip chip-info !px-1.5 !py-0 !text-[0.625rem]">next</span>}
                 </li>
               ))}

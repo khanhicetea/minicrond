@@ -12,7 +12,7 @@ import { jobPath } from '../lib/routes';
 import { RunGraph } from '../components/RunGraph';
 import { memoryMiB } from '../lib/resources';
 import { useOverview } from '../lib/attention';
-import { runQuery, useStopRun, useTriggerJob } from '../queries';
+import { runQuery, useStopRun, useTriggerJob, useWorkerAction } from '../queries';
 import { isActiveRun, type Definition, type Run, type WorkerState } from '../types';
 
 /** Runs shown when a job is first expanded, and how many each "Load more" adds. */
@@ -83,6 +83,7 @@ export default function Runs() {
   const selectedRun = listed.find(run => run.run_id === runId) ?? (detail.data?.job === selectedJob ? detail.data : undefined);
   const trigger = useTriggerJob();
   const stop = useStopRun();
+  const workerAction = useWorkerAction();
 
   const go = (job: string, run = '') => {
     setActionError('');
@@ -108,6 +109,15 @@ export default function Runs() {
       onSuccess: next => go(selectedJob, next.run_id),
       onError: err => setActionError(errorText(err)),
     });
+  };
+
+  const restartWorker = () => {
+    if (!selectedJob) return;
+    setActionError('');
+    workerAction.mutate(
+      { name: selectedJob, action: 'restart' },
+      { onError: err => setActionError(errorText(err)) },
+    );
   };
 
   const q = jobSearch.trim().toLowerCase();
@@ -245,10 +255,13 @@ export default function Runs() {
             run={detail.data}
             latest={detail.data.run_id === listed[0]?.run_id}
             configOwned={configOwned}
+            workerDisabled={selectedDefinition?.enabled === false}
             rerunBusy={trigger.isPending}
+            restartBusy={workerAction.isPending}
             stopBusy={stop.isPending}
             actionError={actionError}
             onRerun={rerun}
+            onRestart={restartWorker}
             onStop={() => {
               setActionError('');
               stop.mutate(detail.data.run_id, { onError: err => setActionError(errorText(err)) });
@@ -265,20 +278,26 @@ function RunOutput({
   run,
   latest,
   configOwned,
+  workerDisabled,
   rerunBusy,
+  restartBusy,
   stopBusy,
   actionError,
   onRerun,
+  onRestart,
   onStop,
   onDownloadError,
 }: {
   run: Run;
   latest: boolean;
   configOwned: boolean;
+  workerDisabled: boolean;
   rerunBusy: boolean;
+  restartBusy: boolean;
   stopBusy: boolean;
   actionError: string;
   onRerun: () => void;
+  onRestart: () => void;
   onStop: () => void;
   onDownloadError: (message: string) => void;
 }) {
@@ -313,6 +332,10 @@ function RunOutput({
             {active ? (
               <Button size="sm" variant="danger" icon="square" busy={stopBusy} onClick={onStop}>
                 Stop
+              </Button>
+            ) : run.kind === 'worker' ? (
+              <Button size="sm" variant="primary" icon="rotate-ccw" busy={restartBusy} disabled={workerDisabled} onClick={onRestart}>
+                Restart worker
               </Button>
             ) : !configOwned ? (
               <Button size="sm" variant="primary" icon="play" busy={rerunBusy} onClick={onRerun}>

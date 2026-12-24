@@ -267,7 +267,7 @@ export default function Metrics() {
             ) : (
               <p className="text-xs faint">{alerts.isError ? 'Alert metrics are unavailable.' : alerts.isPending ? 'Loading…' : 'No alerts delivered yet.'}</p>
             )}
-            <Link href="/settings" className="mt-3 inline-block text-sm text-link hover:text-link-hover">Alert channels →</Link>
+            <Link href="/settings?tab=alerts" className="mt-3 inline-block text-sm text-link hover:text-link-hover">Alert channels →</Link>
           </section>
 
           <section className="panel p-4 sm:p-5" aria-labelledby="metrics-daemon">

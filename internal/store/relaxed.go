@@ -67,6 +67,9 @@ func discard(conn *sql.Conn) {
 // (about 8 µs of 19 µs per write in BenchmarkRelaxed on ext4). It is prepared
 // before the connection is pinned: preparing needs that same connection.
 func (s *Store) execRelaxedPrepared(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if !s.syncFull || s.readOnly {
+		return s.stmts.Exec(ctx, query, args...)
+	}
 	stmt, err := s.stmts.Prepare(ctx, query)
 	if err != nil {
 		return s.execRelaxed(ctx, query, args...)

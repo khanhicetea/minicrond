@@ -49,7 +49,7 @@ The SPA switches to a compact layout when it runs inside another page's
 iframe (detected with `window.self !== window.top`) or when it is opened with
 `?embed=1` (remembered for the browser tab). It sets `data-embed="true"` on
 `<html>`: the header drops the product name and collapses search to an icon,
-gains an "Open in a new tab" button, and the three Runs panes narrow so the
+gains an "Open in a new tab" button, and the two Runs panes narrow so the
 log keeps most of a ~1000 px frame. Nothing about the bundle contract or the
 API changes. Framing still needs the daemon/gateway to allow it
 (`frame-ancestors`, see below).

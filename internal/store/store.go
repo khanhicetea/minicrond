@@ -398,6 +398,11 @@ func (s *Store) ImportDefinitions(ctx context.Context, defs []model.Definition, 
 			if _, err = tx.ExecContext(ctx, "UPDATE definitions SET kind=?,spec=?,spec_hash=?,revision=?,enabled=?,updated_us=?,deleted_us=NULL WHERE definition_id=?", d.Kind, string(b), hash, rev, d.IsEnabled(), now, id); err != nil {
 				return err
 			}
+			if !d.IsEnabled() {
+				if err = dropDefinitionQueued(ctx, tx, id, "definition_disabled", time.UnixMicro(now)); err != nil {
+					return err
+				}
+			}
 		}
 		if _, err = tx.ExecContext(ctx, "INSERT INTO definition_revisions(definition_id,revision,spec,spec_hash,actor,at_us) VALUES(?,?,?,?,?,?)", id, rev, string(b), hash, actor, now); err != nil {
 			return err
@@ -456,6 +461,11 @@ func (s *Store) SyncConfigDefinitions(ctx context.Context, defs []model.Definiti
 			if _, err := tx.ExecContext(ctx, "UPDATE definitions SET kind=?,spec=?,spec_hash=?,revision=?,enabled=?,updated_us=?,deleted_us=NULL WHERE definition_id=?", d.Kind, string(b), hash, rev, d.IsEnabled(), now, id); err != nil {
 				return err
 			}
+			if !d.IsEnabled() {
+				if err := dropDefinitionQueued(ctx, tx, id, "definition_disabled", time.UnixMicro(now)); err != nil {
+					return err
+				}
+			}
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO definition_revisions(definition_id,revision,spec,spec_hash,actor,at_us) VALUES(?,?,?,?,?,?)", id, rev, string(b), hash, "config", now); err != nil {
 			return err
@@ -464,19 +474,23 @@ func (s *Store) SyncConfigDefinitions(ctx context.Context, defs []model.Definiti
 			return err
 		}
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT name FROM definitions WHERE source='config' AND deleted_us IS NULL")
+	rows, err := tx.QueryContext(ctx, "SELECT definition_id,name FROM definitions WHERE source='config' AND deleted_us IS NULL")
 	if err != nil {
 		return err
 	}
-	var removed []string
+	type removedDef struct {
+		id   int64
+		name string
+	}
+	var removed []removedDef
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var r removedDef
+		if err := rows.Scan(&r.id, &r.name); err != nil {
 			rows.Close()
 			return err
 		}
-		if !seen[name] {
-			removed = append(removed, name)
+		if !seen[r.name] {
+			removed = append(removed, r)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -484,11 +498,14 @@ func (s *Store) SyncConfigDefinitions(ctx context.Context, defs []model.Definiti
 		return err
 	}
 	rows.Close()
-	for _, name := range removed {
-		if _, err := tx.ExecContext(ctx, "UPDATE definitions SET deleted_us=?,enabled=0,updated_us=? WHERE name=?", now, now, name); err != nil {
+	for _, r := range removed {
+		if _, err := tx.ExecContext(ctx, "UPDATE definitions SET deleted_us=?,enabled=0,updated_us=? WHERE definition_id=?", now, now, r.id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO audit(at_us,actor,action,target) VALUES(?,?,?,?)", now, "config", "remove", name); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO audit(at_us,actor,action,target) VALUES(?,?,?,?)", now, "config", "remove", r.name); err != nil {
+			return err
+		}
+		if err := dropDefinitionQueued(ctx, tx, r.id, "definition_removed", time.UnixMicro(now)); err != nil {
 			return err
 		}
 	}
@@ -616,6 +633,11 @@ func (s *Store) putDefinition(ctx context.Context, d model.Definition, expected 
 		rev++
 		if _, err = tx.ExecContext(ctx, "UPDATE definitions SET kind=?,spec=?,spec_hash=?,revision=?,enabled=?,updated_us=?,deleted_us=NULL WHERE definition_id=?", d.Kind, string(b), hash, rev, d.IsEnabled(), now, id); err != nil {
 			return d, err
+		}
+		if !d.IsEnabled() {
+			if err = dropDefinitionQueued(ctx, tx, id, "definition_disabled", time.UnixMicro(now)); err != nil {
+				return d, err
+			}
 		}
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO definition_revisions(definition_id,revision,spec,spec_hash,actor,at_us) VALUES(?,?,?,?,?,?)", id, rev, string(b), hash, actor, now); err != nil {
@@ -1321,6 +1343,8 @@ func (s *Store) SetScheduleStateWithNext(ctx context.Context, definitionID int64
 	return s.setScheduleState(ctx, definitionID, hash, anchor, last, next)
 }
 
+const setScheduleStateSQL = `INSERT INTO schedule_state(definition_id,schedule_hash,anchor_us,last_fire_us,next_fire_us) VALUES(?,?,?,?,?) ON CONFLICT(definition_id) DO UPDATE SET schedule_hash=excluded.schedule_hash,anchor_us=excluded.anchor_us,last_fire_us=excluded.last_fire_us,next_fire_us=excluded.next_fire_us`
+
 func (s *Store) setScheduleState(ctx context.Context, definitionID int64, hash string, anchor, last, next time.Time) error {
 	var lastUS, nextUS any
 	if !last.IsZero() {
@@ -1332,7 +1356,7 @@ func (s *Store) setScheduleState(ctx context.Context, definitionID int64, hash s
 	// Relaxed (ADR-18): after a power loss the scheduler takes the last fire
 	// from the newest scheduled run row (LastScheduledFire), which is
 	// committed with the configured durability, and next_fire is display only.
-	_, err := s.execRelaxed(ctx, `INSERT INTO schedule_state(definition_id,schedule_hash,anchor_us,last_fire_us,next_fire_us) VALUES(?,?,?,?,?) ON CONFLICT(definition_id) DO UPDATE SET schedule_hash=excluded.schedule_hash,anchor_us=excluded.anchor_us,last_fire_us=excluded.last_fire_us,next_fire_us=excluded.next_fire_us`, definitionID, hash, anchor.UnixMicro(), lastUS, nextUS)
+	_, err := s.execRelaxedPrepared(ctx, setScheduleStateSQL, definitionID, hash, anchor.UnixMicro(), lastUS, nextUS)
 	return err
 }
 

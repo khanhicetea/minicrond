@@ -23,6 +23,9 @@ With no arguments the binary starts the daemon (same as `daemon`).
 | `GOGC` | unset (daemon uses `50`) | Go garbage-collector target. The daemon collects at +50% heap growth when this is unset; set `GOGC=100` for the Go default, or see [ADR-17](adr/0017-gc-pacing.md) |
 | `MINICROND_URL` | unset | Switch CLI to TCP/HTTP mode |
 | `MINICROND_TOKEN` | unset | Bearer token for `MINICROND_URL` and `export` |
+| `MINICROND_BASE_PATH` | unset | Serve the daemon UI and API under an absolute URL prefix (e.g. `/tools/minicrond`) |
+| `MINICROND_ALLOW_IFRAME` | unset | Allow embedding the web UI in an iframe (`1`/`true`/`*`, `'self'`, or allowed origin(s)) |
+| `MINICROND_INIT` | unset | Set to `0` to disable the built-in PID 1 init shim in containers |
 | `MINICROND_BIN` | — | Sandbox only: binary override used by `examples/local-test` |
 
 ## Commands
@@ -101,6 +104,36 @@ minicrond run NAME [--wait]
 
 Triggers an immediate run; `--wait` blocks until it finishes and prints the
 final status.
+
+### `start` / `stop` / `restart` — control a worker
+
+```sh
+minicrond start NAME
+minicrond stop NAME
+minicrond restart NAME
+```
+
+Runtime lifecycle control for a worker definition (including config-owned
+workers). `start` lifts an operator hold or exhaustion and starts the worker;
+`stop` stops the active run and holds it down; `restart` stops the active run
+and starts a replacement once it exits.
+
+### `runs` — recent runs of a definition
+
+```sh
+minicrond runs NAME [--limit N]
+```
+
+Prints recent runs for `NAME` as JSON (`--limit` defaults to 50, range 1–1000).
+
+### `delete` — remove a definition
+
+```sh
+minicrond delete NAME
+```
+
+Deletes a registry-owned job or worker definition (config-owned definitions are
+rejected). Past runs and logs are kept until retention removes them.
 
 ### `logs` — read a run's logs
 

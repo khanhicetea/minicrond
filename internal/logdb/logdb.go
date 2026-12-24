@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -224,18 +225,45 @@ func (l *LogDB) PutChunks(ctx context.Context, runID, job, kind string, at time.
 	if len(chunks) == 0 {
 		return nil
 	}
-	return l.writeTx(ctx, func(tx *sql.Tx) error { return l.putChunks(ctx, tx, runID, job, kind, at, chunks) })
+	now := at.UnixMicro()
+	return l.writeTx(ctx, func(tx *sql.Tx) error {
+		runStmt, err := l.txStmt(ctx, tx, putRunSQL)
+		if err != nil {
+			return err
+		}
+		defer runStmt.Close()
+		chunkStmt, err := l.txStmt(ctx, tx, putChunkSQL)
+		if err != nil {
+			return err
+		}
+		defer chunkStmt.Close()
+		return putChunksWith(ctx, runStmt, chunkStmt, runID, job, kind, now, chunks)
+	})
 }
 
 // PutRuns archives several runs in one transaction, so a burst of short runs
 // costs one commit (and one WAL fsync) instead of one per run (ADR-20).
 func (l *LogDB) PutRuns(ctx context.Context, at time.Time, runs []RunChunks) error {
+	if !slices.ContainsFunc(runs, func(r RunChunks) bool { return len(r.Chunks) > 0 }) {
+		return nil
+	}
+	now := at.UnixMicro()
 	return l.writeTx(ctx, func(tx *sql.Tx) error {
+		runStmt, err := l.txStmt(ctx, tx, putRunSQL)
+		if err != nil {
+			return err
+		}
+		defer runStmt.Close()
+		chunkStmt, err := l.txStmt(ctx, tx, putChunkSQL)
+		if err != nil {
+			return err
+		}
+		defer chunkStmt.Close()
 		for _, r := range runs {
 			if len(r.Chunks) == 0 {
 				continue
 			}
-			if err := l.putChunks(ctx, tx, r.RunID, r.Job, r.Kind, at, r.Chunks); err != nil {
+			if err := putChunksWith(ctx, runStmt, chunkStmt, r.RunID, r.Job, r.Kind, now, r.Chunks); err != nil {
 				return err
 			}
 		}
@@ -261,23 +289,12 @@ func (l *LogDB) txStmt(ctx context.Context, tx *sql.Tx, query string) (*sql.Stmt
 	return tx.PrepareContext(ctx, query)
 }
 
-func (l *LogDB) putChunks(ctx context.Context, tx *sql.Tx, runID, job, kind string, at time.Time, chunks []Chunk) error {
-	now := at.UnixMicro()
-	runStmt, err := l.txStmt(ctx, tx, putRunSQL)
-	if err != nil {
-		return err
-	}
-	defer runStmt.Close()
+func putChunksWith(ctx context.Context, runStmt, chunkStmt *sql.Stmt, runID, job, kind string, now int64, chunks []Chunk) error {
 	if _, err := runStmt.ExecContext(ctx, runID, job, kind, now, now); err != nil {
 		return err
 	}
-	stmt, err := l.txStmt(ctx, tx, putChunkSQL)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
 	for _, c := range chunks {
-		if _, err := stmt.ExecContext(ctx, runID, c.Number, c.First, c.Last, c.RawBytes, now, blobArg(c), c.FileBytes); err != nil {
+		if _, err := chunkStmt.ExecContext(ctx, runID, c.Number, c.First, c.Last, c.RawBytes, now, blobArg(c), c.FileBytes); err != nil {
 			return err
 		}
 	}
@@ -410,6 +427,10 @@ func (l *LogDB) EachChunk(ctx context.Context, runID string, after uint64, fn fu
 	}
 }
 
+func validRunID(runID string) bool {
+	return runID != "" && !strings.ContainsAny(runID, `./\`)
+}
+
 // DeleteRun removes a run and all of its archived chunks.
 func (l *LogDB) DeleteRun(ctx context.Context, runID string) error {
 	return l.DeleteRuns(ctx, []string{runID})
@@ -422,7 +443,15 @@ func (l *LogDB) DeleteRuns(ctx context.Context, runIDs []string) error {
 	if len(runIDs) == 0 {
 		return nil
 	}
+	for _, id := range runIDs {
+		if !validRunID(id) {
+			return fmt.Errorf("invalid run id %q", id)
+		}
+	}
+	var fileRuns []string
 	err := l.writeTx(ctx, func(tx *sql.Tx) error {
+		fileRuns = nil
+		hasFiles := make(map[string]bool)
 		for start := 0; start < len(runIDs); start += 128 {
 			page := runIDs[start:min(start+128, len(runIDs))]
 			args := make([]any, len(page))
@@ -430,10 +459,27 @@ func (l *LogDB) DeleteRuns(ctx context.Context, runIDs []string) error {
 				args[i] = id
 			}
 			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(page)), ",")
-			for _, table := range []string{"log_chunks", "log_runs"} {
-				if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE run_id IN ("+placeholders+")", args...); err != nil {
+			rows, err := tx.QueryContext(ctx, "DELETE FROM log_chunks WHERE run_id IN ("+placeholders+") RETURNING run_id, file_bytes", args...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var id string
+				var fileBytes int64
+				if err := rows.Scan(&id, &fileBytes); err != nil {
+					rows.Close()
 					return err
 				}
+				if fileBytes > 0 && validRunID(id) && !hasFiles[id] {
+					hasFiles[id] = true
+					fileRuns = append(fileRuns, id)
+				}
+			}
+			if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM log_runs WHERE run_id IN ("+placeholders+")", args...); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -441,7 +487,7 @@ func (l *LogDB) DeleteRuns(ctx context.Context, runIDs []string) error {
 	if err != nil {
 		return err
 	}
-	for _, id := range runIDs {
+	for _, id := range fileRuns {
 		if err := os.RemoveAll(l.RunFilesDir(id)); err != nil {
 			slog.Error("removing archived log files failed; the next start removes them", "run", id, "error", err)
 		}

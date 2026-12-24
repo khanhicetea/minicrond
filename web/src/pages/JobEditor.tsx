@@ -210,7 +210,7 @@ export default function JobEditor({ params }: JobEditorProps) {
                 Clone
               </Link>
             )}
-            <Link href={creating || !existingName ? '/jobs' : jobPath(existingName)} className={buttonClass('secondary')}>
+            <Link href="/jobs" className={buttonClass('secondary')}>
               {configOwned ? 'Back' : 'Cancel'}
             </Link>
             {saveButton}
@@ -296,16 +296,44 @@ export default function JobEditor({ params }: JobEditorProps) {
             </Button>
           )}
           <span className="ml-auto flex gap-2">
-            <Link href={creating || !existingName ? '/jobs' : jobPath(existingName)} className={buttonClass('ghost')}>
-              Discard
-            </Link>
+            {!creating && detail.data ? (
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  setDraft({ ...detail.data.definition });
+                  setDirty(false);
+                  setServerError('');
+                  setValidationVisible(false);
+                }}
+              >
+                Discard
+              </Button>
+            ) : (
+              <Link href="/jobs" className={buttonClass('ghost')}>
+                Discard
+              </Link>
+            )}
             {saveButton}
           </span>
         </div>
       )}
 
       {!creating && existingName && !configOwned && (
-        <EditExtras name={existingName} onDelete={() => remove.mutate(existingName, { onSuccess: () => navigate('/jobs') })} deleting={remove.isPending} />
+        <EditExtras
+          name={existingName}
+          onDelete={() => {
+            if (!window.confirm(`Delete definition "${existingName}"? Past runs and logs are kept until retention cleans them.`)) return;
+            setServerError('');
+            remove.mutate(existingName, {
+              onSuccess: () => {
+                setDirty(false);
+                navigate('/jobs');
+              },
+              onError: err => setServerError(errorText(err)),
+            });
+          }}
+          deleting={remove.isPending}
+        />
       )}
     </div>
   );

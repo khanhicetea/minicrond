@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // userPlan returns a per-user plan whose "home" is a temp dir and whose target
@@ -226,5 +229,42 @@ func TestWriteUserServiceConfigRejectsPathOutsideHome(t *testing.T) {
 	plan.configPath = filepath.Join(t.TempDir(), "elsewhere", "config.toml")
 	if err := writeServiceConfig(plan); err == nil || !strings.Contains(err.Error(), "not inside home") {
 		t.Fatalf("outside-home path accepted: %v", err)
+	}
+}
+
+func TestConfigBindPortRejectsUnsafeInputs(t *testing.T) {
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "valid.toml")
+	if err := os.WriteFile(valid, []byte("[server]\nbind = \"127.0.0.1:7510\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := configBindPort(valid); got != 7510 {
+		t.Fatalf("valid configBindPort = %d, want 7510", got)
+	}
+
+	link := filepath.Join(dir, "link.toml")
+	if err := os.Symlink(valid, link); err != nil {
+		t.Fatal(err)
+	}
+	if got := configBindPort(link); got != 0 {
+		t.Fatalf("symlink configBindPort = %d, want 0", got)
+	}
+
+	fifo := filepath.Join(dir, "fifo.toml")
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := configBindPort(fifo); got != 0 {
+		t.Fatalf("fifo configBindPort = %d, want 0", got)
+	}
+
+	oversized := filepath.Join(dir, "oversized.toml")
+	buf := bytes.NewBufferString("[server]\nbind = \"127.0.0.1:7511\"\n# ")
+	buf.Write(bytes.Repeat([]byte("a"), maxServiceConfigRead))
+	if err := os.WriteFile(oversized, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := configBindPort(oversized); got != 0 {
+		t.Fatalf("oversized configBindPort = %d, want 0", got)
 	}
 }

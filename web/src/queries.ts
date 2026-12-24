@@ -59,12 +59,15 @@ export const runQuery = (id: string) =>
     refetchInterval: query => (query.state.data && isActiveRun(query.state.data) ? 3_000 : false),
   });
 
-export const runAlertsQuery = (id: string) =>
+export const runAlertsQuery = (id: string, active = false) =>
   queryOptions({
     queryKey: keys.runAlerts(id),
     queryFn: () => api.runAlerts(id),
     select: data => data.items,
-    refetchInterval: 5_000,
+    refetchInterval: query => {
+      if (active) return 5_000;
+      return query.state.data?.items?.some(item => item.status === 'queued' || item.status === 'sending') ? 5_000 : false;
+    },
   });
 
 /**
