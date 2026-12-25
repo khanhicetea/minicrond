@@ -757,7 +757,7 @@ func TestQueuedRunDoesNotBlockExecutionDuringOutage(t *testing.T) {
 	a, ah := putJob(t, st, parallelJob("a", "true"))
 	marker := filepath.Join(t.TempDir(), "ran")
 	b, bhash := putJob(t, st, parallelJob("b", "touch "+marker))
-	w, wh := putJob(t, st, model.Definition{Name: "w", Kind: model.KindWorker, Command: "sleep 30", Shell: "/bin/sh", SuccessCodes: []int{0}})
+	w, wh := putJob(t, st, model.Definition{Name: "w", Kind: model.KindWorker, Command: "sleep 120", Shell: "/bin/sh", SuccessCodes: []int{0}})
 	for range 2 {
 		if _, err := s.Trigger(t.Context(), blocker, bh, "manual", nil); err != nil {
 			t.Fatal(err)
@@ -795,7 +795,11 @@ func TestQueuedRunDoesNotBlockExecutionDuringOutage(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("scheduled job did not run during the outage: %v", err)
 	}
-	if got := runStatus(t, st, queued.ID); got.Status != "queued" {
+	// Use ReadRun (read pool) so the assertion does not queue on the single writer
+	// connection behind background retries that are blocked by saboteur's lock.
+	if got, err := st.ReadRun(t.Context(), queued.ID); err != nil {
+		t.Fatal(err)
+	} else if got.Status != "queued" {
 		t.Fatalf("queued run during the outage = %s", got.Status)
 	}
 	if _, err := saboteur.Exec(`COMMIT`); err != nil {
