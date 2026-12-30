@@ -1,0 +1,6763 @@
+//! Hybrid live/archive zstd log store with flat buffer layout (ADR-24),
+//! adaptive plain->zstd capture (ADR-21), batched durability & archive-on-group-sync
+//! (ADR-8 1B, ADR-20, ADR-22), capture failure resilience (ADR-8 2A),
+//! orphan salvage & quarantine (ADR-10), and disk budget pressure reclamation.
+//!
+//! Ported from Go's `internal/logstore/` (`logstore.go`, `archive.go`, `budget.go`,
+//! `coordination.go`, `diagnostics.go`, `layout.go`, `quarantine.go`).
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Cursor, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime};
+
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
+use parking_lot::lock_api::RawRwLock as RawRwLockTrait;
+use parking_lot::{Condvar, Mutex, RawRwLock, RwLock};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use tokio_util::sync::CancellationToken;
+use zstd::bulk::Compressor;
+use zstd::stream::raw::Operation as _;
+use zstd::stream::{raw as zraw, read as zread, zio};
+use zstd::zstd_safe::{self, CParameter, DParameter};
+
+use crate::fault;
+use crate::logdb::{self, Chunk as DbChunk, LogDb, LogDbError, RunBatch};
+use crate::model::{rfc3339_nano, zero_utc};
+use crate::sqlite::PoolStats;
+
+// ============================================================================
+// Constants & Frame Types
+// ============================================================================
+
+/// Binary log frame format version.
+pub const VERSION: u8 = 1;
+
+/// Raw frame byte threshold before rotating to a new chunk file.
+pub const CHUNK_LIMIT: usize = 1 << 20;
+
+/// Match window size for per-writer and archive zstd encoders (128 KiB, WindowLog 17).
+pub const ENCODER_WINDOW: usize = 128 << 10;
+const ENCODER_WINDOW_LOG: u32 = 17;
+const DECODER_WINDOW_LOG_MAX: u32 = 24; // 16 MiB (matches Go WithDecoderMaxWindow(16<<20))
+
+/// Adaptive capture threshold: runs start in a plain chunk (raw zstd blocks,
+/// no encoder allocated) and promote to compressed chunks past this raw byte limit.
+pub const DEFAULT_PLAIN_LIMIT: usize = 16 << 10;
+
+/// Zstd frame header opening a plain chunk: magic + frame header descriptor (0x00)
+/// + 128 KiB window descriptor (7 << 3 = 0x38).
+pub const PLAIN_FRAME_HEADER: [u8; 6] = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 7 << 3];
+
+/// Bounds plain chunk images handed from sealed writers to the archiver in memory.
+pub const MAX_SEALED_IMAGES: i64 = 8 << 20;
+
+/// Maximum payload size of a single binary frame (16 MiB).
+pub const MAX_FRAME_PAYLOAD: usize = 16 << 20;
+
+/// Default group-sync interval and per-writer dirty-byte limit (ADR-8 1B).
+pub const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+pub const DEFAULT_SYNC_MAX_DIRTY: i64 = 1 << 20;
+
+/// Default capture recovery backoff bounds (ADR-8 2A).
+const DEFAULT_CAPTURE_RETRY_MIN: Duration = Duration::from_secs(1);
+const DEFAULT_CAPTURE_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Concurrent background archive workers.
+pub const ARCHIVE_WORKERS: usize = 2;
+
+/// Archive transaction batch bounds.
+const ARCHIVE_BATCH_BYTES: i64 = 8 << 20;
+const ARCHIVE_BATCH_CHUNKS: usize = 64;
+
+/// Compressed size from which a non-plain chunk is archived as an external file
+/// under `log-archive/` instead of an inline SQLite blob (ADR-20).
+pub const DEFAULT_FILE_CHUNK_MIN: i64 = 64 << 10;
+
+/// Maximum queued short runs combined into one archive transaction (ADR-20).
+const ARCHIVE_RUN_BATCH: usize = 32;
+
+/// Bounds deferred seals waiting for the next group sync; beyond it seals sync inline.
+const MAX_DEFERRED_SEALS: usize = 4096;
+
+/// Bounds how long a group-sync pass waits for the archiver to commit & remove
+/// queued short runs before fsyncing remaining buffers (ADR-22).
+const ARCHIVE_FLUSH_WAIT: Duration = Duration::from_millis(500);
+
+/// Default in-memory queue cap for sealed run IDs awaiting archival.
+const DEFAULT_MAX_ARCHIVE_QUEUE: usize = 4096;
+
+/// Bounds directory walk behind `ArchiveStats`.
+const MAX_ARCHIVE_STAT_DIRS: usize = 10_000;
+
+/// Consecutive non-DB orphan archive failures before moving a buffer to quarantine.
+const ORPHAN_QUARANTINE_AFTER: usize = 3;
+
+/// Quarantine directory name under the log root.
+pub const QUARANTINE_DIR: &str = ".quarantine";
+
+/// Read chunk size for pipe pumps (16 KiB).
+pub const PIPE_READ_BUFFER: usize = 16 << 10;
+
+/// Concurrent fsync workers within a group-sync or file-move pass.
+const SEAL_SYNC_WORKERS: usize = 8;
+
+/// Disk budget watermarks and headroom constants (ADR-10).
+const BUDGET_HIGH_PERCENT: i64 = 90;
+const BUDGET_LOW_PERCENT: i64 = 80;
+const FREE_LOW_DIVISOR: i64 = 4;
+const FREE_MAX_SHARE: i64 = 4;
+const DEFAULT_ACTIVE_TAIL_BYTES: i64 = 8 << 20;
+
+/// On-demand diagnostics tier usage cache TTL.
+const USAGE_MAX_AGE: Duration = Duration::from_secs(5);
+const MAX_DEGRADED_RUNS: usize = 10;
+const MAX_PURGE_LOG_LINES: usize = 50;
+
+/// Output stream identifier in binary and JSON frames.
+pub type Stream = u8;
+
+pub const STDOUT: Stream = 1;
+pub const STDERR: Stream = 2;
+pub const SYSTEM: Stream = 3;
+
+/// Frame flag bitmask.
+pub type Flags = u8;
+
+pub const FLAG_PARTIAL: Flags = 1 << 0;
+pub const FLAG_INVALID_UTF8: Flags = 1 << 1;
+pub const FLAG_TRUNCATED: Flags = 1 << 2;
+
+/// One captured log frame.
+///
+/// JSON layout strictly matches Go's `logstore.Frame`:
+/// `{ "sequence": u64, "timestamp": RFC3339Nano, "stream": u8, "flags": u8, "payload": base64 }`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Frame {
+    pub sequence: u64,
+    #[serde(with = "rfc3339_nano")]
+    pub timestamp: DateTime<Utc>,
+    pub stream: Stream,
+    pub flags: Flags,
+    #[serde(with = "base64_bytes")]
+    pub payload: Vec<u8>,
+}
+
+mod base64_bytes {
+    use super::*;
+
+    pub fn serialize<S>(bytes: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        serializer.serialize_str(&encoded)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        match opt {
+            None => Ok(Vec::new()),
+            Some(s) => base64::engine::general_purpose::STANDARD
+                .decode(s.as_bytes())
+                .map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+/// Errors returned by logstore operations.
+#[derive(Debug, thiserror::Error)]
+pub enum LogStoreError {
+    #[error("operation canceled")]
+    Canceled,
+    #[error("log writer closed")]
+    WriterClosed,
+    #[error("log writer has no open chunk")]
+    NoChunk,
+    #[error("invalid log run id {0:?}")]
+    InvalidRunId(String),
+    #[error("cannot delete logs of an active writer")]
+    ActiveWriter,
+    #[error("archive database: {0}")]
+    ArchiveDb(String),
+    #[error("corrupt log chunk quarantined: {0}")]
+    ChunkQuarantined(String),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    LogDb(#[from] LogDbError),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl LogStoreError {
+    pub fn is_canceled(&self) -> bool {
+        matches!(self, LogStoreError::Canceled)
+            || matches!(self, LogStoreError::LogDb(e) if e.is_canceled())
+    }
+
+    pub fn is_no_chunk(&self) -> bool {
+        matches!(self, LogStoreError::NoChunk)
+    }
+
+    pub fn is_writer_closed(&self) -> bool {
+        matches!(self, LogStoreError::WriterClosed)
+    }
+
+    pub fn is_archive_db(&self) -> bool {
+        matches!(self, LogStoreError::ArchiveDb(_))
+    }
+
+    pub fn is_chunk_quarantined(&self) -> bool {
+        matches!(self, LogStoreError::ChunkQuarantined(_))
+    }
+}
+
+fn is_canceled(cancel: Option<&CancellationToken>) -> bool {
+    cancel.is_some_and(CancellationToken::is_cancelled)
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn deserialize_null_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Vec<T>>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+// ============================================================================
+// Binary Frame Codec (24-byte Big-Endian Header + Payload)
+// ============================================================================
+
+/// Appends `f` in the 24-byte big-endian binary frame format to `dst`.
+pub fn append_frame(dst: &mut Vec<u8>, f: &Frame) {
+    dst.reserve(24 + f.payload.len());
+    dst.push(VERSION);
+    dst.push(f.stream);
+    dst.push(f.flags);
+    dst.push(0);
+    dst.extend_from_slice(&f.sequence.to_be_bytes());
+    dst.extend_from_slice(&f.timestamp.timestamp_micros().to_be_bytes());
+    dst.extend_from_slice(&(f.payload.len() as u32).to_be_bytes());
+    dst.extend_from_slice(&f.payload);
+}
+
+/// Writes `f` in the 24-byte big-endian binary frame format into `dst`.
+pub fn encode_frame(dst: &mut impl Write, f: &Frame) -> io::Result<()> {
+    let mut h = [0u8; 24];
+    encode_frame_with_header(dst, f, &mut h)
+}
+
+fn encode_frame_with_header(dst: &mut impl Write, f: &Frame, h: &mut [u8; 24]) -> io::Result<()> {
+    h[0] = VERSION;
+    h[1] = f.stream;
+    h[2] = f.flags;
+    h[3] = 0;
+    h[4..12].copy_from_slice(&f.sequence.to_be_bytes());
+    h[12..20].copy_from_slice(&f.timestamp.timestamp_micros().to_be_bytes());
+    h[20..24].copy_from_slice(&(f.payload.len() as u32).to_be_bytes());
+    dst.write_all(h)?;
+    dst.write_all(&f.payload)
+}
+
+/// Outcome of reading an exact number of bytes while distinguishing clean EOF at
+/// byte 0 from a mid-record truncated EOF (`io::ErrorKind::UnexpectedEof`).
+enum ExactRead {
+    Filled,
+    CleanEof,
+}
+
+fn read_exact_or_clean_eof(src: &mut impl Read, buf: &mut [u8]) -> io::Result<ExactRead> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match src.read(&mut buf[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(ExactRead::CleanEof);
+                }
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF mid-frame",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(ExactRead::Filled)
+}
+
+fn read_full(src: &mut impl Read, buf: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match src.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF in frame payload",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn discard_exact(src: &mut impl Read, mut n: usize) -> io::Result<()> {
+    let mut scratch = [0u8; 4096];
+    while n > 0 {
+        let want = n.min(scratch.len());
+        match src.read(&mut scratch[..want]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF while skipping frame payload",
+                ));
+            }
+            Ok(got) => n -= got,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Decodes one frame header (24 bytes) from `src`, returning `Ok(None)` on a
+/// clean EOF at byte 0.
+fn decode_header_with_buf(
+    src: &mut impl Read,
+    h: &mut [u8; 24],
+) -> Result<Option<(Frame, usize)>, io::Error> {
+    match read_exact_or_clean_eof(src, h)? {
+        ExactRead::CleanEof => return Ok(None),
+        ExactRead::Filled => {}
+    }
+    if h[0] != VERSION {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("unsupported log frame version {}", h[0]),
+        ));
+    }
+    let stream = h[1];
+    let flags = h[2];
+    let sequence = u64::from_be_bytes(h[4..12].try_into().unwrap());
+    let ts_us = i64::from_be_bytes(h[12..20].try_into().unwrap());
+    let timestamp = DateTime::<Utc>::from_timestamp_micros(ts_us).unwrap_or_else(zero_utc);
+    let payload_len = u32::from_be_bytes(h[20..24].try_into().unwrap()) as usize;
+    if payload_len > MAX_FRAME_PAYLOAD {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "log frame payload {} exceeds maximum {}",
+                payload_len, MAX_FRAME_PAYLOAD
+            ),
+        ));
+    }
+    Ok(Some((
+        Frame {
+            sequence,
+            timestamp,
+            stream,
+            flags,
+            payload: Vec::new(),
+        },
+        payload_len,
+    )))
+}
+
+/// Decodes one full frame from `src`, returning `Ok(None)` on clean EOF at byte 0.
+pub fn decode_frame(src: &mut impl Read) -> io::Result<Option<Frame>> {
+    let mut h = [0u8; 24];
+    let Some((mut f, n)) = decode_header_with_buf(src, &mut h)? else {
+        return Ok(None);
+    };
+    f.payload = vec![0u8; n];
+    if n > 0 {
+        read_full(src, &mut f.payload)?;
+    }
+    Ok(Some(f))
+}
+
+/// Writes a 3-byte little-endian zstd raw block header.
+fn put_raw_block_header(dst: &mut [u8], size: usize, last: bool) {
+    let mut v = (size as u32) << 3;
+    if last {
+        v |= 1;
+    }
+    dst[0] = v as u8;
+    dst[1] = (v >> 8) as u8;
+    dst[2] = (v >> 16) as u8;
+}
+
+/// Extracts concatenated raw-block frame payloads from a complete plain chunk.
+fn plain_records(chunk: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if !chunk.starts_with(&PLAIN_FRAME_HEADER) {
+        return Err("not a plain log chunk");
+    }
+    let mut rest = &chunk[PLAIN_FRAME_HEADER.len()..];
+    let mut first: Option<&[u8]> = None;
+    let mut out: Option<Vec<u8>> = None;
+    while rest.len() >= 3 {
+        let v = (rest[0] as u32) | ((rest[1] as u32) << 8) | ((rest[2] as u32) << 16);
+        let size = (v >> 3) as usize;
+        if ((v >> 1) & 3) != 0 || rest.len() < 3 + size {
+            return Err("malformed plain log chunk");
+        }
+        let block = &rest[3..3 + size];
+        rest = &rest[3 + size..];
+        if !block.is_empty() {
+            if first.is_none() && out.is_none() {
+                first = Some(block);
+            } else {
+                let buf = out.get_or_insert_with(|| {
+                    let prev = first.take().unwrap_or(&[]);
+                    let mut v = Vec::with_capacity(prev.len() + block.len() + rest.len());
+                    v.extend_from_slice(prev);
+                    v
+                });
+                buf.extend_from_slice(block);
+            }
+        }
+        if (v & 1) == 1 {
+            if !rest.is_empty() {
+                return Err("data after the end of a plain log chunk");
+            }
+            return Ok(match out {
+                Some(v) => v,
+                None => first.unwrap_or(&[]).to_vec(),
+            });
+        }
+    }
+    Err("plain log chunk without its last block")
+}
+
+/// Encodes `frames` into a single zstd-compressed chunk blob (level 1, 128 KiB window).
+fn encode_frames(frames: &[Frame]) -> io::Result<Vec<u8>> {
+    let mut raw_enc = zraw::Encoder::new(1)?;
+    raw_enc.set_parameter(CParameter::WindowLog(ENCODER_WINDOW_LOG))?;
+    let mut enc = zio::Writer::new(Vec::new(), raw_enc);
+    let mut h = [0u8; 24];
+    for f in frames {
+        encode_frame_with_header(&mut enc, f, &mut h)?;
+    }
+    enc.finish()?;
+    Ok(enc.into_inner().0)
+}
+
+/// Creates a zstd decompression context with the 16 MiB window cap.
+fn new_dctx() -> io::Result<zstd_safe::DCtx<'static>> {
+    let mut dctx = zstd_safe::DCtx::try_create()
+        .ok_or_else(|| io::Error::from(ErrorKind::OutOfMemory))?;
+    dctx.set_parameter(DParameter::WindowLogMax(DECODER_WINDOW_LOG_MAX))
+        .map_err(|code| io::Error::other(zstd_safe::get_error_name(code)))?;
+    Ok(dctx)
+}
+
+/// Decodes frames from a possibly torn chunk stream, returning all intact frames
+/// decoded before the first error (or `None` error on a clean EOF).
+///
+/// Mirrors Go's `salvageFrames`:
+/// - empty `blob` -> `(vec![], None)`
+/// - clean zstd frame end at frame boundary -> `(frames, None)`
+/// - truncated stream/frame -> `(frames, Some(UnexpectedEof))`
+/// - corrupt zstd / bad header / bad payload size -> `(frames, Some(other io::Error))`
+fn salvage_frames(blob: &[u8]) -> (Vec<Frame>, Option<io::Error>) {
+    if blob.is_empty() {
+        return (Vec::new(), None);
+    }
+    let mut dctx = match new_dctx() {
+        Ok(d) => d,
+        Err(e) => return (Vec::new(), Some(e)),
+    };
+    let mut dec = zread::Decoder::with_context(Cursor::new(blob), &mut dctx);
+    let mut frames = Vec::new();
+    loop {
+        match decode_frame(&mut dec) {
+            Ok(Some(f)) => frames.push(f),
+            Ok(None) => return (frames, None),
+            Err(e) => return (frames, Some(e)),
+        }
+    }
+}
+
+// ============================================================================
+// Flat Buffer Layout (ADR-24, layout.go)
+// ============================================================================
+
+const INDEX_SUFFIX: &str = ".json";
+const TMP_SUFFIX: &str = ".json.tmp";
+const CHUNK_SUFFIX: &str = ".zst";
+
+/// Reports whether `run_id` can safely name flat buffer files (non-empty and
+/// containing none of `.`, `/`, or `\`).
+pub fn valid_run_id(run_id: &str) -> bool {
+    logdb::valid_run_id(run_id)
+}
+
+fn append_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut s = base.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn index_path(base: &Path) -> PathBuf {
+    append_suffix(base, INDEX_SUFFIX)
+}
+
+fn index_tmp_path(base: &Path) -> PathBuf {
+    append_suffix(base, TMP_SUFFIX)
+}
+
+fn chunk_path(base: &Path, n: i32) -> PathBuf {
+    append_suffix(base, &format!(".{n:06}{CHUNK_SUFFIX}"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufferEntryKind {
+    Index,
+    Tmp,
+    Chunk(i32),
+}
+
+fn buffer_entry(name: &str) -> Option<(&str, BufferEntryKind)> {
+    let (run_id, rest) = name.split_once('.')?;
+    if !valid_run_id(run_id) {
+        return None;
+    }
+    match rest {
+        "json" => return Some((run_id, BufferEntryKind::Index)),
+        "json.tmp" => return Some((run_id, BufferEntryKind::Tmp)),
+        _ => {}
+    }
+    let digits = rest.strip_suffix(CHUNK_SUFFIX)?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i32 = digits.parse().ok()?;
+    if n <= 0 {
+        return None;
+    }
+    Some((run_id, BufferEntryKind::Chunk(n)))
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ChunkMeta {
+    number: i32,
+    first: u64,
+    last: u64,
+    bytes: i64,
+    raw: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    archived: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    plain: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Index {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    job: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    kind: String,
+    version: i32,
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
+    chunks: Vec<ChunkMeta>,
+    #[serde(rename = "final", default)]
+    final_flag: bool,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    open: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    dropped_frames: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    dropped_bytes: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    sync_failures: i64,
+}
+
+#[derive(Clone, Debug)]
+struct ChunkFile {
+    number: i32,
+    path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+struct RunFiles {
+    id: String,
+    chunks: Vec<ChunkFile>,
+    index: bool,
+    tmp: bool,
+    bytes: i64,
+    chunk_bytes: i64,
+    mod_time: Option<SystemTime>,
+}
+
+fn sort_chunk_files(files: &mut [ChunkFile]) {
+    files.sort_by_key(|c| c.number);
+}
+
+fn read_index_file(base: &Path) -> Option<Index> {
+    let b = fs::read(index_path(base)).ok()?;
+    if b.is_empty() {
+        return None;
+    }
+    let idx: Index = serde_json::from_slice(&b).ok()?;
+    if idx.version != VERSION as i32 {
+        return None;
+    }
+    Some(idx)
+}
+
+/// Discovers a run's chunk files without listing `logs/`: checks chunks named in
+/// the index plus `open` via `lstat`, then probes downward to 1 and upward until
+/// a gap, merging `extra` from any directory listing.
+fn buffer_chunks(base: &Path, extra: &[ChunkFile]) -> io::Result<(Vec<ChunkFile>, Option<Index>)> {
+    let idx = read_index_file(base);
+    let files = buffer_chunks_from(base, idx.as_ref(), extra)?;
+    Ok((files, idx))
+}
+
+fn buffer_chunks_from(
+    base: &Path,
+    ip: Option<&Index>,
+    extra: &[ChunkFile],
+) -> io::Result<Vec<ChunkFile>> {
+    let mut known: HashSet<i32> = HashSet::new();
+    if let Some(idx) = ip {
+        for m in &idx.chunks {
+            if m.number > 0 {
+                known.insert(m.number);
+            }
+        }
+        if idx.open > 0 {
+            known.insert(idx.open);
+        }
+    }
+    let mut files: Vec<ChunkFile> = Vec::new();
+    let exists = |n: i32| -> io::Result<bool> {
+        match fs::symlink_metadata(chunk_path(base, n)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let mut lo = 0i32;
+    let mut hi = 0i32;
+    for &n in &known {
+        if exists(n)? {
+            files.push(ChunkFile {
+                number: n,
+                path: chunk_path(base, n),
+            });
+        }
+        if lo == 0 || n < lo {
+            lo = n;
+        }
+        if n > hi {
+            hi = n;
+        }
+    }
+    if lo == 0 {
+        hi = 0; // nothing known: probe upwards from chunk 1
+    } else {
+        let mut n = lo - 1;
+        while n > 0 {
+            if !exists(n)? {
+                break;
+            }
+            files.push(ChunkFile {
+                number: n,
+                path: chunk_path(base, n),
+            });
+            n -= 1;
+        }
+    }
+    let mut n = hi + 1;
+    loop {
+        if !exists(n)? {
+            break;
+        }
+        files.push(ChunkFile {
+            number: n,
+            path: chunk_path(base, n),
+        });
+        known.insert(n);
+        n += 1;
+    }
+    for f in extra {
+        if !known.contains(&f.number) && !files.iter().any(|c| c.number == f.number) {
+            files.push(f.clone());
+        }
+    }
+    sort_chunk_files(&mut files);
+    Ok(files)
+}
+
+fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Removes a run's flat buffer: chunks first, then `.json.tmp`, then `.json` last.
+fn remove_run(base: &Path, extra: &[ChunkFile]) -> io::Result<()> {
+    let (files, _) = buffer_chunks(base, extra)?;
+    for f in &files {
+        remove_file_if_exists(&f.path)?;
+    }
+    remove_file_if_exists(&index_tmp_path(base))?;
+    remove_file_if_exists(&index_path(base))
+}
+
+fn create_dir_0700(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
+    }
+}
+
+fn open_0600_create_trunc(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn open_0600_create_excl(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    let d = File::open(dir)?;
+    d.sync_all()
+}
+
+/// Lists chunk files in an archive directory (`log-archive/<run>`).
+fn list_archive_chunk_files(dir: &Path) -> io::Result<Vec<ChunkFile>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(digits) = name_str.strip_suffix(CHUNK_SUFFIX) else {
+            continue;
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(number) = digits.parse::<i32>() {
+            if number > 0 {
+                files.push(ChunkFile {
+                    number,
+                    path: entry.path(),
+                });
+            }
+        }
+    }
+    sort_chunk_files(&mut files);
+    Ok(files)
+}
+
+// ============================================================================
+// Coordination: Per-Run Locks & Archive Slots (coordination.go)
+// ============================================================================
+
+struct RunLock {
+    raw: RawRwLock,
+}
+
+impl RunLock {
+    fn new() -> Self {
+        Self {
+            raw: RawRwLock::INIT,
+        }
+    }
+}
+
+struct RunLockEntry {
+    lock: Arc<RunLock>,
+    refs: usize,
+}
+
+enum RawRunGuard {
+    Exclusive(<RawRwLock as RawRwLockTrait>::ExclusiveGuard),
+    Shared(<RawRwLock as RawRwLockTrait>::SharedGuard),
+}
+
+struct RunLockGuard<'a> {
+    store: &'a Store,
+    run_id: String,
+    lock: Arc<RunLock>,
+    guard: Option<RawRunGuard>,
+    /// When `true`, the caller borrowed the writer's own reference so `Drop`
+    /// unlocks the lock without touching `Store::run_locks`.
+    own_ref: bool,
+}
+
+impl Drop for RunLockGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            // SAFETY: This guard token was returned by the matching lock call on `self.lock.raw`.
+            unsafe {
+                match guard {
+                    RawRunGuard::Exclusive(g) => self.lock.raw.unlock_exclusive(g),
+                    RawRunGuard::Shared(g) => self.lock.raw.unlock_shared(g),
+                }
+            }
+        }
+        if !self.own_ref {
+            let mut st = self.store.mu.lock();
+            if let Some(entry) = st.run_locks.get_mut(&self.run_id) {
+                entry.refs = entry.refs.saturating_sub(1);
+                if entry.refs == 0 {
+                    st.run_locks.remove(&self.run_id);
+                }
+            }
+        }
+    }
+}
+
+struct ArchiveSlots {
+    max: usize,
+    mu: Mutex<usize>,
+    cond: Condvar,
+}
+
+impl ArchiveSlots {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            mu: Mutex::new(0),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, cancel: Option<&CancellationToken>) -> Result<ArchiveSlotGuard<'_>, LogStoreError> {
+        let mut used = self.mu.lock();
+        loop {
+            if is_canceled(cancel) {
+                return Err(LogStoreError::Canceled);
+            }
+            if *used < self.max {
+                *used += 1;
+                return Ok(ArchiveSlotGuard { slots: self });
+            }
+            if cancel.is_some() {
+                self.cond.wait_for(&mut used, Duration::from_millis(20));
+            } else {
+                self.cond.wait(&mut used);
+            }
+        }
+    }
+
+    fn notify_all(&self) {
+        self.cond.notify_all();
+    }
+}
+
+struct ArchiveSlotGuard<'a> {
+    slots: &'a ArchiveSlots,
+}
+
+impl Drop for ArchiveSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut used = self.slots.mu.lock();
+        *used = used.saturating_sub(1);
+        self.slots.cond.notify_one();
+    }
+}
+
+// ============================================================================
+// Diagnostics & Stats (diagnostics.go)
+// ============================================================================
+
+struct LockWaitStats {
+    count: AtomicI64,
+    total_ns: AtomicI64,
+    max_ns: AtomicI64,
+}
+
+impl LockWaitStats {
+    fn new() -> Self {
+        Self {
+            count: AtomicI64::new(0),
+            total_ns: AtomicI64::new(0),
+            max_ns: AtomicI64::new(0),
+        }
+    }
+
+    fn observe(&self, d: Duration) {
+        let ns = d.as_nanos().min(i64::MAX as u128) as i64;
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.total_ns.fetch_add(ns, Ordering::Relaxed);
+        let mut cur = self.max_ns.load(Ordering::Relaxed);
+        while ns > cur {
+            match self
+                .max_ns
+                .compare_exchange_weak(cur, ns, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn snapshot(&self) -> LockWaits {
+        LockWaits {
+            count: self.count.load(Ordering::Relaxed),
+            total_ms: self.total_ns.load(Ordering::Relaxed) / 1_000_000,
+            max_ms: self.max_ns.load(Ordering::Relaxed) / 1_000_000,
+        }
+    }
+}
+
+/// Summary of writer lock waits since the store was created.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockWaits {
+    pub count: i64,
+    pub total_ms: i64,
+    pub max_ms: i64,
+}
+
+/// Summary of one maintenance task's runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceStat {
+    pub runs: i64,
+    pub last_ms: i64,
+    pub max_ms: i64,
+    pub total_ms: i64,
+    #[serde(with = "rfc3339_nano")]
+    pub last_at: DateTime<Utc>,
+}
+
+impl Default for MaintenanceStat {
+    fn default() -> Self {
+        Self {
+            runs: 0,
+            last_ms: 0,
+            max_ms: 0,
+            total_ms: 0,
+            last_at: zero_utc(),
+        }
+    }
+}
+
+/// A run whose log capture is currently failing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DegradedRun {
+    pub run_id: String,
+    pub dropped_frames: i64,
+    pub dropped_bytes: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+/// Log-capture health diagnostics (ADR-8 2A).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureDiagnostics {
+    pub failures_total: i64,
+    pub dropped_frames: i64,
+    pub dropped_bytes: i64,
+    pub sync_failures: i64,
+    pub active_writers: usize,
+    pub degraded: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_runs: Vec<DegradedRun>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub unavailable: usize,
+}
+
+/// Disk-budget and tier footprint diagnostics for `GET /api/v1/daemon`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskDiagnostics {
+    pub budget_enabled: bool,
+    pub budget_bytes: i64,
+    pub min_free_bytes: i64,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub statfs_error: String,
+    pub pressure: bool,
+    pub insufficient: bool,
+    pub passes: i64,
+    pub pressure_passes: i64,
+    pub insufficient_passes: i64,
+    pub pruned_runs: i64,
+    pub pruned_chunks: i64,
+    pub pruned_bytes: i64,
+    pub sealed_runs_deleted: i64,
+    pub sealed_bytes_deleted: i64,
+    pub archive_bytes: i64,
+    pub archive_wal_bytes: i64,
+    pub sealed_bytes: i64,
+    pub sealed_runs: usize,
+    pub hot_bytes: i64,
+    pub hot_runs: usize,
+    pub log_bytes: i64,
+    pub quarantine_bytes: i64,
+    pub quarantine_entries: usize,
+    pub quarantine_oldest_age_s: i64,
+    pub quarantine_purged_entries: i64,
+    pub quarantine_purged_bytes: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub usage_error: String,
+}
+
+/// Log-storage section of `GET /api/v1/daemon`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostics {
+    pub disk: DiskDiagnostics,
+    pub capture: CaptureDiagnostics,
+    pub maintenance: BTreeMap<String, MaintenanceStat>,
+    pub writer_lock_waits: LockWaits,
+}
+
+/// Archiver backlog and sealed buffers still on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveStats {
+    pub queued: usize,
+    pub overflow: bool,
+    pub overflow_total: i64,
+    pub sealed_runs: usize,
+    pub sealed_bytes: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+// ============================================================================
+// Quarantine Purge Policy (quarantine.go)
+// ============================================================================
+
+/// Limits the quarantine directory. Zero values keep everything.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuarantinePolicy {
+    pub keep_for: Duration,
+    pub max_bytes: i64,
+}
+
+impl QuarantinePolicy {
+    pub fn enabled(&self) -> bool {
+        !self.keep_for.is_zero() || self.max_bytes > 0
+    }
+}
+
+/// Outcome of one quarantine purge pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuarantineResult {
+    pub entries: usize,
+    pub by_age: usize,
+    pub by_bytes: usize,
+    pub bytes: i64,
+}
+
+struct QuarantineEntry {
+    name: String,
+    path: PathBuf,
+    size: i64,
+    mod_time: SystemTime,
+}
+
+fn dir_bytes(dir: &Path) -> i64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0i64;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total += meta.len() as i64;
+            }
+        }
+    }
+    total
+}
+
+fn list_quarantine(dir: &Path) -> Vec<QuarantineEntry> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut list = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let path = entry.path();
+        let mod_time = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let size = if meta.is_dir() {
+            dir_bytes(&path)
+        } else if meta.is_file() {
+            meta.len() as i64
+        } else {
+            0
+        };
+        list.push(QuarantineEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            path,
+            size,
+            mod_time,
+        });
+    }
+    list.sort_by(|a, b| a.mod_time.cmp(&b.mod_time).then_with(|| a.name.cmp(&b.name)));
+    list
+}
+
+fn quarantine_usage(dir: &Path) -> (i64, usize, Option<SystemTime>) {
+    let mut bytes = 0i64;
+    let mut entries = 0usize;
+    let mut oldest: Option<SystemTime> = None;
+    for q in list_quarantine(dir) {
+        bytes += q.size;
+        entries += 1;
+        if oldest.is_none_or(|o| q.mod_time < o) {
+            oldest = Some(q.mod_time);
+        }
+    }
+    (bytes, entries, oldest)
+}
+
+// ============================================================================
+// Disk Budget & Pressure Enforcement (budget.go)
+// ============================================================================
+
+/// Configures the log disk budget and filesystem headroom. Zero disables a limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskPolicy {
+    pub dir: PathBuf,
+    pub budget_bytes: i64,
+    pub min_free_bytes: i64,
+}
+
+/// Footprint of the log tiers on disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskUsage {
+    pub archive_bytes: i64,
+    pub archive_wal_bytes: i64,
+    pub sealed_bytes: i64,
+    pub hot_bytes: i64,
+    pub sealed_runs: usize,
+    pub hot_runs: usize,
+    pub quarantine_bytes: i64,
+    pub quarantine_entries: usize,
+    pub quarantine_oldest: Option<SystemTime>,
+    pub measured_at: Option<SystemTime>,
+}
+
+impl DiskUsage {
+    /// Combined footprint to which the byte budget applies (excludes quarantine).
+    pub fn log_bytes(&self) -> i64 {
+        self.archive_bytes + self.sealed_bytes + self.hot_bytes
+    }
+}
+
+/// Outcome of the latest disk-budget enforcement pass plus cumulative counters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskStatus {
+    pub enabled: bool,
+    pub checked_at: Option<SystemTime>,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub statfs_error: String,
+    pub min_free_bytes: i64,
+    pub budget_bytes: i64,
+    pub usage: DiskUsage,
+    pub pressure: bool,
+    pub insufficient: bool,
+    pub passes: i64,
+    pub pressure_passes: i64,
+    pub insufficient_passes: i64,
+    pub pruned_runs: i64,
+    pub pruned_chunks: i64,
+    pub pruned_bytes: i64,
+    pub sealed_runs_deleted: i64,
+    pub sealed_bytes_deleted: i64,
+    pub last_pruned_at: Option<SystemTime>,
+}
+
+impl DiskStatus {
+    fn free_int(&self) -> i64 {
+        self.free_bytes.min(1u64 << 62) as i64
+    }
+
+    fn headroom_low(&self) -> bool {
+        self.min_free_bytes > 0
+            && self.statfs_error.is_empty()
+            && self.free_int() < self.min_free_bytes
+    }
+}
+
+type StatfsFn = Arc<dyn Fn(&Path) -> io::Result<(u64, u64)> + Send + Sync>;
+type PressureHookFn = Arc<dyn Fn() + Send + Sync>;
+type SyncFileFn = Arc<dyn Fn(&File) -> io::Result<()> + Send + Sync>;
+
+struct DiskUsageCache {
+    usage: DiskUsage,
+    err: Option<String>,
+    valid: bool,
+    at: Instant,
+}
+
+struct DiskState {
+    policy: RwLock<Option<DiskPolicy>>,
+    hook: RwLock<Option<PressureHookFn>>,
+    statfs: RwLock<Option<StatfsFn>>,
+    run_mu: Mutex<()>,
+    status_mu: Mutex<DiskStatus>,
+    usage_mu: Mutex<DiskUsageCache>,
+}
+
+impl DiskState {
+    fn new() -> Self {
+        Self {
+            policy: RwLock::new(None),
+            hook: RwLock::new(None),
+            statfs: RwLock::new(None),
+            run_mu: Mutex::new(()),
+            status_mu: Mutex::new(DiskStatus::default()),
+            usage_mu: Mutex::new(DiskUsageCache {
+                usage: DiskUsage::default(),
+                err: None,
+                valid: false,
+                at: Instant::now(),
+            }),
+        }
+    }
+}
+
+fn statfs_bytes(dir: &Path) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path contains NUL"))?;
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut st) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let bsize = st.f_bsize as u64;
+        let free = (st.f_bavail as u64).saturating_mul(bsize);
+        let total = (st.f_blocks as u64).saturating_mul(bsize);
+        Ok((free, total))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Err(io::Error::new(ErrorKind::Unsupported, "statfs unsupported"))
+    }
+}
+
+fn evaluate_pressure(p: &DiskPolicy, st: &DiskStatus) -> (bool, i64) {
+    let mut trigger = false;
+    let mut want = 0i64;
+    if st.headroom_low() {
+        trigger = true;
+        let target = st.min_free_bytes + st.min_free_bytes / FREE_LOW_DIVISOR;
+        want = want.max(target - st.free_int());
+    }
+    if p.budget_bytes > 0 {
+        let used = st.usage.log_bytes();
+        if used > p.budget_bytes / 100 * BUDGET_HIGH_PERCENT {
+            trigger = true;
+            want = want.max(used - p.budget_bytes / 100 * BUDGET_LOW_PERCENT);
+        }
+    }
+    (trigger, want)
+}
+
+// ============================================================================
+// Internal Store / Archiver / Group-Sync State
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct SealedChunk {
+    buf: Option<PathBuf>,
+    path: Option<PathBuf>,
+    index: Option<PathBuf>,
+    dir: Option<PathBuf>,
+}
+
+struct SealedRun {
+    job: String,
+    kind: String,
+    meta: ChunkMeta,
+    image: Vec<u8>,
+}
+
+struct ArchiverState {
+    running: bool,
+    queue: VecDeque<String>,
+    queued: HashSet<String>,
+    overflow: bool,
+    sweeping: bool,
+    overflow_total: i64,
+    cancel: CancellationToken,
+    workers: Vec<JoinHandle<()>>,
+    sealed: HashMap<String, SealedRun>,
+    sealed_bytes: i64,
+    oldest: Instant,
+    flush: bool,
+    busy: usize,
+}
+
+impl ArchiverState {
+    fn new() -> Self {
+        Self {
+            running: false,
+            queue: VecDeque::new(),
+            queued: HashSet::new(),
+            overflow: false,
+            sweeping: false,
+            overflow_total: 0,
+            cancel: CancellationToken::new(),
+            workers: Vec::new(),
+            sealed: HashMap::new(),
+            sealed_bytes: 0,
+            oldest: Instant::now(),
+            flush: false,
+            busy: 0,
+        }
+    }
+}
+
+struct StoreCore {
+    writers: HashMap<String, Arc<Writer>>,
+    run_locks: HashMap<String, RunLockEntry>,
+    owners: HashSet<String>,
+    deferred: HashSet<String>,
+    orphan_failures: HashMap<String, usize>,
+    archiver: ArchiverState,
+}
+
+struct SyncState {
+    dirty: HashMap<usize, Arc<Writer>>,
+    sealed: Vec<SealedChunk>,
+    unsynced_seals: HashSet<PathBuf>,
+    deadline: Option<Instant>,
+    timer_spawned: bool,
+    stopped: bool,
+}
+
+struct MovedChunk {
+    number: i32,
+    src: PathBuf,
+    queued: bool,
+    foreign: bool,
+}
+
+struct ShortRun<'a> {
+    id: String,
+    _lock: RunLockGuard<'a>,
+    run_chunks: RunBatch,
+}
+
+/// Hybrid live/archive zstd log store.
+pub struct Store {
+    self_weak: Weak<Store>,
+    root: PathBuf,
+    db: RwLock<Option<Arc<LogDb>>>,
+    mu: Mutex<StoreCore>,
+    released: Condvar,
+    archiver_cond: Condvar,
+    archiver_idle_cond: Condvar,
+    archive_slots: ArchiveSlots,
+
+    frame_sync: AtomicBool,
+    sync_interval_ns: AtomicI64,
+    sync_max_dirty: AtomicI64,
+    sync_mu: Mutex<SyncState>,
+    sync_cond: Condvar,
+    sync_thread: Mutex<Option<JoinHandle<()>>>,
+    flush_mu: Mutex<()>,
+    started: SystemTime,
+    sync_file_hook: RwLock<Option<SyncFileFn>>,
+
+    /// Pooled bulk compressors for archive-time compression of plain chunks (at most `ARCHIVE_WORKERS`).
+    archive_enc_pool: Mutex<Vec<Compressor<'static>>>,
+    archived_from_image: AtomicI64,
+
+    // Tunables (default to production constants; tests can adjust per-Store safely).
+    plain_limit: AtomicUsize,
+    file_chunk_min: AtomicI64,
+    max_archive_queue: AtomicUsize,
+    active_tail_bytes: AtomicI64,
+    capture_retry_min_ns: AtomicI64,
+    capture_retry_max_ns: AtomicI64,
+
+    // Observability & disk budget.
+    disk: DiskState,
+    lock_waits: LockWaitStats,
+    maint: Mutex<BTreeMap<String, MaintenanceStat>>,
+    capture_failures: AtomicI64,
+    dropped_frames: AtomicI64,
+    dropped_bytes: AtomicI64,
+    sync_failures: AtomicI64,
+    quarantine_purged_entries: AtomicI64,
+    quarantine_purged_bytes: AtomicI64,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let mut st = self.sync_mu.lock();
+        st.stopped = true;
+        st.deadline = None;
+        self.sync_cond.notify_all();
+    }
+}
+
+/// Options for opening one run's log buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriterOptions {
+    /// Caps raw frame bytes in the file buffer (not the archive). 0 means unbounded.
+    pub max_bytes: i64,
+    /// Truncates single lines longer than this many bytes. 0 disables.
+    pub max_line: usize,
+    /// `true` (`drop_new`) refuses new frames once `max_bytes` is reached;
+    /// `false` (`drop_old`) evicts oldest sealed chunks instead.
+    pub drop_new: bool,
+}
+
+impl Store {
+    /// Creates a new log store rooted at `root`.
+    pub fn new(root: impl AsRef<Path>) -> Result<Arc<Self>, LogStoreError> {
+        let root = root.as_ref().to_path_buf();
+        create_dir_0700(&root)?;
+        let store = Arc::new_cyclic(|weak| Self {
+            self_weak: weak.clone(),
+            root,
+            db: RwLock::new(None),
+            mu: Mutex::new(StoreCore {
+                writers: HashMap::new(),
+                run_locks: HashMap::new(),
+                owners: HashSet::new(),
+                deferred: HashSet::new(),
+                orphan_failures: HashMap::new(),
+                archiver: ArchiverState::new(),
+            }),
+            released: Condvar::new(),
+            archiver_cond: Condvar::new(),
+            archiver_idle_cond: Condvar::new(),
+            archive_slots: ArchiveSlots::new(ARCHIVE_WORKERS),
+            frame_sync: AtomicBool::new(false),
+            sync_interval_ns: AtomicI64::new(DEFAULT_SYNC_INTERVAL.as_nanos() as i64),
+            sync_max_dirty: AtomicI64::new(DEFAULT_SYNC_MAX_DIRTY),
+            sync_mu: Mutex::new(SyncState {
+                dirty: HashMap::new(),
+                sealed: Vec::new(),
+                unsynced_seals: HashSet::new(),
+                deadline: None,
+                timer_spawned: false,
+                stopped: false,
+            }),
+            sync_cond: Condvar::new(),
+            sync_thread: Mutex::new(None),
+            flush_mu: Mutex::new(()),
+            started: SystemTime::now(),
+            sync_file_hook: RwLock::new(None),
+            archive_enc_pool: Mutex::new(Vec::new()),
+            archived_from_image: AtomicI64::new(0),
+            plain_limit: AtomicUsize::new(DEFAULT_PLAIN_LIMIT),
+            file_chunk_min: AtomicI64::new(DEFAULT_FILE_CHUNK_MIN),
+            max_archive_queue: AtomicUsize::new(DEFAULT_MAX_ARCHIVE_QUEUE),
+            active_tail_bytes: AtomicI64::new(DEFAULT_ACTIVE_TAIL_BYTES),
+            capture_retry_min_ns: AtomicI64::new(DEFAULT_CAPTURE_RETRY_MIN.as_nanos() as i64),
+            capture_retry_max_ns: AtomicI64::new(DEFAULT_CAPTURE_RETRY_MAX.as_nanos() as i64),
+            disk: DiskState::new(),
+            lock_waits: LockWaitStats::new(),
+            maint: Mutex::new(BTreeMap::new()),
+            capture_failures: AtomicI64::new(0),
+            dropped_frames: AtomicI64::new(0),
+            dropped_bytes: AtomicI64::new(0),
+            sync_failures: AtomicI64::new(0),
+            quarantine_purged_entries: AtomicI64::new(0),
+            quarantine_purged_bytes: AtomicI64::new(0),
+        });
+        Ok(store)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn base(&self, run_id: &str) -> PathBuf {
+        self.root.join(run_id)
+    }
+
+    fn arc_self(&self) -> Arc<Self> {
+        self.self_weak
+            .upgrade()
+            .expect("Store must live inside an Arc")
+    }
+
+    fn get_db(&self) -> Option<Arc<LogDb>> {
+        self.db.read().clone()
+    }
+
+    /// Enables or removes SQLite archival into `db`.
+    pub fn attach_db(&self, db: Option<Arc<LogDb>>) {
+        *self.db.write() = db;
+    }
+
+    /// Selects strict per-frame fsync (`true`) vs batched group sync (`false`).
+    pub fn set_frame_sync(&self, enabled: bool) {
+        self.frame_sync.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Configures batch-durability window. Non-positive values select defaults.
+    pub fn set_group_sync(&self, interval: Duration, max_dirty: i64) {
+        let interval = if interval.is_zero() {
+            DEFAULT_SYNC_INTERVAL
+        } else {
+            interval
+        };
+        let max_dirty = if max_dirty <= 0 {
+            DEFAULT_SYNC_MAX_DIRTY
+        } else {
+            max_dirty
+        };
+        self.sync_interval_ns
+            .store(interval.as_nanos().min(i64::MAX as u128) as i64, Ordering::Relaxed);
+        self.sync_max_dirty.store(max_dirty, Ordering::Relaxed);
+    }
+
+    fn sync_interval(&self) -> Duration {
+        Duration::from_nanos(self.sync_interval_ns.load(Ordering::Relaxed).max(1) as u64)
+    }
+
+    fn sync_max_dirty(&self) -> i64 {
+        self.sync_max_dirty.load(Ordering::Relaxed)
+    }
+
+    fn plain_limit(&self) -> usize {
+        self.plain_limit.load(Ordering::Relaxed)
+    }
+
+    fn file_chunk_min(&self) -> i64 {
+        self.file_chunk_min.load(Ordering::Relaxed)
+    }
+
+    fn max_archive_queue(&self) -> usize {
+        self.max_archive_queue.load(Ordering::Relaxed)
+    }
+
+    fn active_tail_bytes(&self) -> i64 {
+        self.active_tail_bytes.load(Ordering::Relaxed)
+    }
+
+    fn capture_retry_min(&self) -> Duration {
+        Duration::from_nanos(self.capture_retry_min_ns.load(Ordering::Relaxed).max(1) as u64)
+    }
+
+    fn capture_retry_max(&self) -> Duration {
+        Duration::from_nanos(self.capture_retry_max_ns.load(Ordering::Relaxed).max(1) as u64)
+    }
+
+    /// Number of writers that entered degraded capture since creation.
+    pub fn capture_failures(&self) -> i64 {
+        self.capture_failures.load(Ordering::Relaxed)
+    }
+
+    /// Reports archive database connection pool statistics.
+    pub fn archive_pool_stats(&self) -> Option<(PoolStats, PoolStats)> {
+        self.get_db().map(|db| db.pool_stats())
+    }
+
+    /// Reports how many sealed runs are queued for background archival.
+    pub fn archive_backlog(&self) -> usize {
+        self.mu.lock().archiver.queue.len()
+    }
+
+    /// Returns the active writer for `run_id`, if any.
+    pub fn active(&self, run_id: &str) -> Option<Arc<Writer>> {
+        self.mu.lock().writers.get(run_id).cloned()
+    }
+
+    // ------------------------------------------------------------------------
+    // Coordination: Per-Run Locks & Ownership
+    // ------------------------------------------------------------------------
+
+    fn ref_run_lock(&self, run_id: &str) -> Arc<RunLock> {
+        let mut st = self.mu.lock();
+        if let Some(entry) = st.run_locks.get_mut(run_id) {
+            entry.refs += 1;
+            return Arc::clone(&entry.lock);
+        }
+        let lock = Arc::new(RunLock::new());
+        st.run_locks.insert(
+            run_id.to_string(),
+            RunLockEntry {
+                lock: Arc::clone(&lock),
+                refs: 1,
+            },
+        );
+        lock
+    }
+
+    fn lock_run(&self, run_id: &str, exclusive: bool) -> RunLockGuard<'_> {
+        let lock = self.ref_run_lock(run_id);
+        let guard = if exclusive {
+            RawRunGuard::Exclusive(lock.raw.lock_exclusive())
+        } else {
+            RawRunGuard::Shared(lock.raw.lock_shared())
+        };
+        RunLockGuard {
+            store: self,
+            run_id: run_id.to_string(),
+            lock,
+            guard: Some(guard),
+            own_ref: false,
+        }
+    }
+
+    fn claim(&self, run_id: &str) -> bool {
+        let mut st = self.mu.lock();
+        if st.owners.contains(run_id) {
+            return false;
+        }
+        st.owners.insert(run_id.to_string());
+        true
+    }
+
+    fn claim_wait(&self, run_id: &str, cancel: Option<&CancellationToken>) -> Result<(), LogStoreError> {
+        let mut st = self.mu.lock();
+        while st.owners.contains(run_id) {
+            if is_canceled(cancel) {
+                return Err(LogStoreError::Canceled);
+            }
+            if cancel.is_some() {
+                self.released.wait_for(&mut st, Duration::from_millis(20));
+            } else {
+                self.released.wait(&mut st);
+            }
+        }
+        if is_canceled(cancel) {
+            return Err(LogStoreError::Canceled);
+        }
+        st.owners.insert(run_id.to_string());
+        Ok(())
+    }
+
+    fn release(&self, run_id: &str) {
+        let again = {
+            let mut st = self.mu.lock();
+            st.owners.remove(run_id);
+            let again = st.deferred.remove(run_id);
+            self.released.notify_all();
+            again
+        };
+        if again {
+            self.enqueue(run_id);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Flat Layout Directory Listing
+    // ------------------------------------------------------------------------
+
+    fn list_buffers(&self, with_info: bool) -> io::Result<Vec<RunFiles>> {
+        let entries = fs::read_dir(&self.root)?;
+        let mut by_id: HashMap<String, usize> = HashMap::new();
+        let mut runs: Vec<RunFiles> = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some((id, kind)) = buffer_entry(name_str) else {
+                continue;
+            };
+            let mut size = 0i64;
+            let mut mod_time: Option<SystemTime> = None;
+            if with_info {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                size = meta.len() as i64;
+                mod_time = meta.modified().ok();
+            }
+            let idx = if let Some(&idx) = by_id.get(id) {
+                idx
+            } else {
+                let idx = runs.len();
+                by_id.insert(id.to_string(), idx);
+                runs.push(RunFiles {
+                    id: id.to_string(),
+                    chunks: Vec::new(),
+                    index: false,
+                    tmp: false,
+                    bytes: 0,
+                    chunk_bytes: 0,
+                    mod_time: None,
+                });
+                idx
+            };
+            let r = &mut runs[idx];
+            match kind {
+                BufferEntryKind::Index => r.index = true,
+                BufferEntryKind::Tmp => r.tmp = true,
+                BufferEntryKind::Chunk(number) => {
+                    r.chunks.push(ChunkFile {
+                        number,
+                        path: entry.path(),
+                    });
+                    r.chunk_bytes += size;
+                }
+            }
+            r.bytes += size;
+            if let Some(mt) = mod_time {
+                if r.mod_time.is_none_or(|cur| mt > cur) {
+                    r.mod_time = Some(mt);
+                }
+            }
+        }
+        runs.sort_by(|a, b| a.id.cmp(&b.id));
+        for r in &mut runs {
+            sort_chunk_files(&mut r.chunks);
+        }
+        Ok(runs)
+    }
+
+    fn list_run(&self, run_id: &str) -> io::Result<RunFiles> {
+        let runs = self.list_buffers(false)?;
+        for r in runs {
+            if r.id == run_id {
+                return Ok(r);
+            }
+        }
+        Ok(RunFiles {
+            id: run_id.to_string(),
+            chunks: Vec::new(),
+            index: false,
+            tmp: false,
+            bytes: 0,
+            chunk_bytes: 0,
+            mod_time: None,
+        })
+    }
+
+    fn quarantine_buffer(&self, run_id: &str, target: &Path) -> io::Result<()> {
+        let r = self.list_run(run_id)?;
+        let base = self.base(run_id);
+        let mut paths = Vec::with_capacity(r.chunks.len() + 2);
+        for c in &r.chunks {
+            paths.push(c.path.clone());
+        }
+        if r.tmp {
+            paths.push(index_tmp_path(&base));
+        }
+        if r.index {
+            paths.push(index_path(&base));
+        }
+        if paths.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                format!("no buffer files for run {run_id}"),
+            ));
+        }
+        create_dir_0700(target)?;
+        for path in &paths {
+            let Some(file_name) = path.file_name() else {
+                continue;
+            };
+            let dest = target.join(file_name);
+            if let Err(err) = fs::rename(path, &dest) {
+                if err.kind() != ErrorKind::NotFound {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------
+    // Open / OpenDegraded / Close / Seal
+    // ------------------------------------------------------------------------
+
+    /// Opens a new run log buffer.
+    pub fn open(
+        &self,
+        run_id: &str,
+        job: &str,
+        kind: &str,
+        opt: WriterOptions,
+    ) -> Result<Arc<Writer>, LogStoreError> {
+        if !valid_run_id(run_id) {
+            return Err(LogStoreError::InvalidRunId(run_id.to_string()));
+        }
+        let lock = self.lock_run(run_id, true);
+        let lock_arc = Arc::clone(&lock.lock);
+        let writer = Arc::new(Writer::new_inner(
+            self.arc_self(),
+            run_id,
+            job,
+            kind,
+            self.base(run_id),
+            opt,
+            self.frame_sync.load(Ordering::Relaxed),
+            Arc::clone(&lock_arc),
+        ));
+        {
+            let mut inner = writer.mu.lock();
+            writer.rotate_locked(&mut inner)?;
+        }
+        {
+            let mut st = self.mu.lock();
+            st.writers.insert(run_id.to_string(), Arc::clone(&writer));
+            if let Some(entry) = st.run_locks.get_mut(run_id) {
+                entry.refs += 1; // writer's own reference, released by Writer::close
+            }
+        }
+        drop(lock);
+        Ok(writer)
+    }
+
+    /// Opens a writer in degraded capture mode when initial storage creation failed (ADR-8 2A / ADR-16).
+    pub fn open_degraded(
+        &self,
+        run_id: &str,
+        job: &str,
+        kind: &str,
+        opt: WriterOptions,
+        cause: impl Into<String>,
+    ) -> Arc<Writer> {
+        let lock = self.lock_run(run_id, true);
+        let lock_arc = Arc::clone(&lock.lock);
+        let writer = Arc::new(Writer::new_inner(
+            self.arc_self(),
+            run_id,
+            job,
+            kind,
+            self.base(run_id),
+            opt,
+            self.frame_sync.load(Ordering::Relaxed),
+            Arc::clone(&lock_arc),
+        ));
+        {
+            let mut inner = writer.mu.lock();
+            writer.enter_degraded_locked(&mut inner, cause.into());
+        }
+        {
+            let mut st = self.mu.lock();
+            st.writers.insert(run_id.to_string(), Arc::clone(&writer));
+            if let Some(entry) = st.run_locks.get_mut(run_id) {
+                entry.refs += 1;
+            }
+        }
+        drop(lock);
+        writer
+    }
+
+    /// Finalizes a run's buffer and archives synchronously if a log DB is attached.
+    pub fn close(&self, run_id: &str) -> Result<(), LogStoreError> {
+        self.finalize(run_id, false)
+    }
+
+    /// Finalizes a run's buffer and queues archival if the background archiver is running.
+    pub fn seal(&self, run_id: &str) -> Result<(), LogStoreError> {
+        self.finalize(run_id, true)
+    }
+
+    fn finalize(&self, run_id: &str, async_archive: bool) -> Result<(), LogStoreError> {
+        let Some(w) = self.active(run_id) else {
+            return Ok(());
+        };
+        let err = w.close();
+        let sealed = if err.is_ok() { w.sealed_plain() } else { None };
+        {
+            let mut st = self.sync_mu.lock();
+            st.dirty.remove(&writer_key(&w));
+        }
+        {
+            let _lock = self.lock_run(run_id, true);
+            let mut st = self.mu.lock();
+            st.writers.remove(run_id);
+        }
+        self.signal_pressure();
+        if let Err(e) = err {
+            return Err(e);
+        }
+        if self.get_db().is_none() {
+            return Ok(());
+        }
+        if async_archive && self.enqueue_sealed(run_id, sealed) {
+            return Ok(());
+        }
+        self.claim_wait(run_id, None)?;
+        let res = self.archive_owned(None, run_id, &[]);
+        self.release(run_id);
+        res
+    }
+
+    // ------------------------------------------------------------------------
+    // Group Sync (ADR-8 1B, ADR-20, ADR-22)
+    // ------------------------------------------------------------------------
+
+    fn fsync_file(&self, f: &File) -> io::Result<()> {
+        if let Some(hook) = self.sync_file_hook.read().as_ref() {
+            return hook(f);
+        }
+        f.sync_all()
+    }
+
+    fn ensure_sync_timer_locked(&self, st: &mut SyncState) {
+        if st.stopped {
+            return;
+        }
+        if st.deadline.is_none() {
+            st.deadline = Some(Instant::now() + self.sync_interval());
+        }
+        if !st.timer_spawned {
+            st.timer_spawned = true;
+            let weak = self.self_weak.clone();
+            if let Ok(handle) = thread::Builder::new()
+                .name("minicrond-log-sync".to_string())
+                .spawn(move || sync_timer_loop(weak))
+            {
+                *self.sync_thread.lock() = Some(handle);
+            } else {
+                st.timer_spawned = false;
+            }
+        }
+        self.sync_cond.notify_all();
+    }
+
+    fn mark_dirty(&self, w: Arc<Writer>) {
+        let mut st = self.sync_mu.lock();
+        st.dirty.insert(writer_key(&w), w);
+        self.ensure_sync_timer_locked(&mut st);
+    }
+
+    fn defer_seal_room(&self) -> bool {
+        self.sync_mu.lock().sealed.len() < MAX_DEFERRED_SEALS
+    }
+
+    fn defer_seal(&self, base: &Path, number: i32) {
+        let mut st = self.sync_mu.lock();
+        self.defer_seal_locked(
+            &mut st,
+            SealedChunk {
+                buf: Some(base.to_path_buf()),
+                path: Some(chunk_path(base, number)),
+                index: Some(index_path(base)),
+                dir: None,
+            },
+        );
+    }
+
+    fn defer_seal_locked(&self, st: &mut SyncState, c: SealedChunk) {
+        if let Some(ref p) = c.path {
+            st.unsynced_seals.insert(p.clone());
+        }
+        st.sealed.push(c);
+        self.ensure_sync_timer_locked(st);
+    }
+
+    fn drop_seals(&self, bufs: &HashSet<PathBuf>) {
+        if bufs.is_empty() {
+            return;
+        }
+        let mut st = self.sync_mu.lock();
+        let old = std::mem::take(&mut st.sealed);
+        for c in old {
+            if let Some(ref b) = c.buf {
+                if bufs.contains(b) {
+                    if let Some(ref p) = c.path {
+                        st.unsynced_seals.remove(p);
+                    }
+                    continue;
+                }
+            }
+            st.sealed.push(c);
+        }
+    }
+
+    fn timer_flush(&self) {
+        let Some(_guard) = self.flush_mu.try_lock() else {
+            let mut st = self.sync_mu.lock();
+            if !st.stopped {
+                st.deadline = Some(Instant::now() + self.sync_interval());
+                self.sync_cond.notify_all();
+            }
+            return;
+        };
+        self.flush_dirty_locked(true);
+    }
+
+    /// Fsyncs every dirty writer and every deferred sealed chunk now.
+    pub fn sync_all(&self) {
+        let _guard = self.flush_mu.lock();
+        self.flush_dirty_locked(false);
+    }
+
+    fn flush_dirty_locked(&self, wait_archive: bool) {
+        // ADR-22: let the archiver commit & delete queued short runs first so we
+        // never fsync buffers it already removed.
+        self.flush_archive(wait_archive);
+        let (batch, sealed) = {
+            let mut st = self.sync_mu.lock();
+            st.deadline = None;
+            let batch: Vec<Arc<Writer>> = st.dirty.drain().map(|(_, w)| w).collect();
+            let sealed = std::mem::take(&mut st.sealed);
+            (batch, sealed)
+        };
+        parallel_do(&batch, |w| {
+            let _ = w.sync();
+        });
+        self.sync_sealed(sealed);
+    }
+
+    fn sync_sealed(&self, sealed: Vec<SealedChunk>) {
+        if sealed.is_empty() {
+            return;
+        }
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let record_fail = |err: io::Error| {
+            self.sync_failures.fetch_add(1, Ordering::Relaxed);
+            let mut guard = first_err.lock();
+            if guard.is_none() {
+                *guard = Some(err.to_string());
+            }
+        };
+
+        let mut files: Vec<PathBuf> = Vec::with_capacity(sealed.len() * 2);
+        let mut seen_idx: HashSet<PathBuf> = HashSet::new();
+        let dirs: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
+        {
+            let mut d = dirs.lock();
+            for c in &sealed {
+                if let Some(ref dir) = c.dir {
+                    d.insert(dir.clone());
+                }
+                if let Some(ref path) = c.path {
+                    files.push(path.clone());
+                }
+                if let Some(ref idx) = c.index {
+                    if seen_idx.insert(idx.clone()) {
+                        files.push(idx.clone());
+                    }
+                }
+            }
+        }
+
+        parallel_do(&files, |path| {
+            let ok = match File::open(path) {
+                Ok(f) => {
+                    if let Err(err) = self.fsync_file(&f) {
+                        record_fail(err);
+                        false
+                    } else {
+                        true
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => false,
+                Err(err) => {
+                    record_fail(err);
+                    false
+                }
+            };
+            self.sync_mu.lock().unsynced_seals.remove(path);
+            if ok {
+                if let Some(parent) = path.parent() {
+                    dirs.lock().insert(parent.to_path_buf());
+                }
+            }
+        });
+
+        let dir_list: Vec<PathBuf> = dirs.into_inner().into_iter().collect();
+        parallel_do(&dir_list, |dir| {
+            if let Err(err) = sync_dir(dir) {
+                if err.kind() != ErrorKind::NotFound {
+                    record_fail(err);
+                }
+            }
+        });
+
+        if let Some(err) = first_err.into_inner() {
+            crate::log_error!(
+                "log fsync of sealed chunks failed; recent output may not be durable",
+                "error" => err
+            );
+        }
+    }
+
+    fn stop_sync_timer(&self) {
+        {
+            let mut st = self.sync_mu.lock();
+            st.stopped = true;
+            st.deadline = None;
+            self.sync_cond.notify_all();
+        }
+        if let Some(handle) = self.sync_thread.lock().take() {
+            let _ = handle.join();
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Background Archiver (ADR-20, ADR-21, ADR-22)
+    // ------------------------------------------------------------------------
+
+    /// Starts the background archiver workers (no-op if already running or no DB).
+    pub fn start_archiver(&self) {
+        if self.get_db().is_none() {
+            return;
+        }
+        let mut st = self.mu.lock();
+        if st.archiver.running {
+            return;
+        }
+        let a = &mut st.archiver;
+        a.running = true;
+        a.queue.clear();
+        a.queued.clear();
+        a.cancel = CancellationToken::new();
+        for i in 0..ARCHIVE_WORKERS {
+            let store = self.arc_self();
+            let handle = thread::Builder::new()
+                .name(format!("minicrond-archiver-{i}"))
+                .spawn(move || store.archive_loop())
+                .expect("spawn archiver worker");
+            a.workers.push(handle);
+        }
+    }
+
+    /// Drains queued archival, runs the final group sync, and stops workers.
+    ///
+    /// If `cancel` triggers before drain completes, aborts in-flight archive
+    /// steps and joins workers before returning so nothing touches `LogDb` after return.
+    pub fn stop_archiver(&self, cancel: Option<&CancellationToken>) -> Result<(), LogStoreError> {
+        let mut sync_err: Option<LogStoreError> = None;
+        if let Err(e) = self.sync_all_bounded(cancel) {
+            sync_err = Some(e);
+        }
+
+        let (workers, archiver_cancel) = {
+            let mut st = self.mu.lock();
+            if !st.archiver.running {
+                drop(st);
+                self.stop_sync_timer();
+                return match sync_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                };
+            }
+            st.archiver.running = false;
+            st.archiver.sealed.clear();
+            st.archiver.sealed_bytes = 0;
+            let workers = std::mem::take(&mut st.archiver.workers);
+            let archiver_cancel = st.archiver.cancel.clone();
+            self.archiver_cond.notify_all();
+            (workers, archiver_cancel)
+        };
+
+        let timed_out = join_workers_with_cancel(workers, cancel, || {
+            archiver_cancel.cancel();
+            self.archiver_cond.notify_all();
+            self.released.notify_all();
+            self.archive_slots.notify_all();
+        });
+        archiver_cancel.cancel();
+        if timed_out {
+            self.stop_sync_timer();
+            return Err(LogStoreError::Canceled);
+        }
+
+        // Archiver workers draining above may have placed file chunks in
+        // log-archive/ and deferred their directory fsyncs; flush them now.
+        let need_final_sync = {
+            let st = self.sync_mu.lock();
+            !st.sealed.is_empty() || !st.dirty.is_empty()
+        };
+        if need_final_sync && !is_canceled(cancel) {
+            if let Err(e) = self.sync_all_bounded(cancel) {
+                sync_err = Some(e);
+            }
+        }
+        self.stop_sync_timer();
+        match sync_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn sync_all_bounded(&self, cancel: Option<&CancellationToken>) -> Result<(), LogStoreError> {
+        let Some(tok) = cancel else {
+            self.sync_all();
+            return Ok(());
+        };
+        if tok.is_cancelled() {
+            return Err(LogStoreError::Canceled);
+        }
+        let store = self.arc_self();
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_bg = Arc::clone(&done);
+        let _ = thread::Builder::new()
+            .name("minicrond-sync-shutdown".to_string())
+            .spawn(move || {
+                store.sync_all();
+                let (m, cv) = &*done_bg;
+                *m.lock() = true;
+                cv.notify_all();
+            });
+        let (m, cv) = &*done;
+        let mut finished = m.lock();
+        while !*finished {
+            if tok.is_cancelled() {
+                return Err(LogStoreError::Canceled);
+            }
+            cv.wait_for(&mut finished, Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    fn archive_linger(&self) -> Duration {
+        if self.frame_sync.load(Ordering::Relaxed) {
+            return Duration::ZERO;
+        }
+        self.sync_interval().saturating_mul(2)
+    }
+
+    fn flush_archive(&self, wait: bool) {
+        {
+            let mut st = self.mu.lock();
+            let a = &mut st.archiver;
+            if !a.running || (a.queue.is_empty() && a.busy == 0) {
+                return;
+            }
+            a.flush = true;
+            self.archiver_cond.notify_all();
+        }
+        if !wait {
+            return;
+        }
+        let deadline = Instant::now() + ARCHIVE_FLUSH_WAIT;
+        let mut st = self.mu.lock();
+        while st.archiver.running && (!st.archiver.queue.is_empty() || st.archiver.busy > 0) {
+            if self.archiver_idle_cond.wait_until(&mut st, deadline).timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn enqueue_sealed(&self, run_id: &str, r: Option<SealedRun>) -> bool {
+        let mut st = self.mu.lock();
+        if !st.archiver.running {
+            return false;
+        }
+        let queued = self.enqueue_locked(&mut st.archiver, run_id);
+        if queued {
+            if let Some(run) = r {
+                let img_len = run.image.len() as i64;
+                if !st.archiver.sealed.contains_key(run_id)
+                    && st.archiver.sealed_bytes + img_len <= MAX_SEALED_IMAGES
+                {
+                    st.archiver.sealed_bytes += img_len;
+                    st.archiver.sealed.insert(run_id.to_string(), run);
+                }
+            }
+        }
+        true
+    }
+
+    fn take_sealed(&self, run_id: &str) -> Option<SealedRun> {
+        let mut st = self.mu.lock();
+        let r = st.archiver.sealed.remove(run_id)?;
+        st.archiver.sealed_bytes -= r.image.len() as i64;
+        Some(r)
+    }
+
+    fn has_sealed(&self, run_id: &str) -> bool {
+        self.mu.lock().archiver.sealed.contains_key(run_id)
+    }
+
+    fn enqueue(&self, run_id: &str) -> bool {
+        let mut st = self.mu.lock();
+        if !st.archiver.running {
+            return false;
+        }
+        self.enqueue_locked(&mut st.archiver, run_id);
+        true
+    }
+
+    fn enqueue_locked(&self, a: &mut ArchiverState, run_id: &str) -> bool {
+        let mut queued = true;
+        if !a.queued.contains(run_id) {
+            if a.queue.len() >= self.max_archive_queue() {
+                a.overflow = true;
+                a.overflow_total += 1;
+                queued = false;
+            } else {
+                if a.queue.is_empty() {
+                    a.oldest = Instant::now();
+                }
+                a.queued.insert(run_id.to_string());
+                a.queue.push_back(run_id.to_string());
+            }
+        }
+        self.archiver_cond.notify_one();
+        queued
+    }
+
+    fn archive_loop(&self) {
+        loop {
+            let (batch, sweep, cancel) = {
+                let mut st = self.mu.lock();
+                loop {
+                    let cancel = st.archiver.cancel.clone();
+                    let canceled = cancel.is_cancelled();
+                    let qlen = st.archiver.queue.len();
+                    if qlen > 0 && !canceled {
+                        let linger =
+                            if st.archiver.running && !st.archiver.flush && qlen < ARCHIVE_RUN_BATCH
+                            {
+                                self.archive_linger()
+                                    .saturating_sub(st.archiver.oldest.elapsed())
+                            } else {
+                                Duration::ZERO
+                            };
+                        if !linger.is_zero() {
+                            self.archiver_cond.wait_for(&mut st, linger);
+                            continue;
+                        }
+                        let n = qlen.min(ARCHIVE_RUN_BATCH);
+                        let mut batch = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            if let Some(id) = st.archiver.queue.pop_front() {
+                                st.archiver.queued.remove(&id);
+                                batch.push(id);
+                            }
+                        }
+                        st.archiver.oldest = Instant::now();
+                        st.archiver.busy += 1;
+                        break (batch, false, cancel);
+                    }
+                    if st.archiver.overflow && !st.archiver.sweeping && !canceled && st.archiver.running
+                    {
+                        st.archiver.overflow = false;
+                        st.archiver.sweeping = true;
+                        break (Vec::new(), true, cancel);
+                    }
+                    if !st.archiver.running {
+                        // Stopping: queue is empty or shutdown deadline passed.
+                        return;
+                    }
+                    // Completely idle: sleep on Condvar — zero polling, zero wakeups.
+                    self.archiver_cond.wait(&mut st);
+                }
+            };
+
+            if sweep {
+                let res = fault::call(|| self.archive_orphans(Some(&cancel)));
+                {
+                    let mut st = self.mu.lock();
+                    st.archiver.sweeping = false;
+                }
+                match res {
+                    Err(panic_err) => {
+                        crate::log_error!(
+                            "log archive sweep after queue overflow panicked; the periodic sweep will retry",
+                            "error" => panic_err
+                        );
+                    }
+                    Ok(Err(err)) if !cancel.is_cancelled() => {
+                        crate::log_error!(
+                            "log archive sweep after queue overflow failed; the periodic sweep will retry",
+                            "error" => err
+                        );
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if !batch.is_empty() {
+                let batch_len = batch.len();
+                let res = fault::call(|| -> Result<(), LogStoreError> {
+                    self.archive_sealed_batch(&cancel, &batch);
+                    Ok(())
+                });
+                if let Err(panic_err) = res {
+                    crate::log_error!(
+                        "log archival failed; the orphan sweep will retry",
+                        "runs" => batch_len,
+                        "error" => panic_err
+                    );
+                }
+                let mut st = self.mu.lock();
+                st.archiver.busy = st.archiver.busy.saturating_sub(1);
+                if st.archiver.queue.is_empty() && st.archiver.busy == 0 {
+                    st.archiver.flush = false;
+                    self.archiver_idle_cond.notify_all();
+                }
+            }
+        }
+    }
+
+    fn archive_sealed_batch(&self, cancel: &CancellationToken, ids: &[String]) {
+        let owned = {
+            let mut st = self.mu.lock();
+            let mut owned = Vec::with_capacity(ids.len());
+            for id in ids {
+                if st.owners.contains(id) {
+                    st.deferred.insert(id.clone());
+                    continue;
+                }
+                st.owners.insert(id.clone());
+                owned.push(id.clone());
+            }
+            owned
+        };
+        let rest = if owned.len() > 1 || (owned.len() == 1 && self.has_sealed(&owned[0])) {
+            self.archive_short_runs(cancel, &owned)
+        } else {
+            owned.clone()
+        };
+        for id in &rest {
+            let res = self.archive_owned(Some(cancel), id, &[]);
+            self.record_orphan_result(id, res.as_ref().err());
+            if let Err(err) = res {
+                crate::log_error!(
+                    "log archival failed; the orphan sweep will retry",
+                    "run" => id,
+                    "error" => err
+                );
+            }
+        }
+        for id in &owned {
+            self.release(id);
+        }
+    }
+
+    fn archive_short_runs(&self, cancel: &CancellationToken, ids: &[String]) -> Vec<String> {
+        let Some(db) = self.get_db() else {
+            return ids.to_vec();
+        };
+        let Ok(_slot) = self.archive_slots.acquire(Some(cancel)) else {
+            return ids.to_vec();
+        };
+
+        let mut rest: Vec<String> = Vec::new();
+        let mut batch: Vec<ShortRun<'_>> = Vec::new();
+        let mut results: Vec<(String, Option<LogStoreError>)> = Vec::new();
+
+        {
+            let mut bytes = 0i64;
+            let mut chunks = 0usize;
+            for id in ids {
+                let lock = self.lock_run(id, true);
+                let sealed = self.take_sealed(id);
+                if self.active(id).is_some() {
+                    drop(lock);
+                    continue;
+                }
+                let base = self.base(id);
+                let loaded = sealed
+                    .and_then(|s| self.sealed_short_run(&base, s))
+                    .or_else(|| self.load_short_run(&base));
+                let Some((mut r, size)) = loaded else {
+                    drop(lock);
+                    rest.push(id.clone());
+                    continue;
+                };
+                if !batch.is_empty()
+                    && (bytes + size > ARCHIVE_BATCH_BYTES
+                        || chunks + r.chunks.len() > ARCHIVE_BATCH_CHUNKS)
+                {
+                    drop(lock);
+                    rest.push(id.clone());
+                    continue;
+                }
+                r.run_id = id.clone();
+                bytes += size;
+                chunks += r.chunks.len();
+                batch.push(ShortRun {
+                    id: id.clone(),
+                    _lock: lock,
+                    run_chunks: r,
+                });
+            }
+
+            if !batch.is_empty() {
+                let runs: Vec<RunBatch> = batch.iter().map(|r| r.run_chunks.clone()).collect();
+                match db.put_runs_at(Utc::now(), &runs, Some(cancel)) {
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if !cancel.is_cancelled() {
+                            crate::log_error!(
+                                "log archival failed; the orphan sweep will retry",
+                                "runs" => batch.len(),
+                                "error" => msg
+                            );
+                        }
+                        for r in &batch {
+                            results.push((r.id.clone(), Some(LogStoreError::ArchiveDb(msg.clone()))));
+                        }
+                    }
+                    Ok(()) => {
+                        let mut removed: HashSet<PathBuf> = HashSet::with_capacity(batch.len());
+                        for r in &batch {
+                            let base = self.base(&r.id);
+                            match remove_short_buffer(&base, &r.run_chunks) {
+                                Ok(()) => {
+                                    removed.insert(base);
+                                    results.push((r.id.clone(), None));
+                                }
+                                Err(err) => {
+                                    crate::log_error!(
+                                        "removing an archived log buffer failed; the orphan sweep will retry",
+                                        "run" => r.id,
+                                        "error" => err
+                                    );
+                                    results.push((r.id.clone(), Some(LogStoreError::Io(err))));
+                                }
+                            }
+                        }
+                        self.drop_seals(&removed);
+                    }
+                }
+            }
+            // Release all run locks before calling `record_orphan_result` (which
+            // may quarantine a buffer and acquire the run lock itself).
+            drop(batch);
+        }
+
+        for (id, err) in results {
+            self.record_orphan_result(&id, err.as_ref());
+        }
+        rest
+    }
+
+    fn sealed_short_run(&self, base: &Path, sealed: SealedRun) -> Option<(RunBatch, i64)> {
+        let m = sealed.meta;
+        if fs::symlink_metadata(chunk_path(base, m.number)).is_err() {
+            return None;
+        }
+        let blob = self.archive_blob(&m, sealed.image);
+        let size = blob.len() as i64;
+        self.archived_from_image.fetch_add(1, Ordering::Relaxed);
+        Some((
+            RunBatch {
+                run_id: String::new(),
+                job: sealed.job,
+                kind: sealed.kind,
+                chunks: vec![DbChunk {
+                    number: m.number,
+                    first: m.first,
+                    last: m.last,
+                    raw_bytes: m.raw,
+                    blob,
+                    file_bytes: 0,
+                }],
+            },
+            size,
+        ))
+    }
+
+    fn load_short_run(&self, base: &Path) -> Option<(RunBatch, i64)> {
+        let (idx, sealed) = read_orphan_index(base).ok()?;
+        if sealed.is_empty() {
+            return None;
+        }
+        let files = buffer_chunks_from(base, Some(&idx), &[]).ok()?;
+        if files.len() != sealed.len() {
+            return None;
+        }
+        let file_min = self.file_chunk_min();
+        let mut chunks = Vec::with_capacity(files.len());
+        let mut size = 0i64;
+        for f in &files {
+            let m = sealed.get(&f.number)?;
+            if m.bytes >= file_min {
+                return None;
+            }
+            let blob = fs::read(&f.path).ok()?;
+            if (blob.len() as i64) >= file_min {
+                return None;
+            }
+            let blob = self.archive_blob(m, blob);
+            size += blob.len() as i64;
+            chunks.push(DbChunk {
+                number: f.number,
+                first: m.first,
+                last: m.last,
+                raw_bytes: m.raw,
+                blob,
+                file_bytes: 0,
+            });
+        }
+        Some((
+            RunBatch {
+                run_id: String::new(),
+                job: idx.job,
+                kind: idx.kind,
+                chunks,
+            },
+            size,
+        ))
+    }
+
+    /// Compresses a plain chunk once at archive time using the shared bulk
+    /// compressor pool, storing compressed bytes only when smaller than the plain frame.
+    fn archive_blob(&self, m: &ChunkMeta, blob: Vec<u8>) -> Vec<u8> {
+        if !m.plain {
+            return blob;
+        }
+        let Ok(records) = plain_records(&blob) else {
+            return blob;
+        };
+        if records.is_empty() {
+            return blob;
+        }
+        let mut comp = match self.archive_enc_pool.lock().pop() {
+            Some(c) => c,
+            None => match Compressor::new(1) {
+                Ok(mut c) => {
+                    let _ = c.set_parameter(CParameter::WindowLog(ENCODER_WINDOW_LOG));
+                    c
+                }
+                Err(_) => return blob,
+            },
+        };
+        let compressed = comp.compress(&records);
+        {
+            let mut pool = self.archive_enc_pool.lock();
+            if pool.len() < ARCHIVE_WORKERS {
+                pool.push(comp);
+            }
+        }
+        match compressed {
+            Ok(out) if out.len() < blob.len() => out,
+            _ => blob,
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // File Chunks (ADR-20) & Archive Worker Transfers (archive.go)
+    // ------------------------------------------------------------------------
+
+    fn classify_moves(&self, moves: &mut [MovedChunk]) -> io::Result<()> {
+        for m in moves.iter_mut() {
+            let queued = self.sync_mu.lock().unsynced_seals.contains(&m.src);
+            if queued {
+                m.queued = true;
+                continue;
+            }
+            let info = fs::metadata(&m.src)?;
+            m.foreign = info
+                .modified()
+                .map(|mt| mt < self.started)
+                .unwrap_or(true);
+        }
+        Ok(())
+    }
+
+    fn sync_moves(&self, moves: &mut [MovedChunk]) -> io::Result<()> {
+        if moves.is_empty() {
+            return Ok(());
+        }
+        self.classify_moves(moves)?;
+        let foreign_paths: Vec<PathBuf> = moves
+            .iter()
+            .filter(|m| m.foreign)
+            .map(|m| m.src.clone())
+            .collect();
+        let err_slot: Mutex<Option<io::Error>> = Mutex::new(None);
+        parallel_do(&foreign_paths, |path| {
+            let res = File::open(path).and_then(|f| self.fsync_file(&f));
+            if let Err(e) = res {
+                let mut g = err_slot.lock();
+                if g.is_none() {
+                    *g = Some(e);
+                }
+            }
+        });
+        if let Some(e) = err_slot.into_inner() {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn rename_move(&self, db: &LogDb, run_id: &str, m: &MovedChunk) -> io::Result<()> {
+        let dest = db.chunk_path(run_id, m.number);
+        if !m.queued {
+            return fs::rename(&m.src, &dest);
+        }
+        let mut st = self.sync_mu.lock();
+        fs::rename(&m.src, &dest)?;
+        st.unsynced_seals.remove(&m.src);
+        self.defer_seal_locked(
+            &mut st,
+            SealedChunk {
+                buf: None,
+                path: Some(dest),
+                index: None,
+                dir: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn place_files(
+        &self,
+        db: &LogDb,
+        cancel: Option<&CancellationToken>,
+        run_id: &str,
+        job: &str,
+        kind: &str,
+        at: DateTime<Utc>,
+        chunks: &[DbChunk],
+        moves: &[MovedChunk],
+    ) -> Result<(), LogStoreError> {
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let dir = db.run_files_dir(run_id);
+        let mut foreign = false;
+        let move_res = create_dir_0700(&dir).and_then(|()| {
+            for m in moves {
+                self.rename_move(db, run_id, m)?;
+                foreign = foreign || m.foreign;
+            }
+            if !foreign {
+                let mut st = self.sync_mu.lock();
+                self.defer_seal_locked(
+                    &mut st,
+                    SealedChunk {
+                        buf: None,
+                        path: None,
+                        index: None,
+                        dir: Some(dir.clone()),
+                    },
+                );
+                Ok(())
+            } else {
+                sync_dir(&dir)
+            }
+        });
+        let err = match move_res {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        crate::log_warn!(
+            "moving log chunks into the archive directory failed; storing them in the database instead",
+            "run" => run_id,
+            "error" => err
+        );
+        let src_map: HashMap<i32, &Path> = moves.iter().map(|m| (m.number, m.src.as_path())).collect();
+        let mut blobs: Vec<DbChunk> = Vec::new();
+        for c in chunks {
+            let Some(path) = src_map.get(&c.number) else {
+                continue;
+            };
+            match fs::read(path) {
+                Ok(blob) => {
+                    blobs.push(DbChunk {
+                        number: c.number,
+                        first: c.first,
+                        last: c.last,
+                        raw_bytes: c.raw_bytes,
+                        blob,
+                        file_bytes: 0,
+                    });
+                }
+                Err(read_err) if read_err.kind() == ErrorKind::NotFound => continue,
+                Err(read_err) => {
+                    return Err(LogStoreError::Other(format!("{err}; {read_err}")));
+                }
+            }
+        }
+        if let Err(put_err) = db.put_chunks_at(run_id, job, kind, at, &blobs, cancel) {
+            if put_err.is_canceled() {
+                return Err(LogStoreError::Canceled);
+            }
+            return Err(LogStoreError::ArchiveDb(format!("{err}: {put_err}")));
+        }
+        Ok(())
+    }
+
+    fn archive_writer(
+        &self,
+        cancel: Option<&CancellationToken>,
+        w: &Writer,
+        through: i32,
+    ) -> Result<(), LogStoreError> {
+        loop {
+            let slot = self.archive_slots.acquire(cancel)?;
+            let lock = self.lock_run(&w.run_id, true);
+            let more = {
+                let mut inner = w.mu.lock();
+                self.archive_batch_locked(cancel, w, &mut inner, through)?
+            };
+            drop(lock);
+            drop(slot);
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+
+    fn archive_batch_locked(
+        &self,
+        cancel: Option<&CancellationToken>,
+        w: &Writer,
+        inner: &mut WriterInner,
+        through: i32,
+    ) -> Result<bool, LogStoreError> {
+        if is_canceled(cancel) {
+            return Err(LogStoreError::Canceled);
+        }
+        let Some(db) = self.get_db() else {
+            return Ok(false);
+        };
+        let file_min = self.file_chunk_min();
+        let mut pending: Vec<DbChunk> = Vec::new();
+        let mut moves: Vec<MovedChunk> = Vec::new();
+        let mut size = 0i64;
+        for m in &inner.idx.chunks {
+            if m.number > through || pending.len() >= ARCHIVE_BATCH_CHUNKS {
+                break;
+            }
+            let path = chunk_path(&w.base, m.number);
+            if !m.plain && m.bytes >= file_min {
+                pending.push(DbChunk {
+                    number: m.number,
+                    first: m.first,
+                    last: m.last,
+                    raw_bytes: m.raw,
+                    blob: Vec::new(),
+                    file_bytes: m.bytes,
+                });
+                moves.push(MovedChunk {
+                    number: m.number,
+                    src: path,
+                    queued: false,
+                    foreign: false,
+                });
+                continue;
+            }
+            if !pending.is_empty() && size + m.bytes > ARCHIVE_BATCH_BYTES {
+                break;
+            }
+            let blob = fs::read(&path)?;
+            let blob = self.archive_blob(m, blob);
+            size += blob.len() as i64;
+            pending.push(DbChunk {
+                number: m.number,
+                first: m.first,
+                last: m.last,
+                raw_bytes: m.raw,
+                blob,
+                file_bytes: 0,
+            });
+        }
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        self.sync_moves(&mut moves)?;
+        let at = Utc::now();
+        db.put_chunks_at(&w.run_id, &w.job, &w.kind, at, &pending, cancel)?;
+        self.place_files(&db, cancel, &w.run_id, &w.job, &w.kind, at, &pending, &moves)?;
+        let mut removed = 0usize;
+        let mut remove_err: Option<io::Error> = None;
+        for c in &pending {
+            if let Err(err) = remove_file_if_exists(&chunk_path(&w.base, c.number)) {
+                remove_err = Some(err);
+                break;
+            }
+            inner.buffered -= c.raw_bytes;
+            removed += 1;
+        }
+        inner.idx.chunks.drain(0..removed);
+        let idx_err = w.write_index_sync_locked(inner, true).err();
+        let more = inner
+            .idx
+            .chunks
+            .first()
+            .is_some_and(|c| c.number <= through);
+        match (remove_err, idx_err) {
+            (None, None) => Ok(more),
+            (Some(e), None) | (None, Some(e)) => Err(LogStoreError::Io(e)),
+            (Some(e1), Some(e2)) => Err(LogStoreError::Other(format!("{e1}; {e2}"))),
+        }
+    }
+
+    fn archive_owned(
+        &self,
+        cancel: Option<&CancellationToken>,
+        run_id: &str,
+        extra: &[ChunkFile],
+    ) -> Result<(), LogStoreError> {
+        let _slot = self.archive_slots.acquire(cancel)?;
+        let _lock = self.lock_run(run_id, true);
+        if self.active(run_id).is_some() {
+            return Ok(());
+        }
+        self.archive_orphan(cancel, run_id, &self.base(run_id), extra)
+    }
+
+    fn archive_orphan(
+        &self,
+        cancel: Option<&CancellationToken>,
+        run_id: &str,
+        base: &Path,
+        extra: &[ChunkFile],
+    ) -> Result<(), LogStoreError> {
+        let Some(db) = self.get_db() else {
+            return Ok(());
+        };
+        let (idx, sealed) = read_orphan_index(base)?;
+        let files = buffer_chunks_from(base, Some(&idx), extra)?;
+        let file_min = self.file_chunk_min();
+
+        let mut empty: Vec<PathBuf> = Vec::new();
+        let stub = sealed.is_empty() && idx.open == 0;
+        let mut chunks: Vec<DbChunk> = Vec::new();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut moves: Vec<MovedChunk> = Vec::new();
+        let mut size = 0i64;
+
+        let flush = |chunks: &mut Vec<DbChunk>,
+                     paths: &mut Vec<PathBuf>,
+                     moves: &mut Vec<MovedChunk>,
+                     size: &mut i64,
+                     resume_at: i32|
+         -> Result<(), LogStoreError> {
+            if chunks.is_empty() {
+                return Ok(());
+            }
+            if is_canceled(cancel) {
+                return Err(LogStoreError::Canceled);
+            }
+            self.sync_moves(moves)?;
+            let at = Utc::now();
+            if let Err(err) = db.put_chunks_at(run_id, &idx.job, &idx.kind, at, chunks, cancel) {
+                if err.is_canceled() {
+                    return Err(LogStoreError::Canceled);
+                }
+                return Err(LogStoreError::ArchiveDb(err.to_string()));
+            }
+            self.place_files(&db, cancel, run_id, &idx.job, &idx.kind, at, chunks, moves)?;
+            for path in paths.iter() {
+                remove_file_if_exists(path)?;
+            }
+            if stub && resume_at > 0 {
+                write_stub_index(base, &idx, resume_at)?;
+            }
+            chunks.clear();
+            paths.clear();
+            moves.clear();
+            *size = 0;
+            Ok(())
+        };
+
+        let mut corrupt: Vec<String> = Vec::new();
+        let mut quarantined: Vec<String> = Vec::new();
+
+        for file in &files {
+            if is_canceled(cancel) {
+                return Err(LogStoreError::Canceled);
+            }
+            let resume_at = file.number;
+            let info = fs::metadata(&file.path)?;
+            let file_len = info.len() as i64;
+            if let Some(m) = sealed.get(&file.number) {
+                if !m.plain && file_len >= file_min {
+                    if chunks.len() >= ARCHIVE_BATCH_CHUNKS {
+                        flush(&mut chunks, &mut paths, &mut moves, &mut size, resume_at)?;
+                    }
+                    chunks.push(DbChunk {
+                        number: file.number,
+                        first: m.first,
+                        last: m.last,
+                        raw_bytes: m.raw,
+                        blob: Vec::new(),
+                        file_bytes: file_len,
+                    });
+                    paths.push(file.path.clone());
+                    moves.push(MovedChunk {
+                        number: file.number,
+                        src: file.path.clone(),
+                        queued: false,
+                        foreign: false,
+                    });
+                    continue;
+                }
+            }
+            if chunks.len() >= ARCHIVE_BATCH_CHUNKS
+                || (!chunks.is_empty() && size + file_len > ARCHIVE_BATCH_BYTES)
+            {
+                flush(&mut chunks, &mut paths, &mut moves, &mut size, resume_at)?;
+            }
+            let blob = fs::read(&file.path)?;
+            let c = if let Some(m) = sealed.get(&file.number) {
+                DbChunk {
+                    number: file.number,
+                    first: m.first,
+                    last: m.last,
+                    raw_bytes: m.raw,
+                    blob: self.archive_blob(m, blob),
+                    file_bytes: 0,
+                }
+            } else {
+                let (frames, salvage_err) = salvage_frames(&blob);
+                if frames.is_empty() {
+                    if let Some(serr) = salvage_err {
+                        let cause = format!(
+                            "log chunk {:06} has no decodable frames: {serr}",
+                            file.number
+                        );
+                        if let Err(qerr) = self.preserve_corrupt(&file.path, &blob) {
+                            corrupt.push(format!(
+                                "{cause}; it could not be quarantined and was kept: {qerr}"
+                            ));
+                            continue;
+                        }
+                        if let Err(rerr) = fs::remove_file(&file.path) {
+                            corrupt.push(format!(
+                                "{cause}; its quarantine copy was made but the original could not be removed: {rerr}"
+                            ));
+                            continue;
+                        }
+                        crate::log_error!(
+                            "undecodable log chunk moved to the quarantine",
+                            "run" => run_id,
+                            "chunk" => file.number,
+                            "error" => serr
+                        );
+                        quarantined.push(format!(
+                            "{cause}; the original was moved to the quarantine"
+                        ));
+                    } else {
+                        empty.push(file.path.clone());
+                    }
+                    continue;
+                }
+                if let Some(serr) = salvage_err {
+                    if serr.kind() == ErrorKind::UnexpectedEof {
+                        crate::log_warn!(
+                            "salvaged a torn log chunk up to its last intact frame",
+                            "run" => run_id,
+                            "chunk" => file.number,
+                            "frames" => frames.len()
+                        );
+                    } else {
+                        if let Err(qerr) = self.preserve_corrupt(&file.path, &blob) {
+                            corrupt.push(format!(
+                                "log chunk {:06} is partly corrupt and could not be preserved: {serr}; {qerr}",
+                                file.number
+                            ));
+                            continue;
+                        }
+                        crate::log_error!(
+                            "log chunk is partly corrupt; the readable prefix was archived and the original preserved in the quarantine",
+                            "run" => run_id,
+                            "chunk" => file.number,
+                            "frames" => frames.len(),
+                            "error" => serr
+                        );
+                    }
+                }
+                let raw: i64 = frames.iter().map(|f| (24 + f.payload.len()) as i64).sum();
+                let reenc = encode_frames(&frames)?;
+                DbChunk {
+                    number: file.number,
+                    first: frames[0].sequence,
+                    last: frames[frames.len() - 1].sequence,
+                    raw_bytes: raw,
+                    blob: reenc,
+                    file_bytes: 0,
+                }
+            };
+            if !chunks.is_empty() && size + (c.blob.len() as i64) > ARCHIVE_BATCH_BYTES {
+                flush(&mut chunks, &mut paths, &mut moves, &mut size, resume_at)?;
+            }
+            size += c.blob.len() as i64;
+            chunks.push(c);
+            paths.push(file.path.clone());
+        }
+
+        flush(&mut chunks, &mut paths, &mut moves, &mut size, 0)?;
+
+        if !corrupt.is_empty() {
+            corrupt.extend(quarantined);
+            return Err(LogStoreError::Other(format!(
+                "orphan log buffer kept: {}",
+                corrupt.join("; ")
+            )));
+        }
+        for path in &empty {
+            remove_file_if_exists(path)?;
+        }
+        remove_file_if_exists(&index_tmp_path(base))?;
+        remove_file_if_exists(&index_path(base))?;
+        if !quarantined.is_empty() {
+            return Err(LogStoreError::ChunkQuarantined(quarantined.join("; ")));
+        }
+        Ok(())
+    }
+
+    fn preserve_corrupt(&self, path: &Path, blob: &[u8]) -> io::Result<()> {
+        let dir = self.root.join(QUARANTINE_DIR);
+        create_dir_0700(&dir)?;
+        let file_name = path
+            .file_name()
+            .map(|n| format!("{}.corrupt", n.to_string_lossy()))
+            .unwrap_or_else(|| "unknown.corrupt".to_string());
+        let mut f = open_0600_create_trunc(&dir.join(file_name))?;
+        f.write_all(blob)?;
+        f.sync_all()
+    }
+
+    /// Periodic checkpoint for all open writers (workers): seals & archives
+    /// completed chunks and releases encoders back to plain mode.
+    pub fn flush_active(&self, cancel: Option<&CancellationToken>) -> Result<(), LogStoreError> {
+        if self.get_db().is_none() {
+            return Ok(());
+        }
+        let ids: Vec<String> = self.mu.lock().writers.keys().cloned().collect();
+        for id in ids {
+            if is_canceled(cancel) {
+                return Err(LogStoreError::Canceled);
+            }
+            let Some(w) = self.active(&id) else {
+                continue;
+            };
+            if let Err(err) = w.flush(cancel) {
+                if is_canceled(cancel) || err.is_canceled() {
+                    return Err(LogStoreError::Canceled);
+                }
+                crate::log_error!("log archive flush failed", "run" => id, "error" => err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sweeps inactive buffers into the archive, salvaging crash-orphaned chunks
+    /// and quarantining corrupt chunks/buffers.
+    pub fn archive_orphans(&self, cancel: Option<&CancellationToken>) -> Result<(), LogStoreError> {
+        if self.get_db().is_none() {
+            return Ok(());
+        }
+        let runs = self.list_buffers(false)?;
+        let mut errs: Vec<String> = Vec::new();
+        for r in runs {
+            if is_canceled(cancel) {
+                errs.push(LogStoreError::Canceled.to_string());
+                return Err(LogStoreError::Canceled);
+            }
+            if self.active(&r.id).is_some() || !self.claim(&r.id) {
+                continue;
+            }
+            let res = self.archive_owned(cancel, &r.id, &r.chunks);
+            self.record_orphan_result(&r.id, res.as_ref().err());
+            self.release(&r.id);
+            if let Err(err) = res {
+                if err.is_canceled() {
+                    return Err(LogStoreError::Canceled);
+                }
+                errs.push(format!("run {}: {err}", r.id));
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(LogStoreError::Other(errs.join("; ")))
+        }
+    }
+
+    fn record_orphan_result(&self, run_id: &str, cause: Option<&LogStoreError>) {
+        let should_quarantine = {
+            let mut st = self.mu.lock();
+            match cause {
+                Some(e) if e.is_canceled() => return,
+                None => {
+                    st.orphan_failures.remove(run_id);
+                    return;
+                }
+                Some(e) if e.is_archive_db() || e.is_chunk_quarantined() => {
+                    st.orphan_failures.remove(run_id);
+                    return;
+                }
+                Some(_) => {
+                    let count = st.orphan_failures.entry(run_id.to_string()).or_insert(0);
+                    *count += 1;
+                    if *count >= ORPHAN_QUARANTINE_AFTER {
+                        st.orphan_failures.remove(run_id);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        };
+        if !should_quarantine {
+            return;
+        }
+        let _lock = self.lock_run(run_id, true);
+        let target = self.root.join(QUARANTINE_DIR).join(run_id);
+        if let Err(err) = self.quarantine_buffer(run_id, &target) {
+            crate::log_error!(
+                "quarantining unarchivable log buffer failed",
+                "run" => run_id,
+                "error" => err
+            );
+            return;
+        }
+        let cause_str = cause.map(|e| e.to_string()).unwrap_or_default();
+        crate::log_error!(
+            "log buffer could not be archived and was quarantined for repair",
+            "run" => run_id,
+            "path" => target.display(),
+            "attempts" => ORPHAN_QUARANTINE_AFTER,
+            "error" => cause_str
+        );
+    }
+
+    /// Removes archived external chunk files under `log-archive/` that no row
+    /// references (left by a deletion that crashed after commit, ADR-20).
+    pub fn sweep_archive_files(
+        &self,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), LogStoreError> {
+        let Some(db) = self.get_db() else {
+            return Ok(());
+        };
+        let runs = match fs::read_dir(db.files_dir()) {
+            Ok(it) => it,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(LogStoreError::Io(e)),
+        };
+        let mut errs: Vec<String> = Vec::new();
+        let mut removed = 0usize;
+        for entry in runs {
+            if is_canceled(cancel) {
+                return Err(LogStoreError::Canceled);
+            }
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    errs.push(e.to_string());
+                    continue;
+                }
+            };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let run_id = entry.file_name().to_string_lossy().into_owned();
+            if self.active(&run_id).is_some() || !self.claim(&run_id) {
+                continue;
+            }
+            let res = self.sweep_run_files(&db, &run_id);
+            self.release(&run_id);
+            match res {
+                Ok(n) => removed += n,
+                Err(err) => errs.push(format!("run {run_id}: {err}")),
+            }
+        }
+        if removed > 0 {
+            crate::log_warn!(
+                "removed archived log files left by an interrupted deletion",
+                "files" => removed
+            );
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(LogStoreError::Other(errs.join("; ")))
+        }
+    }
+
+    fn sweep_run_files(&self, db: &LogDb, run_id: &str) -> Result<usize, LogStoreError> {
+        let _lock = self.lock_run(run_id, true);
+        let keep = db.file_chunks(run_id)?;
+        let dir = db.run_files_dir(run_id);
+        let files = list_archive_chunk_files(&dir)?;
+        let mut removed = 0usize;
+        for f in &files {
+            if keep.contains(&f.number) {
+                continue;
+            }
+            remove_file_if_exists(&f.path)?;
+            removed += 1;
+        }
+        let _ = fs::remove_dir(&dir);
+        Ok(removed)
+    }
+
+    // ------------------------------------------------------------------------
+    // Quarantine Purge (quarantine.go)
+    // ------------------------------------------------------------------------
+
+    /// Applies `policy` once to `logs/.quarantine/`, deleting oldest entries first.
+    pub fn purge_quarantine(
+        &self,
+        policy: QuarantinePolicy,
+        now: SystemTime,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<QuarantineResult, String> {
+        let mut res = QuarantineResult::default();
+        if !policy.enabled() {
+            return Ok(res);
+        }
+        let list = list_quarantine(&self.root.join(QUARANTINE_DIR));
+        let mut total: i64 = list.iter().map(|q| q.size).sum();
+        let mut errs: Vec<String> = Vec::new();
+        let mut logged = 0usize;
+
+        let mut purge_one = |q: &QuarantineEntry, reason: &str| -> bool {
+            let rm_res = if q.path.is_dir() {
+                fs::remove_dir_all(&q.path)
+            } else {
+                fs::remove_file(&q.path)
+            };
+            if let Err(err) = rm_res {
+                if err.kind() != ErrorKind::NotFound {
+                    errs.push(format!("purge quarantined {}: {err}", q.name));
+                    return false;
+                }
+            }
+            res.entries += 1;
+            res.bytes += q.size;
+            if logged < MAX_PURGE_LOG_LINES {
+                logged += 1;
+                let age_s = now
+                    .duration_since(q.mod_time)
+                    .unwrap_or_default()
+                    .as_secs();
+                crate::log_warn!(
+                    "quarantined log data purged by policy",
+                    "entry" => q.name,
+                    "bytes" => q.size,
+                    "age" => format!("{age_s}s"),
+                    "reason" => reason
+                );
+            }
+            true
+        };
+
+        let mut remaining: Vec<QuarantineEntry> = Vec::new();
+        for q in list {
+            if is_canceled(cancel) {
+                errs.push("operation canceled".to_string());
+                return Err(errs.join("; "));
+            }
+            if !policy.keep_for.is_zero() {
+                let age = now.duration_since(q.mod_time).unwrap_or_default();
+                if age > policy.keep_for && purge_one(&q, "logs.quarantine_keep_for") {
+                    total -= q.size;
+                    res.by_age += 1;
+                    continue;
+                }
+            }
+            remaining.push(q);
+        }
+        for q in remaining {
+            if policy.max_bytes <= 0 || total <= policy.max_bytes {
+                break;
+            }
+            if is_canceled(cancel) {
+                errs.push("operation canceled".to_string());
+                return Err(errs.join("; "));
+            }
+            if purge_one(&q, "logs.quarantine_max_size") {
+                total -= q.size;
+                res.by_bytes += 1;
+            }
+        }
+        if res.entries > 0 {
+            self.quarantine_purged_entries
+                .fetch_add(res.entries as i64, Ordering::Relaxed);
+            self.quarantine_purged_bytes
+                .fetch_add(res.bytes, Ordering::Relaxed);
+            crate::log_warn!(
+                "quarantined log data was purged by policy",
+                "entries" => res.entries,
+                "bytes" => res.bytes,
+                "by_age" => res.by_age,
+                "by_size" => res.by_bytes,
+                "unlogged_entries" => res.entries.saturating_sub(logged)
+            );
+        }
+        if errs.is_empty() {
+            Ok(res)
+        } else {
+            Err(errs.join("; "))
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Disk Budget & Pressure Enforcement (budget.go)
+    // ------------------------------------------------------------------------
+
+    /// Installs (or removes with `None`) the disk budget policy.
+    pub fn set_disk_policy(&self, p: Option<DiskPolicy>) {
+        *self.disk.policy.write() = p;
+    }
+
+    /// Registers a non-blocking callback raised when chunk rotation, sealing, or
+    /// capture failure changes disk pressure.
+    pub fn set_pressure_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.disk.hook.write() = hook;
+    }
+
+    fn signal_pressure(&self) {
+        let hook = self.disk.hook.read().clone();
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
+    /// Returns the latest enforcement pass status.
+    pub fn disk_status(&self) -> DiskStatus {
+        self.disk.status_mu.lock().clone()
+    }
+
+    /// Reports whether the latest pass could not bring disk usage under watermarks.
+    pub fn disk_pressure(&self) -> bool {
+        self.disk.status_mu.lock().insufficient
+    }
+
+    fn set_disk_status(&self, st: DiskStatus) {
+        *self.disk.status_mu.lock() = st;
+    }
+
+    fn probe(&self, p: &DiskPolicy, st: &mut DiskStatus) {
+        st.checked_at = Some(SystemTime::now());
+        st.budget_bytes = p.budget_bytes;
+        let res = {
+            let custom = self.disk.statfs.read().clone();
+            match custom {
+                Some(f) => f(&p.dir),
+                None => statfs_bytes(&p.dir),
+            }
+        };
+        match res {
+            Err(err) => {
+                st.statfs_error = err.to_string();
+                st.free_bytes = 0;
+                st.total_bytes = 0;
+                st.min_free_bytes = p.min_free_bytes;
+            }
+            Ok((free, total)) => {
+                st.statfs_error.clear();
+                st.free_bytes = free;
+                st.total_bytes = total;
+                st.min_free_bytes = p.min_free_bytes;
+                let limit = (total.min(1u64 << 62) as i64) / FREE_MAX_SHARE;
+                if st.min_free_bytes > limit {
+                    st.min_free_bytes = limit;
+                }
+            }
+        }
+    }
+
+    /// Returns the installed policy after clamping `min_free_bytes` to 25% of
+    /// the filesystem, plus filesystem total bytes.
+    pub fn effective_disk_policy(&self) -> Option<(DiskPolicy, u64, Option<String>)> {
+        let cur = self.disk.policy.read().clone()?;
+        let mut st = DiskStatus::default();
+        self.probe(&cur, &mut st);
+        if !st.statfs_error.is_empty() {
+            return Some((cur, 0, Some(st.statfs_error)));
+        }
+        let mut eff = cur;
+        eff.min_free_bytes = st.min_free_bytes;
+        Some((eff, st.total_bytes, None))
+    }
+
+    /// Walks all log tiers (archive DB + WAL + file chunks, hot/sealed buffers, quarantine).
+    pub fn measure_disk_usage(
+        &self,
+        cancel: Option<&CancellationToken>,
+    ) -> (DiskUsage, Option<String>) {
+        let mut u = DiskUsage {
+            measured_at: Some(SystemTime::now()),
+            ..Default::default()
+        };
+        let mut errs: Vec<String> = Vec::new();
+        if let Some(db) = self.get_db() {
+            match db.file_bytes() {
+                Ok((db_b, wal_b)) => {
+                    u.archive_bytes = db_b + wal_b + db.chunk_file_bytes();
+                    u.archive_wal_bytes = wal_b;
+                }
+                Err(err) => {
+                    errs.push(format!("measure log archive: {err}"));
+                    u.archive_bytes = db.chunk_file_bytes();
+                }
+            }
+        }
+        let (qb, qe, qo) = quarantine_usage(&self.root.join(QUARANTINE_DIR));
+        u.quarantine_bytes = qb;
+        u.quarantine_entries = qe;
+        u.quarantine_oldest = qo;
+        if is_canceled(cancel) {
+            return (u, Some("operation canceled".to_string()));
+        }
+        match self.list_buffers(true) {
+            Ok(runs) => {
+                for r in runs {
+                    if self.active(&r.id).is_some() {
+                        u.hot_bytes += r.bytes;
+                        u.hot_runs += 1;
+                    } else {
+                        u.sealed_bytes += r.bytes;
+                        u.sealed_runs += 1;
+                    }
+                }
+            }
+            Err(err) => errs.push(err.to_string()),
+        }
+        let err = if errs.is_empty() {
+            None
+        } else {
+            Some(errs.join("; "))
+        };
+        (u, err)
+    }
+
+    /// Coalesced, cached tier measurement for on-demand diagnostics (default TTL 5s).
+    pub fn disk_usage_cached(
+        &self,
+        max_age: Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> (DiskUsage, Option<String>) {
+        let mut cache = self.disk.usage_mu.lock();
+        if cache.valid && cache.at.elapsed() < max_age {
+            return (cache.usage.clone(), cache.err.clone());
+        }
+        let (u, err) = self.measure_disk_usage(cancel);
+        if !is_canceled(cancel) {
+            cache.usage = u.clone();
+            cache.err = err.clone();
+            cache.valid = true;
+            cache.at = Instant::now();
+        }
+        (u, err)
+    }
+
+    fn measure_into(
+        &self,
+        st: &mut DiskStatus,
+        cancel: Option<&CancellationToken>,
+    ) -> Option<String> {
+        let (u, err) = self.measure_disk_usage(cancel);
+        st.usage = u.clone();
+        if err.is_none() {
+            let mut cache = self.disk.usage_mu.lock();
+            cache.usage = u;
+            cache.err = None;
+            cache.valid = true;
+            cache.at = Instant::now();
+        }
+        err
+    }
+
+    fn reclaim_guard(
+        &self,
+        db: &LogDb,
+        cancel: Option<&CancellationToken>,
+    ) -> impl Fn(&str, i32) -> bool + '_ {
+        let active: Vec<String> = self.mu.lock().writers.keys().cloned().collect();
+        let keep_bytes = self.active_tail_bytes();
+        let mut tails: HashMap<String, i32> = HashMap::with_capacity(active.len());
+        for id in active {
+            match db.tail_start(&id, keep_bytes, cancel) {
+                Ok((start, true)) => {
+                    tails.insert(id, start);
+                }
+                Ok((_, false)) => {}
+                Err(err) => {
+                    if !is_canceled(cancel) {
+                        crate::log_warn!(
+                            "log disk pressure: cannot measure a running run's archived tail; keeping all of its logs this pass",
+                            "run" => id,
+                            "error" => err
+                        );
+                    }
+                }
+            }
+        }
+        move |run_id: &str, number: i32| -> bool {
+            let (live, owned) = {
+                let st = self.mu.lock();
+                (st.writers.contains_key(run_id), st.owners.contains(run_id))
+            };
+            if owned {
+                return true;
+            }
+            if !live {
+                return false;
+            }
+            match tails.get(run_id) {
+                Some(&start) => number >= start,
+                None => true,
+            }
+        }
+    }
+
+    /// Runs one disk-budget enforcement pass (Stage 1: archived chunks oldest-first
+    /// with active-tail protection + compact; Stage 2: sealed buffers oldest-first).
+    pub fn enforce_disk_budget(
+        &self,
+        cancel: Option<&CancellationToken>,
+    ) -> (DiskStatus, Option<String>) {
+        let Some(p) = self.disk.policy.read().clone() else {
+            return (self.disk_status(), None);
+        };
+        let _run_guard = self.disk.run_mu.lock();
+        let prev = self.disk_status();
+        let mut st = prev.clone();
+        st.enabled = true;
+        st.pressure = false;
+        st.insufficient = false;
+        st.passes += 1;
+        let mut errs: Vec<String> = Vec::new();
+
+        let finalize_status = |st: &mut DiskStatus| {
+            if is_canceled(cancel) {
+                st.pressure = prev.pressure;
+                st.insufficient = prev.insufficient;
+            }
+            self.set_disk_status(st.clone());
+        };
+
+        self.probe(&p, &mut st);
+        if !st.statfs_error.is_empty() && prev.statfs_error.is_empty() {
+            crate::log_error!(
+                "log disk headroom cannot be checked: statfs failed; only the byte budget is enforced",
+                "dir" => p.dir.display(),
+                "error" => st.statfs_error
+            );
+        } else if st.statfs_error.is_empty() && !prev.statfs_error.is_empty() {
+            crate::log_info!(
+                "log disk headroom check works again",
+                "dir" => p.dir.display()
+            );
+        }
+
+        if !st.headroom_low() && p.budget_bytes <= 0 {
+            // Common idle pass: one statfs, zero directory walks.
+            self.finish_pass(&mut st, &prev, false);
+            finalize_status(&mut st);
+            return (st, None);
+        }
+
+        if let Some(err) = self.measure_into(&mut st, cancel) {
+            if is_canceled(cancel) {
+                finalize_status(&mut st);
+                return (st, Some("operation canceled".to_string()));
+            }
+            errs.push(err);
+        }
+        let (mut trigger, mut want) = evaluate_pressure(&p, &st);
+        if !trigger {
+            self.finish_pass(&mut st, &prev, false);
+            finalize_status(&mut st);
+            return (st, join_errs(errs));
+        }
+        st.pressure = true;
+        st.pressure_passes += 1;
+
+        // Stage 1: archived chunks, oldest first, keeping running runs' recent tail.
+        if let Some(db) = self.get_db() {
+            let guard = self.reclaim_guard(&db, cancel);
+            match db.prune_oldest(want, guard, cancel) {
+                Ok(res) => {
+                    if res.chunks > 0 {
+                        if let Err(err) = db.compact(cancel) {
+                            errs.push(format!("compact log archive after pressure prune: {err}"));
+                        }
+                        st.pruned_runs += res.runs;
+                        st.pruned_chunks += res.chunks;
+                        st.pruned_bytes += res.bytes;
+                        st.last_pruned_at = Some(SystemTime::now());
+                        crate::log_warn!(
+                            "log disk pressure: deleted the oldest archived logs before their retention age",
+                            "runs_removed" => res.runs,
+                            "chunks" => res.chunks,
+                            "bytes" => res.bytes,
+                            "wanted_bytes" => want,
+                            "free_bytes" => st.free_bytes,
+                            "log_bytes" => st.usage.log_bytes(),
+                            "budget_bytes" => p.budget_bytes,
+                            "min_free_bytes" => st.min_free_bytes
+                        );
+                    }
+                }
+                Err(err) => {
+                    errs.push(format!("prune archived logs under disk pressure: {err}"));
+                }
+            }
+        }
+        if is_canceled(cancel) {
+            errs.push("operation canceled".to_string());
+            finalize_status(&mut st);
+            return (st, join_errs(errs));
+        }
+        self.probe(&p, &mut st);
+        if let Some(err) = self.measure_into(&mut st, cancel) {
+            if !is_canceled(cancel) {
+                errs.push(err);
+            }
+        }
+        (trigger, want) = evaluate_pressure(&p, &st);
+
+        // Stage 2: sealed buffers of completed runs still awaiting archival.
+        if trigger {
+            let (runs, bytes, err) = self.prune_sealed(want, cancel);
+            if let Some(e) = err {
+                errs.push(format!("delete sealed log buffers under disk pressure: {e}"));
+            }
+            if runs > 0 {
+                st.sealed_runs_deleted += runs as i64;
+                st.sealed_bytes_deleted += bytes;
+                st.last_pruned_at = Some(SystemTime::now());
+                crate::log_warn!(
+                    "log disk pressure: deleted sealed log buffers of completed runs before they were archived",
+                    "runs" => runs,
+                    "bytes" => bytes,
+                    "wanted_bytes" => want
+                );
+            }
+            if is_canceled(cancel) {
+                errs.push("operation canceled".to_string());
+                finalize_status(&mut st);
+                return (st, join_errs(errs));
+            }
+            self.probe(&p, &mut st);
+            if let Some(err) = self.measure_into(&mut st, cancel) {
+                if !is_canceled(cancel) {
+                    errs.push(err);
+                }
+            }
+            (trigger, _) = evaluate_pressure(&p, &st);
+        }
+        self.finish_pass(&mut st, &prev, trigger);
+        finalize_status(&mut st);
+        (st, join_errs(errs))
+    }
+
+    fn finish_pass(&self, st: &mut DiskStatus, prev: &DiskStatus, unresolved: bool) {
+        st.insufficient = unresolved;
+        if unresolved {
+            st.insufficient_passes += 1;
+            if !prev.insufficient {
+                crate::log_error!(
+                    "log disk pressure could not be relieved: nothing eligible is left to delete; running jobs will lose log output, new work may be refused (see docs/adr/0010-log-disk-budget.md)",
+                    "free_bytes" => st.free_bytes,
+                    "min_free_bytes" => st.min_free_bytes,
+                    "log_bytes" => st.usage.log_bytes(),
+                    "budget_bytes" => st.budget_bytes,
+                    "hot_bytes" => st.usage.hot_bytes,
+                    "sealed_bytes" => st.usage.sealed_bytes,
+                    "quarantine_bytes" => st.usage.quarantine_bytes
+                );
+            }
+        } else if prev.insufficient {
+            crate::log_info!(
+                "log disk pressure relieved",
+                "free_bytes" => st.free_bytes,
+                "log_bytes" => st.usage.log_bytes()
+            );
+        }
+    }
+
+    fn prune_sealed(
+        &self,
+        want: i64,
+        cancel: Option<&CancellationToken>,
+    ) -> (usize, i64, Option<String>) {
+        let listed = match self.list_buffers(true) {
+            Ok(l) => l,
+            Err(err) => return (0, 0, Some(err.to_string())),
+        };
+        let mut candidates: Vec<RunFiles> = listed
+            .into_iter()
+            .filter(|r| self.active(&r.id).is_none())
+            .collect();
+        candidates.sort_by(|a, b| a.mod_time.cmp(&b.mod_time).then_with(|| a.id.cmp(&b.id)));
+        let mut runs = 0usize;
+        let mut freed = 0i64;
+        let mut errs: Vec<String> = Vec::new();
+        for c in candidates {
+            if freed >= want {
+                break;
+            }
+            if is_canceled(cancel) {
+                errs.push("operation canceled".to_string());
+                return (runs, freed, join_errs(errs));
+            }
+            if !self.claim(&c.id) {
+                continue;
+            }
+            let res = self.remove_sealed(&c);
+            self.release(&c.id);
+            match res {
+                Ok(Some(size)) => {
+                    runs += 1;
+                    freed += size;
+                }
+                Ok(None) => {}
+                Err(err) => errs.push(format!("run {}: {err}", c.id)),
+            }
+        }
+        (runs, freed, join_errs(errs))
+    }
+
+    fn remove_sealed(&self, r: &RunFiles) -> io::Result<Option<i64>> {
+        let _lock = self.lock_run(&r.id, true);
+        if self.active(&r.id).is_some() {
+            return Ok(None);
+        }
+        remove_run(&self.base(&r.id), &r.chunks)?;
+        Ok(Some(r.bytes))
+    }
+
+    // ------------------------------------------------------------------------
+    // Diagnostics & Stats (diagnostics.go)
+    // ------------------------------------------------------------------------
+
+    /// Reports writer lock-wait statistics since creation.
+    pub fn writer_lock_waits(&self) -> LockWaits {
+        self.lock_waits.snapshot()
+    }
+
+    /// Records the duration of a named maintenance task.
+    pub fn record_maintenance(&self, name: &str, d: Duration) {
+        let ms = d.as_millis().min(i64::MAX as u128) as i64;
+        let mut tasks = self.maint.lock();
+        let entry = tasks.entry(name.to_string()).or_default();
+        entry.runs += 1;
+        entry.last_ms = ms;
+        entry.total_ms += ms;
+        entry.max_ms = entry.max_ms.max(ms);
+        entry.last_at = Utc::now();
+    }
+
+    /// Returns a cloned copy of maintenance task statistics.
+    pub fn maintenance_stats(&self) -> BTreeMap<String, MaintenanceStat> {
+        self.maint.lock().clone()
+    }
+
+    /// Summarizes capture health without ever waiting on a busy writer.
+    pub fn capture_diagnostics(&self) -> CaptureDiagnostics {
+        let mut d = CaptureDiagnostics {
+            failures_total: self.capture_failures.load(Ordering::Relaxed),
+            dropped_frames: self.dropped_frames.load(Ordering::Relaxed),
+            dropped_bytes: self.dropped_bytes.load(Ordering::Relaxed),
+            sync_failures: self.sync_failures.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+        let writers: Vec<Arc<Writer>> = self.mu.lock().writers.values().cloned().collect();
+        d.active_writers = writers.len();
+        for w in writers {
+            let Some(c) = w.capture_no_wait() else {
+                d.unavailable += 1;
+                continue;
+            };
+            if !c.degraded {
+                continue;
+            }
+            d.degraded += 1;
+            if d.degraded_runs.len() < MAX_DEGRADED_RUNS {
+                d.degraded_runs.push(DegradedRun {
+                    run_id: w.run_id.clone(),
+                    dropped_frames: c.dropped_frames,
+                    dropped_bytes: c.dropped_bytes,
+                    error: c.err.unwrap_or_default(),
+                });
+            }
+        }
+        d
+    }
+
+    /// Reports queued IDs, overflow state, and sealed buffers awaiting archival.
+    pub fn archive_stats(&self) -> ArchiveStats {
+        let (mut st, active) = {
+            let guard = self.mu.lock();
+            let st = ArchiveStats {
+                queued: guard.archiver.queue.len(),
+                overflow: guard.archiver.overflow,
+                overflow_total: guard.archiver.overflow_total,
+                sealed_runs: 0,
+                sealed_bytes: 0,
+                truncated: false,
+            };
+            let active: HashSet<String> = guard.writers.keys().cloned().collect();
+            (st, active)
+        };
+        let Ok(runs) = self.list_buffers(true) else {
+            return st;
+        };
+        for r in runs {
+            if active.contains(&r.id) {
+                continue;
+            }
+            if st.sealed_runs >= MAX_ARCHIVE_STAT_DIRS {
+                st.truncated = true;
+                break;
+            }
+            st.sealed_runs += 1;
+            st.sealed_bytes += r.chunk_bytes;
+        }
+        st
+    }
+
+    /// Gathers full log-storage diagnostics for `GET /api/v1/daemon`.
+    pub fn diagnostics(&self, cancel: Option<&CancellationToken>) -> Diagnostics {
+        let st = self.disk_status();
+        let (u, err) = self.disk_usage_cached(USAGE_MAX_AGE, cancel);
+        let oldest_s = u
+            .quarantine_oldest
+            .and_then(|o| SystemTime::now().duration_since(o).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let disk = DiskDiagnostics {
+            budget_enabled: st.enabled,
+            budget_bytes: st.budget_bytes,
+            min_free_bytes: st.min_free_bytes,
+            free_bytes: st.free_bytes,
+            total_bytes: st.total_bytes,
+            statfs_error: st.statfs_error,
+            pressure: st.pressure,
+            insufficient: st.insufficient,
+            passes: st.passes,
+            pressure_passes: st.pressure_passes,
+            insufficient_passes: st.insufficient_passes,
+            pruned_runs: st.pruned_runs,
+            pruned_chunks: st.pruned_chunks,
+            pruned_bytes: st.pruned_bytes,
+            sealed_runs_deleted: st.sealed_runs_deleted,
+            sealed_bytes_deleted: st.sealed_bytes_deleted,
+            archive_bytes: u.archive_bytes,
+            archive_wal_bytes: u.archive_wal_bytes,
+            sealed_bytes: u.sealed_bytes,
+            sealed_runs: u.sealed_runs,
+            hot_bytes: u.hot_bytes,
+            hot_runs: u.hot_runs,
+            log_bytes: u.log_bytes(),
+            quarantine_bytes: u.quarantine_bytes,
+            quarantine_entries: u.quarantine_entries,
+            quarantine_oldest_age_s: oldest_s,
+            quarantine_purged_entries: self.quarantine_purged_entries.load(Ordering::Relaxed),
+            quarantine_purged_bytes: self.quarantine_purged_bytes.load(Ordering::Relaxed),
+            usage_error: err.unwrap_or_default(),
+        };
+        Diagnostics {
+            disk,
+            capture: self.capture_diagnostics(),
+            maintenance: self.maintenance_stats(),
+            writer_lock_waits: self.writer_lock_waits(),
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Merged Tier Reads, StreamReader, Raw & Deletions
+    // ------------------------------------------------------------------------
+
+    /// Reads up to `limit` frames after `after` across archive + live buffer (16 MiB page cap).
+    pub fn read(
+        &self,
+        run_id: &str,
+        after: u64,
+        limit: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<Frame>, LogStoreError> {
+        let mut dctx: Option<zstd_safe::DCtx<'static>> = None;
+        self.read_internal(run_id, after, limit, 16 << 20, &mut dctx, cancel)
+    }
+
+    /// Reads up to `limit` frames after `after` with a 1 MiB page cap for streaming consumers.
+    pub fn read_stream(
+        &self,
+        run_id: &str,
+        after: u64,
+        limit: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<Frame>, LogStoreError> {
+        let mut dctx: Option<zstd_safe::DCtx<'static>> = None;
+        self.read_internal(run_id, after, limit, 1 << 20, &mut dctx, cancel)
+    }
+
+    /// Creates a reusable `StreamReader` (1 MiB page cap) that reuses its zstd
+    /// decompression context across backlog pages.
+    pub fn new_stream_reader(&self, run_id: impl Into<String>) -> StreamReader {
+        StreamReader {
+            store: self.arc_self(),
+            run_id: run_id.into(),
+            page_bytes: 1 << 20,
+            dctx: None,
+        }
+    }
+
+    /// Streams raw formatted lines (`[err] ` for stderr, `[minicrond] ` for system) into `w`.
+    pub fn raw(
+        &self,
+        run_id: &str,
+        w: &mut impl Write,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), LogStoreError> {
+        let mut reader = StreamReader {
+            store: self.arc_self(),
+            run_id: run_id.to_string(),
+            page_bytes: 4 << 20,
+            dctx: None,
+        };
+        let mut after = 0u64;
+        loop {
+            let frames = reader.read(after, 5000, cancel)?;
+            if frames.is_empty() {
+                return Ok(());
+            }
+            for f in frames {
+                if f.stream == STDERR {
+                    w.write_all(b"[err] ")?;
+                } else if f.stream == SYSTEM {
+                    w.write_all(b"[minicrond] ")?;
+                }
+                w.write_all(&f.payload)?;
+                w.write_all(b"\n")?;
+                after = f.sequence;
+            }
+        }
+    }
+
+    fn open_file_chunk(&self, db: &LogDb, run_id: &str, number: i32) -> io::Result<File> {
+        match File::open(db.chunk_path(run_id, number)) {
+            Ok(f) => Ok(f),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                File::open(chunk_path(&self.base(run_id), number))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn read_internal(
+        &self,
+        run_id: &str,
+        after: u64,
+        limit: usize,
+        max_response_bytes: usize,
+        dctx_slot: &mut Option<zstd_safe::DCtx<'static>>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<Frame>, LogStoreError> {
+        if !valid_run_id(run_id) {
+            return Err(LogStoreError::InvalidRunId(run_id.to_string()));
+        }
+        // Pin tier layout for the entire page read.
+        let _lock = self.lock_run(run_id, false);
+        if is_canceled(cancel) {
+            return Err(LogStoreError::Canceled);
+        }
+        let limit = limit.clamp(1, 5000);
+        let mut out: Vec<Frame> = Vec::with_capacity(limit.min(100));
+        let mut last = after;
+        let mut response_bytes = 0usize;
+        let mut header = [0u8; 24];
+
+        let mut consume = |src: &mut dyn io::BufRead| -> Result<bool, LogStoreError> {
+            if dctx_slot.is_none() {
+                *dctx_slot = Some(new_dctx()?);
+            }
+            let dctx = dctx_slot.as_mut().unwrap();
+            let mut dec = zread::Decoder::with_context(src, dctx);
+            loop {
+                if is_canceled(cancel) {
+                    return Err(LogStoreError::Canceled);
+                }
+                let (mut frame, payload_size) = match decode_header_with_buf(&mut dec, &mut header) {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => return Ok(true),
+                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(true),
+                    Err(e) => return Err(LogStoreError::Io(e)),
+                };
+                if frame.sequence <= last {
+                    match discard_exact(&mut dec, payload_size) {
+                        Ok(()) => continue,
+                        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(true),
+                        Err(e) => return Err(LogStoreError::Io(e)),
+                    }
+                }
+                // Stop after header before allocating payload that cannot fit in this page.
+                if !out.is_empty() && response_bytes + payload_size + 24 > max_response_bytes {
+                    return Ok(false);
+                }
+                frame.payload = vec![0u8; payload_size];
+                if payload_size > 0 {
+                    match read_full(&mut dec, &mut frame.payload) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(true),
+                        Err(e) => return Err(LogStoreError::Io(e)),
+                    }
+                }
+                response_bytes += payload_size + 24;
+                last = frame.sequence;
+                out.push(frame);
+                if out.len() >= limit || response_bytes >= max_response_bytes {
+                    return Ok(false);
+                }
+            }
+        };
+
+        if let Some(db) = self.get_db() {
+            let mut more = true;
+            db.each_chunk::<LogStoreError, _>(run_id, after, cancel, |c| {
+                if c.file_bytes > 0 {
+                    let f = match self.open_file_chunk(&db, run_id, c.number) {
+                        Ok(f) => f,
+                        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+                        Err(e) => return Err(LogStoreError::Io(e)),
+                    };
+                    let mut br = BufReader::with_capacity(zstd_safe::DCtx::in_size(), f);
+                    more = consume(&mut br)?;
+                    return Ok(more);
+                }
+                let mut cursor = Cursor::new(c.blob);
+                more = consume(&mut cursor)?;
+                Ok(more)
+            })?;
+            if !more {
+                return Ok(out);
+            }
+        }
+
+        let (entries, idx) = buffer_chunks(&self.base(run_id), &[])?;
+        let mut sealed_last: HashMap<i32, u64> = HashMap::new();
+        if after > 0 && entries.len() > 1 {
+            if let Some(idx) = &idx {
+                for chunk in &idx.chunks {
+                    if chunk.number > 0 && chunk.first > 0 && chunk.last >= chunk.first {
+                        sealed_last.insert(chunk.number, chunk.last);
+                    }
+                }
+            }
+        }
+        for entry in &entries {
+            if let Some(&last_seq) = sealed_last.get(&entry.number) {
+                if last_seq <= after {
+                    continue;
+                }
+            }
+            let f = File::open(&entry.path)?;
+            let mut br = BufReader::with_capacity(zstd_safe::DCtx::in_size(), f);
+            let more = consume(&mut br)?;
+            if !more {
+                return Ok(out);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Removes a run's logs from both the archive DB and the live buffer.
+    pub fn delete(
+        &self,
+        run_id: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), LogStoreError> {
+        if !valid_run_id(run_id) {
+            return Err(LogStoreError::InvalidRunId(run_id.to_string()));
+        }
+        self.claim_wait(run_id, cancel)?;
+        let res = (|| {
+            let _lock = self.lock_run(run_id, true);
+            if self.active(run_id).is_some() {
+                return Err(LogStoreError::ActiveWriter);
+            }
+            if let Some(db) = self.get_db() {
+                db.delete_run(run_id, cancel)?;
+            }
+            remove_run(&self.base(run_id), &[])?;
+            Ok(())
+        })();
+        self.release(run_id);
+        res
+    }
+
+    /// Removes a retention page of inactive runs, returning the successfully
+    /// deleted run IDs along with any error summary.
+    pub fn delete_runs<S: AsRef<str>>(
+        &self,
+        run_ids: &[S],
+        cancel: Option<&CancellationToken>,
+    ) -> (Vec<String>, Option<String>) {
+        let mut seen: HashSet<String> = HashSet::with_capacity(run_ids.len());
+        let mut valid: Vec<String> = Vec::with_capacity(run_ids.len());
+        let mut locks: Vec<RunLockGuard<'_>> = Vec::new();
+        let mut errs: Vec<String> = Vec::new();
+
+        for raw_id in run_ids {
+            let id = raw_id.as_ref();
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            if !valid_run_id(id) {
+                errs.push(format!("invalid log run id {id:?}"));
+                continue;
+            }
+            if is_canceled(cancel) {
+                errs.push("operation canceled".to_string());
+                break;
+            }
+            if !self.claim(id) {
+                errs.push(format!("run {id}: logs are being archived"));
+                continue;
+            }
+            let lock = self.lock_run(id, true);
+            if self.active(id).is_some() {
+                drop(lock);
+                self.release(id);
+                errs.push(format!("run {id}: cannot delete logs of an active writer"));
+                continue;
+            }
+            locks.push(lock);
+            valid.push(id.to_string());
+        }
+
+        let db = self.get_db();
+        let mut batch_failed = false;
+        if let (Some(ref db), false) = (&db, valid.is_empty()) {
+            if let Err(err) = db.delete_runs(&valid, cancel) {
+                batch_failed = true;
+                errs.push(format!("archive batch deletion: {err}"));
+            }
+        }
+
+        let mut deleted: Vec<String> = Vec::with_capacity(valid.len());
+        for id in &valid {
+            if batch_failed {
+                if is_canceled(cancel) {
+                    errs.push("operation canceled".to_string());
+                    break;
+                }
+                if let Some(ref db) = db {
+                    if let Err(err) = db.delete_run(id, cancel) {
+                        errs.push(format!("run {id}: {err}"));
+                        continue;
+                    }
+                }
+            }
+            if let Err(err) = remove_run(&self.base(id), &[]) {
+                errs.push(format!("run {id}: {err}"));
+                continue;
+            }
+            deleted.push(id.clone());
+        }
+
+        // Release run locks in reverse order, then release ownership.
+        while let Some(lock) = locks.pop() {
+            let id = lock.run_id.clone();
+            drop(lock);
+            self.release(&id);
+        }
+
+        (deleted, join_errs(errs))
+    }
+}
+
+/// Reusable streaming log reader (1 MiB page budget) that reuses its zstd
+/// decompression context across pages.
+pub struct StreamReader {
+    store: Arc<Store>,
+    run_id: String,
+    page_bytes: usize,
+    dctx: Option<zstd_safe::DCtx<'static>>,
+}
+
+impl StreamReader {
+    pub fn read(
+        &mut self,
+        after: u64,
+        limit: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<Frame>, LogStoreError> {
+        self.store.read_internal(
+            &self.run_id,
+            after,
+            limit,
+            self.page_bytes,
+            &mut self.dctx,
+            cancel,
+        )
+    }
+
+    pub fn close(&mut self) {
+        self.dctx = None;
+    }
+}
+
+// ============================================================================
+// Writer: Adaptive Plain -> Zstd Capture, Degraded Capture & PipeParser
+// ============================================================================
+
+/// Shared `File` wrapper implementing `io::Write` so `Writer::sync()` can call
+/// `sync_all()` without holding `Writer::mu` while `zio::Writer` holds a write handle.
+#[derive(Clone)]
+struct SharedFile(Arc<File>);
+
+impl Write for SharedFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+/// Snapshot of a writer's capture health (ADR-8 2A).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureStatus {
+    pub degraded: bool,
+    pub dropped_frames: i64,
+    pub dropped_bytes: i64,
+    pub sync_failures: i64,
+    pub err: Option<String>,
+}
+
+struct WriterInner {
+    file: Option<Arc<File>>,
+    enc: Option<zio::Writer<SharedFile, zraw::Encoder<'static>>>,
+    /// Retained encoder context reused across compressed chunk rotations while
+    /// `promoted == true`; dropped on plain mode / checkpoint / close.
+    saved_enc: Option<zraw::Encoder<'static>>,
+    chunk: i32,
+    chunk_raw: usize,
+    chunk_first: u64,
+    seq: u64,
+    last_stored: u64,
+    pend_frames: i64,
+    pend_raw: usize,
+
+    plain: bool,
+    plain_img: Vec<u8>,
+    plain_out: usize,
+    plain_blk: isize,
+    promoted: bool,
+
+    total: i64,
+    buffered: i64,
+    unsynced: usize,
+    truncated: bool,
+    idx: Index,
+    header: [u8; 24],
+    closed: bool,
+    close_err: Option<String>,
+    chunk_err: Option<String>,
+    chunk_index_only: bool,
+
+    // Degraded capture (ADR-8 2A).
+    degraded: bool,
+    degraded_err: Option<String>,
+    retry_at: Instant,
+    retry_delay: Duration,
+    episode_frames: i64,
+    episode_bytes: i64,
+    dropped_frames: i64,
+    dropped_bytes: i64,
+    sync_failures: i64,
+}
+
+/// Live run log writer.
+pub struct Writer {
+    store: Arc<Store>,
+    run_id: String,
+    job: String,
+    kind: String,
+    base: PathBuf,
+    max_bytes: i64,
+    max_line: usize,
+    drop_new: bool,
+    frame_sync: bool,
+    lock_ref: Arc<RunLock>,
+    mu: Mutex<WriterInner>,
+    syncs: AtomicI64,
+    sync_failing: AtomicBool,
+    /// Serializes `sync()` without holding `mu`. Lock order: `sync_mu`, then `mu`.
+    sync_mu: Mutex<Option<String>>,
+}
+
+fn writer_key(w: &Arc<Writer>) -> usize {
+    Arc::as_ptr(w) as usize
+}
+
+impl Writer {
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        store: Arc<Store>,
+        run_id: &str,
+        job: &str,
+        kind: &str,
+        base: PathBuf,
+        opt: WriterOptions,
+        frame_sync: bool,
+        lock_ref: Arc<RunLock>,
+    ) -> Self {
+        Self {
+            store,
+            run_id: run_id.to_string(),
+            job: job.to_string(),
+            kind: kind.to_string(),
+            base,
+            max_bytes: opt.max_bytes,
+            max_line: opt.max_line,
+            drop_new: opt.drop_new,
+            frame_sync,
+            lock_ref,
+            mu: Mutex::new(WriterInner {
+                file: None,
+                enc: None,
+                saved_enc: None,
+                chunk: 0,
+                chunk_raw: 0,
+                chunk_first: 0,
+                seq: 0,
+                last_stored: 0,
+                pend_frames: 0,
+                pend_raw: 0,
+                plain: false,
+                plain_img: Vec::new(),
+                plain_out: 0,
+                plain_blk: -1,
+                promoted: false,
+                total: 0,
+                buffered: 0,
+                unsynced: 0,
+                truncated: false,
+                idx: Index::default(),
+                header: [0u8; 24],
+                closed: false,
+                close_err: None,
+                chunk_err: None,
+                chunk_index_only: false,
+                degraded: false,
+                degraded_err: None,
+                retry_at: Instant::now(),
+                retry_delay: DEFAULT_CAPTURE_RETRY_MIN,
+                episode_frames: 0,
+                episode_bytes: 0,
+                dropped_frames: 0,
+                dropped_bytes: 0,
+                sync_failures: 0,
+            }),
+            syncs: AtomicI64::new(0),
+            sync_failing: AtomicBool::new(false),
+            sync_mu: Mutex::new(None),
+        }
+    }
+
+    /// Takes the writer's own run-lock reference exclusively, timing any contention.
+    fn lock_run_timed(&self) -> RunLockGuard<'_> {
+        let g = match self.lock_ref.raw.try_lock_exclusive() {
+            Some(g) => g,
+            None => {
+                let start = Instant::now();
+                let g = self.lock_ref.raw.lock_exclusive();
+                self.store.lock_waits.observe(start.elapsed());
+                g
+            }
+        };
+        RunLockGuard {
+            store: &self.store,
+            run_id: self.run_id.clone(),
+            lock: Arc::clone(&self.lock_ref),
+            guard: Some(RawRunGuard::Exclusive(g)),
+            own_ref: true,
+        }
+    }
+
+    fn lock_mu_timed(&self) -> parking_lot::MutexGuard<'_, WriterInner> {
+        match self.mu.try_lock() {
+            Some(g) => g,
+            None => {
+                let start = Instant::now();
+                let g = self.mu.lock();
+                self.store.lock_waits.observe(start.elapsed());
+                g
+            }
+        }
+    }
+
+    /// Sequence number of the last accepted frame (0 if none).
+    pub fn sequence(&self) -> u64 {
+        self.mu.lock().seq
+    }
+
+    /// Returns `(total_raw_bytes, truncated)`.
+    pub fn stats(&self) -> (i64, bool) {
+        let inner = self.mu.lock();
+        (inner.total, inner.truncated)
+    }
+
+    /// Reports the writer's capture health.
+    pub fn capture_status(&self) -> CaptureStatus {
+        let inner = self.mu.lock();
+        CaptureStatus {
+            degraded: inner.degraded,
+            dropped_frames: inner.dropped_frames,
+            dropped_bytes: inner.dropped_bytes,
+            sync_failures: inner.sync_failures,
+            err: inner.degraded_err.clone(),
+        }
+    }
+
+    fn capture_no_wait(&self) -> Option<CaptureStatus> {
+        let inner = self.mu.try_lock()?;
+        Some(CaptureStatus {
+            degraded: inner.degraded,
+            dropped_frames: inner.dropped_frames,
+            dropped_bytes: inner.dropped_bytes,
+            sync_failures: inner.sync_failures,
+            err: inner.degraded_err.clone(),
+        })
+    }
+
+    /// Seals the current chunk (if non-empty) and archives all sealed chunks
+    /// (worker checkpoint). Resets adaptive mode back to plain and releases encoder.
+    pub fn flush(&self, cancel: Option<&CancellationToken>) -> Result<(), LogStoreError> {
+        self.store.claim_wait(&self.run_id, cancel)?;
+        let res = (|| {
+            let through = self.seal_for_archive()?;
+            if through == 0 || self.store.get_db().is_none() {
+                return Ok(());
+            }
+            self.store.archive_writer(cancel, self, through)
+        })();
+        self.store.release(&self.run_id);
+        res
+    }
+
+    fn seal_for_archive(&self) -> Result<i32, LogStoreError> {
+        let _lock = self.store.lock_run(&self.run_id, true);
+        let mut inner = self.mu.lock();
+        if inner.closed || self.store.get_db().is_none() {
+            return Ok(0);
+        }
+        // ADR-21: worker checkpoint resets capture mode to plain and releases encoder.
+        inner.promoted = false;
+        inner.saved_enc = None;
+        if inner.chunk_raw > 0 {
+            self.rotate_locked(&mut inner)?;
+        } else if let Some(file) = inner.file.clone() {
+            if !inner.plain {
+                let _ = self.start_chunk_locked(&mut inner, file, false);
+            }
+        }
+        Ok(inner.chunk - 1)
+    }
+
+    fn rotate_locked(&self, inner: &mut WriterInner) -> Result<(), LogStoreError> {
+        if let Some(ref e) = inner.chunk_err {
+            return Err(LogStoreError::Other(e.clone()));
+        }
+        let next = inner.chunk + 1;
+        let path = chunk_path(&self.base, next);
+        let f = open_0600_create_excl(&path)
+            .map_err(|e| LogStoreError::Other(format!("open log chunk {next}: {e}")))?;
+        let f = Arc::new(f);
+        let prev_open = inner.idx.open;
+        inner.idx.open = next;
+        if inner.file.is_some() {
+            if let Err(err) = self.finish_chunk_locked(inner) {
+                inner.idx.open = prev_open;
+                drop(f);
+                let rm_err = fs::remove_file(&path).err();
+                let msg = match rm_err {
+                    Some(re) => format!("{err}; {re}"),
+                    None => err.to_string(),
+                };
+                inner.chunk_err = Some(msg.clone());
+                return Err(LogStoreError::Other(msg));
+            }
+        }
+        let compressed = inner.promoted;
+        if let Err(err) = self.start_chunk_locked(inner, Arc::clone(&f), compressed) {
+            drop(f);
+            let _ = fs::remove_file(&path);
+            return Err(LogStoreError::Io(err));
+        }
+        inner.chunk = next;
+        inner.file = Some(f);
+        inner.chunk_raw = 0;
+        inner.chunk_first = inner.seq + 1;
+        inner.unsynced = 0;
+        self.store.signal_pressure();
+        Ok(())
+    }
+
+    fn start_chunk_locked(
+        &self,
+        inner: &mut WriterInner,
+        file: Arc<File>,
+        compressed: bool,
+    ) -> io::Result<()> {
+        if !compressed {
+            inner.enc = None;
+            inner.saved_enc = None;
+            inner.plain = true;
+            if inner.plain_img.capacity() < 1024 {
+                inner.plain_img = Vec::with_capacity(1024);
+            } else {
+                inner.plain_img.clear();
+            }
+            inner.plain_img.extend_from_slice(&PLAIN_FRAME_HEADER);
+            inner.plain_out = 0;
+            inner.plain_blk = -1;
+            return Ok(());
+        }
+        inner.plain = false;
+        inner.plain_img = Vec::new();
+        inner.plain_out = 0;
+        inner.plain_blk = -1;
+        let raw_enc = if let Some(mut enc) = inner.saved_enc.take() {
+            enc.reinit()?;
+            enc
+        } else {
+            let mut enc = zraw::Encoder::new(1)?;
+            enc.set_parameter(CParameter::WindowLog(ENCODER_WINDOW_LOG))?;
+            enc
+        };
+        inner.enc = Some(zio::Writer::new(SharedFile(file), raw_enc));
+        Ok(())
+    }
+
+    fn flush_plain_locked(&self, inner: &mut WriterInner, last: bool) -> io::Result<()> {
+        if inner.plain_blk >= 0 {
+            let blk = inner.plain_blk as usize;
+            let payload_len = inner.plain_img.len() - blk - 3;
+            put_raw_block_header(&mut inner.plain_img[blk..blk + 3], payload_len, false);
+            inner.plain_blk = -1;
+        }
+        if last {
+            if inner.plain_img.len() == PLAIN_FRAME_HEADER.len() {
+                return Ok(());
+            }
+            inner.plain_img.extend_from_slice(&[1, 0, 0]); // empty last raw block
+        }
+        if inner.plain_out == inner.plain_img.len() {
+            return Ok(());
+        }
+        let Some(ref f) = inner.file else {
+            return Err(io::Error::new(ErrorKind::Other, "no open chunk file"));
+        };
+        (&**f).write_all(&inner.plain_img[inner.plain_out..])?;
+        inner.plain_out = inner.plain_img.len();
+        Ok(())
+    }
+
+    fn finish_chunk_locked(&self, inner: &mut WriterInner) -> Result<(), LogStoreError> {
+        let Some(file) = inner.file.clone() else {
+            if inner.chunk_err.is_none() && inner.chunk > 0 {
+                if let Err(err) = self.write_index_sync_locked(inner, true) {
+                    let msg = format!("index log chunk {}: {err}", inner.chunk);
+                    inner.chunk_err = Some(msg.clone());
+                    inner.chunk_index_only = true;
+                    return Err(LogStoreError::Other(msg));
+                }
+            }
+            return match inner.chunk_err {
+                Some(ref e) => Err(LogStoreError::Other(e.clone())),
+                None => Ok(()),
+            };
+        };
+
+        let enc_err = if inner.plain {
+            self.flush_plain_locked(inner, true).err()
+        } else if let Some(mut enc) = inner.enc.take() {
+            let res = enc.finish();
+            let (_sf, raw_enc) = enc.into_inner();
+            if !inner.closed && inner.promoted {
+                inner.saved_enc = Some(raw_enc);
+            }
+            res.err()
+        } else {
+            None
+        };
+
+        let deferred = !self.frame_sync && self.store.defer_seal_room();
+        let sync_err = if !deferred {
+            self.store.fsync_file(&file).err()
+        } else {
+            None
+        };
+
+        let (size, stat_err) = if inner.plain {
+            (inner.plain_out as i64, None)
+        } else {
+            match file.metadata() {
+                Ok(m) => (m.len() as i64, None),
+                Err(e) => (0, Some(e)),
+            }
+        };
+
+        inner.file = None;
+        drop(file);
+
+        let mut errs = Vec::new();
+        if let Some(e) = enc_err {
+            errs.push(e.to_string());
+        }
+        if let Some(e) = sync_err {
+            errs.push(e.to_string());
+        }
+        if let Some(e) = stat_err {
+            errs.push(e.to_string());
+        }
+        if !errs.is_empty() {
+            let msg = format!("finalize log chunk {}: {}", inner.chunk, errs.join("; "));
+            inner.chunk_err = Some(msg.clone());
+            inner.chunk_index_only = false;
+            return Err(LogStoreError::Other(msg));
+        }
+
+        inner.last_stored = inner.seq;
+        inner.pend_frames = 0;
+        inner.pend_raw = 0;
+        if inner.seq >= inner.chunk_first {
+            inner.idx.chunks.push(ChunkMeta {
+                number: inner.chunk,
+                first: inner.chunk_first,
+                last: inner.seq,
+                bytes: size,
+                raw: inner.chunk_raw as i64,
+                archived: false,
+                plain: inner.plain,
+            });
+        }
+        let idx_res = self.write_index_sync_locked(inner, !deferred);
+        if deferred {
+            self.store.defer_seal(&self.base, inner.chunk);
+        }
+        if let Err(err) = idx_res {
+            let msg = format!("index log chunk {}: {err}", inner.chunk);
+            inner.chunk_err = Some(msg.clone());
+            inner.chunk_index_only = true;
+            return Err(LogStoreError::Other(msg));
+        }
+        Ok(())
+    }
+
+    fn write_index_sync_locked(&self, inner: &mut WriterInner, do_sync: bool) -> io::Result<()> {
+        inner.idx.job = self.job.clone();
+        inner.idx.kind = self.kind.clone();
+        inner.idx.version = VERSION as i32;
+        inner.idx.truncated = inner.truncated;
+        inner.idx.dropped_frames = inner.dropped_frames;
+        inner.idx.dropped_bytes = inner.dropped_bytes;
+        inner.idx.sync_failures = inner.sync_failures;
+        let b = serde_json::to_vec(&inner.idx)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        let tmp = index_tmp_path(&self.base);
+        {
+            let mut f = open_0600_create_trunc(&tmp)?;
+            f.write_all(&b)?;
+            if do_sync {
+                f.sync_all()?;
+            }
+        }
+        fs::rename(&tmp, index_path(&self.base))?;
+        if do_sync {
+            if let Some(parent) = self.base.parent() {
+                sync_dir(parent)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends one frame (primarily for daemon system lines) and returns storage
+    /// errors to the caller.
+    pub fn write(&self, stream: Stream, payload: &[u8], flags: Flags) -> Result<(), LogStoreError> {
+        let (need_sync, res) = {
+            let _run_guard = self.lock_run_timed();
+            let mut inner = self.lock_mu_timed();
+            match self.write_locked(&mut inner, stream, payload, flags, true) {
+                Ok(ns) => (ns, Ok(())),
+                Err(e) => (false, Err(e)),
+            }
+        };
+        if need_sync {
+            if let Err(sync_err) = self.sync() {
+                if res.is_ok() && self.frame_sync {
+                    return Err(sync_err);
+                }
+            }
+        }
+        res
+    }
+
+    /// Stores one line of child output. Storage failures enter degraded mode
+    /// instead of returning an error (ADR-8 2A); only `WriterClosed` is returned.
+    pub fn capture(
+        &self,
+        stream: Stream,
+        payload: &[u8],
+        flags: Flags,
+        flush: bool,
+    ) -> Result<(), LogStoreError> {
+        let (need_sync, res) = {
+            let _run_guard = self.lock_run_timed();
+            let mut inner = self.lock_mu_timed();
+            match self.capture_locked(&mut inner, stream, payload, flags, flush) {
+                Ok(ns) => (ns, Ok(())),
+                Err(e) => (false, Err(e)),
+            }
+        };
+        if need_sync {
+            let _ = self.sync();
+        }
+        res
+    }
+
+    fn capture_locked(
+        &self,
+        inner: &mut WriterInner,
+        stream: Stream,
+        payload: &[u8],
+        flags: Flags,
+        flush: bool,
+    ) -> Result<bool, LogStoreError> {
+        if inner.closed {
+            return Err(LogStoreError::WriterClosed);
+        }
+        if inner.degraded {
+            let now = Instant::now();
+            if now < inner.retry_at || !self.recover_locked(inner, now) {
+                self.discard_locked(inner, payload.len());
+                return Ok(false);
+            }
+        }
+        match self.write_locked(inner, stream, payload, flags, flush) {
+            Ok(ns) => Ok(ns),
+            Err(err) => {
+                self.enter_degraded_locked(inner, err.to_string());
+                self.discard_locked(inner, payload.len());
+                Ok(false)
+            }
+        }
+    }
+
+    fn discard_locked(&self, inner: &mut WriterInner, payload_len: usize) {
+        self.discard_frames_locked(inner, 1, (payload_len + 24) as i64);
+    }
+
+    fn discard_frames_locked(&self, inner: &mut WriterInner, frames: i64, size: i64) {
+        inner.dropped_frames += frames;
+        inner.dropped_bytes += size;
+        inner.episode_frames += frames;
+        inner.episode_bytes += size;
+        inner.truncated = true;
+        self.store.dropped_frames.fetch_add(frames, Ordering::Relaxed);
+        self.store.dropped_bytes.fetch_add(size, Ordering::Relaxed);
+    }
+
+    fn drop_pending_locked(&self, inner: &mut WriterInner) {
+        if inner.pend_frames > 0 {
+            let pf = inner.pend_frames;
+            let pr = inner.pend_raw;
+            self.discard_frames_locked(inner, pf, pr as i64);
+            inner.chunk_raw = inner.chunk_raw.saturating_sub(pr);
+            inner.total -= pr as i64;
+            inner.buffered -= pr as i64;
+        }
+        inner.pend_frames = 0;
+        inner.pend_raw = 0;
+        if inner.plain {
+            let keep = inner.plain_out.max(PLAIN_FRAME_HEADER.len());
+            if inner.plain_img.len() > keep {
+                inner.plain_img.truncate(keep);
+            }
+            inner.plain_blk = -1;
+        }
+    }
+
+    fn flush_pending(&self) {
+        let need_sync = {
+            let _run_guard = self.lock_run_timed();
+            let mut inner = self.lock_mu_timed();
+            if inner.pend_frames > 0 && !inner.closed {
+                match self.flush_locked(&mut inner, 0) {
+                    Ok(ns) => ns,
+                    Err(err) => {
+                        self.enter_degraded_locked(&mut inner, err.to_string());
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        };
+        if need_sync {
+            let _ = self.sync();
+        }
+    }
+
+    fn enter_degraded_locked(&self, inner: &mut WriterInner, err: String) {
+        let now = Instant::now();
+        if !inner.degraded {
+            inner.degraded = true;
+            inner.retry_delay = self.store.capture_retry_min();
+            self.store.capture_failures.fetch_add(1, Ordering::Relaxed);
+            crate::log_error!(
+                "log storage failed; run output is discarded until capture recovers",
+                "run" => self.run_id,
+                "error" => err
+            );
+            self.store.signal_pressure();
+        }
+        inner.degraded_err = Some(err);
+        inner.truncated = true;
+        inner.retry_at = now + inner.retry_delay;
+        let max_delay = self.store.capture_retry_max();
+        inner.retry_delay = (inner.retry_delay.saturating_mul(2)).min(max_delay);
+    }
+
+    fn recover_locked(&self, inner: &mut WriterInner, now: Instant) -> bool {
+        if let Err(err) = self.reopen_chunk_locked(inner) {
+            inner.degraded_err = Some(err.to_string());
+            inner.retry_at = now + inner.retry_delay;
+            let max_delay = self.store.capture_retry_max();
+            inner.retry_delay = (inner.retry_delay.saturating_mul(2)).min(max_delay);
+            return false;
+        }
+        let cause = inner.degraded_err.as_deref().unwrap_or("unknown error");
+        let summary = format!(
+            "log capture recovered: {} lines ({} bytes) of output were not stored: {}",
+            inner.episode_frames, inner.episode_bytes, cause
+        );
+        if let Err(err) = self.write_locked(inner, SYSTEM, summary.as_bytes(), FLAG_TRUNCATED, true)
+        {
+            self.enter_degraded_locked(inner, err.to_string());
+            return false;
+        }
+        crate::log_warn!(
+            "log capture recovered",
+            "run" => self.run_id,
+            "discarded_lines" => inner.episode_frames,
+            "discarded_bytes" => inner.episode_bytes
+        );
+        inner.degraded = false;
+        inner.degraded_err = None;
+        inner.episode_frames = 0;
+        inner.episode_bytes = 0;
+        true
+    }
+
+    fn reopen_chunk_locked(&self, inner: &mut WriterInner) -> Result<(), LogStoreError> {
+        if let Some(ref orig_err) = inner.chunk_err.clone() {
+            if inner.chunk_index_only {
+                if self.write_index_sync_locked(inner, true).is_err() {
+                    return Err(LogStoreError::Other(orig_err.clone()));
+                }
+            }
+            inner.chunk_err = None;
+            inner.chunk_index_only = false;
+        }
+        inner.enc = None;
+        inner.file = None;
+        self.index_abandoned_chunk_locked(inner);
+        self.rotate_locked(inner)
+    }
+
+    fn index_abandoned_chunk_locked(&self, inner: &mut WriterInner) {
+        if inner.chunk == 0 || inner.chunk_raw == 0 || inner.last_stored < inner.chunk_first {
+            return;
+        }
+        if inner
+            .idx
+            .chunks
+            .last()
+            .is_some_and(|c| c.number == inner.chunk)
+        {
+            return;
+        }
+        let size = fs::metadata(chunk_path(&self.base, inner.chunk))
+            .map(|m| m.len() as i64)
+            .unwrap_or(0);
+        inner.idx.chunks.push(ChunkMeta {
+            number: inner.chunk,
+            first: inner.chunk_first,
+            last: inner.last_stored,
+            bytes: size,
+            raw: inner.chunk_raw as i64,
+            archived: false,
+            plain: inner.plain,
+        });
+        inner.chunk_raw = 0;
+    }
+
+    fn write_locked(
+        &self,
+        inner: &mut WriterInner,
+        stream: Stream,
+        mut payload: &[u8],
+        mut flags: Flags,
+        flush: bool,
+    ) -> Result<bool, LogStoreError> {
+        if inner.closed {
+            return Err(LogStoreError::WriterClosed);
+        }
+        if let Some(ref e) = inner.chunk_err {
+            return Err(LogStoreError::Other(e.clone()));
+        }
+        if inner.file.is_none() || (!inner.plain && inner.enc.is_none()) {
+            return Err(LogStoreError::NoChunk);
+        }
+        if flags & FLAG_TRUNCATED != 0 {
+            inner.truncated = true;
+        }
+        if self.max_line > 0 && payload.len() > self.max_line {
+            payload = &payload[..self.max_line];
+            flags |= FLAG_TRUNCATED;
+            inner.truncated = true;
+        }
+        let frame_size = 24 + payload.len();
+        if self.max_bytes > 0 && inner.buffered + (frame_size as i64) > self.max_bytes {
+            if self.drop_new || (frame_size as i64) > self.max_bytes {
+                inner.truncated = true;
+                if (flush || self.frame_sync) && inner.pend_frames > 0 {
+                    return self.flush_locked(inner, 0);
+                }
+                return Ok(false);
+            }
+            if inner.chunk_raw > 0 {
+                if let Err(err) = self.rotate_locked(inner) {
+                    self.drop_pending_locked(inner);
+                    return Err(err);
+                }
+            }
+            inner.truncated = true;
+            let mut evicted = 0usize;
+            while evicted < inner.idx.chunks.len()
+                && inner.buffered + (frame_size as i64) > self.max_bytes
+            {
+                let oldest = &inner.idx.chunks[evicted];
+                if let Err(err) = remove_file_if_exists(&chunk_path(&self.base, oldest.number)) {
+                    if evicted > 0 {
+                        inner.idx.chunks.drain(0..evicted);
+                    }
+                    return Err(LogStoreError::Io(err));
+                }
+                inner.total -= oldest.raw;
+                inner.buffered -= oldest.raw;
+                evicted += 1;
+            }
+            if evicted > 0 {
+                inner.idx.chunks.drain(0..evicted);
+            }
+        }
+
+        let plain_limit = self.store.plain_limit();
+        if inner.plain && inner.chunk_raw + frame_size > plain_limit {
+            // ADR-21: promote from plain to compressed chunk.
+            inner.promoted = true;
+            if inner.chunk_raw > 0 {
+                if let Err(err) = self.rotate_locked(inner) {
+                    self.drop_pending_locked(inner);
+                    return Err(err);
+                }
+            } else if let Some(file) = inner.file.clone() {
+                self.start_chunk_locked(inner, file, true)?;
+            }
+        }
+        if inner.chunk_raw + frame_size > CHUNK_LIMIT && inner.chunk_raw > 0 {
+            if let Err(err) = self.rotate_locked(inner) {
+                self.drop_pending_locked(inner);
+                return Err(err);
+            }
+        }
+
+        inner.seq += 1;
+        let ts = Utc::now();
+        let seq = inner.seq;
+        if inner.plain {
+            if inner.plain_blk < 0 {
+                inner.plain_blk = inner.plain_img.len() as isize;
+                inner.plain_img.extend_from_slice(&[0, 0, 0]);
+            }
+            inner.plain_img.reserve(24 + payload.len());
+            inner.plain_img.push(VERSION);
+            inner.plain_img.push(stream);
+            inner.plain_img.push(flags);
+            inner.plain_img.push(0);
+            inner.plain_img.extend_from_slice(&seq.to_be_bytes());
+            inner
+                .plain_img
+                .extend_from_slice(&ts.timestamp_micros().to_be_bytes());
+            inner
+                .plain_img
+                .extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            inner.plain_img.extend_from_slice(payload);
+        } else {
+            let mut h = inner.header;
+            h[0] = VERSION;
+            h[1] = stream;
+            h[2] = flags;
+            h[3] = 0;
+            h[4..12].copy_from_slice(&seq.to_be_bytes());
+            h[12..20].copy_from_slice(&ts.timestamp_micros().to_be_bytes());
+            h[20..24].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+            let enc = inner.enc.as_mut().expect("compressed mode has encoder");
+            let write_res = enc.write_all(&h).and_then(|()| enc.write_all(payload));
+            inner.header = h;
+            if let Err(err) = write_res {
+                self.drop_pending_locked(inner);
+                return Err(LogStoreError::Io(err));
+            }
+        }
+        inner.chunk_raw += frame_size;
+        inner.total += frame_size as i64;
+        inner.buffered += frame_size as i64;
+        if !flush && !self.frame_sync {
+            inner.pend_frames += 1;
+            inner.pend_raw += frame_size;
+            return Ok(false);
+        }
+        self.flush_locked(inner, frame_size)
+    }
+
+    fn flush_locked(&self, inner: &mut WriterInner, frame_size: usize) -> Result<bool, LogStoreError> {
+        let res = if inner.plain {
+            self.flush_plain_locked(inner, false)
+        } else if let Some(enc) = inner.enc.as_mut() {
+            enc.flush()
+        } else {
+            Err(io::Error::new(ErrorKind::Other, "no active encoder"))
+        };
+        if let Err(err) = res {
+            self.drop_pending_locked(inner);
+            if frame_size > 0 {
+                inner.chunk_raw = inner.chunk_raw.saturating_sub(frame_size);
+                inner.total -= frame_size as i64;
+                inner.buffered -= frame_size as i64;
+            }
+            return Err(LogStoreError::Io(err));
+        }
+        inner.last_stored = inner.seq;
+        let before = inner.unsynced;
+        inner.unsynced += inner.pend_raw + frame_size;
+        inner.pend_frames = 0;
+        inner.pend_raw = 0;
+        if self.frame_sync {
+            return Ok(true);
+        }
+        if before == 0 {
+            if let Some(w_arc) = self.store.active(&self.run_id) {
+                self.store.mark_dirty(w_arc);
+            }
+        }
+        Ok((inner.unsynced as i64) >= self.store.sync_max_dirty())
+    }
+
+    /// Fsyncs the open chunk file without holding `Writer::mu`.
+    pub fn sync(&self) -> Result<(), LogStoreError> {
+        let mut last_err = self.sync_mu.lock();
+        let file = {
+            let mut inner = self.mu.lock();
+            if inner.closed || inner.file.is_none() || inner.unsynced == 0 {
+                return match last_err.as_ref() {
+                    Some(e) => Err(LogStoreError::Other(e.clone())),
+                    None => Ok(()),
+                };
+            }
+            let f = inner.file.clone().unwrap();
+            inner.unsynced = 0;
+            f
+        };
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        match self.store.fsync_file(&file) {
+            Ok(()) => {
+                *last_err = None;
+                self.sync_failing.store(false, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                *last_err = Some(msg.clone());
+                {
+                    let mut inner = self.mu.lock();
+                    inner.sync_failures += 1;
+                    inner.truncated = true;
+                }
+                self.store.sync_failures.fetch_add(1, Ordering::Relaxed);
+                if !self.sync_failing.swap(true, Ordering::Relaxed) {
+                    crate::log_error!(
+                        "log fsync failed; recent output may not be durable",
+                        "run" => self.run_id,
+                        "error" => msg
+                    );
+                }
+                Err(LogStoreError::Io(err))
+            }
+        }
+    }
+
+    /// Closes this writer, writing the final index and releasing the writer's
+    /// run-lock reference.
+    pub fn close(&self) -> Result<(), LogStoreError> {
+        let _lock = self.store.lock_run(&self.run_id, true);
+        let mut inner = self.mu.lock();
+        if inner.closed {
+            return match inner.close_err.as_ref() {
+                Some(e) => Err(LogStoreError::Other(e.clone())),
+                None => Ok(()),
+            };
+        }
+        if inner.degraded {
+            self.recover_locked(&mut inner, Instant::now());
+            if inner.degraded {
+                crate::log_error!(
+                    "run finished with log output missing",
+                    "run" => self.run_id,
+                    "discarded_lines" => inner.dropped_frames,
+                    "discarded_bytes" => inner.dropped_bytes,
+                    "error" => inner.degraded_err.as_deref().unwrap_or("")
+                );
+            }
+        }
+        inner.closed = true;
+        inner.saved_enc = None;
+        inner.idx.final_flag = true;
+        inner.idx.open = 0;
+        let res = self.finish_chunk_locked(&mut inner);
+        if let Err(ref e) = res {
+            inner.close_err = Some(e.to_string());
+        }
+        // Drop the writer's own run-lock reference; `_lock` still holds its own.
+        {
+            let mut st = self.store.mu.lock();
+            if let Some(entry) = st.run_locks.get_mut(&self.run_id) {
+                entry.refs = entry.refs.saturating_sub(1);
+            }
+        }
+        res
+    }
+
+    fn sealed_plain(&self) -> Option<SealedRun> {
+        let mut inner = self.mu.lock();
+        if !inner.closed
+            || inner.close_err.is_some()
+            || inner.degraded
+            || inner.dropped_frames > 0
+            || inner.idx.chunks.len() != 1
+        {
+            return None;
+        }
+        let m = inner.idx.chunks[0].clone();
+        if !m.plain || m.number != inner.chunk || inner.plain_out != inner.plain_img.len() {
+            return None;
+        }
+        let image = std::mem::take(&mut inner.plain_img);
+        Some(SealedRun {
+            job: self.job.clone(),
+            kind: self.kind.clone(),
+            meta: m,
+            image,
+        })
+    }
+
+    /// Creates an incremental [`PipeParser`] for non-blocking / async pipe reads
+    /// (`AsyncFd` in `executor.rs`, zero per-child OS threads).
+    pub fn new_pipe_parser(&self, stream: Stream) -> PipeParser {
+        PipeParser::new(stream, self.max_line)
+    }
+
+    /// Feeds one read chunk (and optional EOF) into `parser` and captures frames
+    /// into this writer, flushing once per pipe read (or every
+    /// `min(16 KiB, sync_max_dirty)` or per-frame in `frame_sync` mode).
+    pub fn write_pipe_chunk(
+        &self,
+        parser: &mut PipeParser,
+        chunk: &[u8],
+        eof: bool,
+    ) -> Result<(), LogStoreError> {
+        if !chunk.is_empty() {
+            parser.feed(self, chunk)?;
+        }
+        if eof {
+            parser.finish(self)?;
+        }
+        Ok(())
+    }
+
+    /// Synchronously drains `r` into the log line by line (for tests & sync callers).
+    pub fn pipe_from_reader(&self, stream: Stream, r: &mut impl Read) -> Result<(), LogStoreError> {
+        let mut parser = self.new_pipe_parser(stream);
+        let buf_len = if parser.limit + 1 < PIPE_READ_BUFFER {
+            parser.limit + 1
+        } else {
+            PIPE_READ_BUFFER
+        };
+        let mut buf = vec![0u8; buf_len];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => {
+                    parser.finish(self)?;
+                    return Ok(());
+                }
+                Ok(n) => {
+                    if let Err(err) = parser.feed(self, &buf[..n]) {
+                        parser.flush_pending_on_err(self);
+                        return Err(err);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    parser.flush_pending_on_err(self);
+                    return Err(LogStoreError::Io(e));
+                }
+            }
+        }
+    }
+
+    /// Alias matching Go's `Writer.Pipe`.
+    pub fn pipe(&self, stream: Stream, r: &mut impl Read) -> Result<(), LogStoreError> {
+        self.pipe_from_reader(stream, r)
+    }
+}
+
+/// Incremental line-framing accumulator for one pipe (stdout or stderr).
+///
+/// Designed for both Tokio `AsyncFd` non-blocking reads (zero per-child OS threads)
+/// and synchronous `Writer::pipe_from_reader`. Splits on `\n`, strips trailing `\r`,
+/// enforces `max_line` (`FLAG_TRUNCATED`), flags invalid UTF-8 (`FLAG_INVALID_UTF8`),
+/// flags non-empty trailing partial lines on EOF (`FLAG_PARTIAL`), and batches
+/// flushes to once per read chunk (or `min(16 KiB, sync_max_dirty)`).
+pub struct PipeParser {
+    stream: Stream,
+    limit: usize,
+    line: Vec<u8>,
+    truncated: bool,
+    batched: usize,
+}
+
+impl PipeParser {
+    pub fn new(stream: Stream, max_line: usize) -> Self {
+        let limit = if max_line == 0 || max_line > MAX_FRAME_PAYLOAD {
+            MAX_FRAME_PAYLOAD
+        } else {
+            max_line
+        };
+        Self {
+            stream,
+            limit,
+            line: Vec::new(),
+            truncated: false,
+            batched: 0,
+        }
+    }
+
+    /// Processes an incoming chunk of bytes from the pipe.
+    pub fn feed(&mut self, w: &Writer, data: &[u8]) -> Result<(), LogStoreError> {
+        let max_dirty = w.store.sync_max_dirty().max(1) as usize;
+        let batch_limit = PIPE_READ_BUFFER.min(max_dirty);
+        let mut rem = data;
+
+        while !rem.is_empty() {
+            if let Some(pos) = rem.iter().position(|&b| b == b'\n') {
+                let frag = &rem[..pos];
+                rem = &rem[pos + 1..];
+                let more_lines_in_chunk = rem.contains(&b'\n');
+
+                if self.line.is_empty() && !self.truncated && frag.len() <= self.limit {
+                    // Fast path: whole line is inside `data` without copying.
+                    let payload = frag.strip_suffix(b"\r").unwrap_or(frag);
+                    let mut flags: Flags = 0;
+                    if std::str::from_utf8(payload).is_err() {
+                        flags |= FLAG_INVALID_UTF8;
+                    }
+                    self.batched += payload.len() + 24;
+                    let flush = !more_lines_in_chunk || self.batched >= batch_limit;
+                    if flush {
+                        self.batched = 0;
+                    }
+                    w.capture(self.stream, payload, flags, flush)?;
+                    continue;
+                }
+
+                if !self.truncated {
+                    let remaining = self.limit.saturating_sub(self.line.len());
+                    if frag.len() > remaining {
+                        self.line.extend_from_slice(&frag[..remaining]);
+                        self.truncated = true;
+                    } else {
+                        self.line.extend_from_slice(frag);
+                    }
+                }
+                if self.line.last() == Some(&b'\r') {
+                    self.line.pop();
+                }
+                let mut flags: Flags = 0;
+                if self.truncated {
+                    flags |= FLAG_TRUNCATED;
+                }
+                if std::str::from_utf8(&self.line).is_err() {
+                    flags |= FLAG_INVALID_UTF8;
+                }
+                self.batched += self.line.len() + 24;
+                let flush = !more_lines_in_chunk || self.batched >= batch_limit;
+                if flush {
+                    self.batched = 0;
+                }
+                w.capture(self.stream, &self.line, flags, flush)?;
+                self.line.clear();
+                if self.line.capacity() > PIPE_READ_BUFFER {
+                    self.line = Vec::new();
+                }
+                self.truncated = false;
+            } else {
+                // Fragment without newline: buffer up to `limit` for next read or EOF.
+                if !self.truncated {
+                    let remaining = self.limit.saturating_sub(self.line.len());
+                    if rem.len() > remaining {
+                        self.line.extend_from_slice(&rem[..remaining]);
+                        self.truncated = true;
+                    } else {
+                        self.line.extend_from_slice(rem);
+                    }
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Completes the pipe at EOF, emitting any buffered partial line with `FLAG_PARTIAL`
+    /// and flushing any pending frames.
+    pub fn finish(&mut self, w: &Writer) -> Result<(), LogStoreError> {
+        if !self.line.is_empty() {
+            if self.line.last() == Some(&b'\r') {
+                self.line.pop();
+            }
+            let mut flags: Flags = FLAG_PARTIAL;
+            if self.truncated {
+                flags |= FLAG_TRUNCATED;
+            }
+            if std::str::from_utf8(&self.line).is_err() {
+                flags |= FLAG_INVALID_UTF8;
+            }
+            self.batched = 0;
+            let res = w.capture(self.stream, &self.line, flags, true);
+            self.line.clear();
+            if self.line.capacity() > PIPE_READ_BUFFER {
+                self.line = Vec::new();
+            }
+            self.truncated = false;
+            return res;
+        }
+        if self.batched > 0 {
+            self.batched = 0;
+            w.flush_pending();
+        }
+        Ok(())
+    }
+
+    /// Flushes any buffered pending frames when the underlying pipe fails mid-read.
+    pub fn flush_pending_on_err(&mut self, w: &Writer) {
+        if self.batched > 0 {
+            self.batched = 0;
+            w.flush_pending();
+        }
+    }
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+fn sync_timer_loop(weak: Weak<Store>) {
+    loop {
+        let Some(store) = weak.upgrade() else {
+            return;
+        };
+        {
+            let mut st = store.sync_mu.lock();
+            loop {
+                if st.stopped {
+                    return;
+                }
+                match st.deadline {
+                    None => {
+                        // Idle: sleep indefinitely on Condvar — zero CPU, zero wakeups.
+                        store.sync_cond.wait(&mut st);
+                    }
+                    Some(dl) => {
+                        if Instant::now() >= dl {
+                            st.deadline = None;
+                            break;
+                        }
+                        store.sync_cond.wait_until(&mut st, dl);
+                    }
+                }
+            }
+        }
+        store.timer_flush();
+    }
+}
+
+fn join_workers_with_cancel(
+    workers: Vec<JoinHandle<()>>,
+    cancel: Option<&CancellationToken>,
+    on_cancel: impl Fn(),
+) -> bool {
+    let Some(tok) = cancel else {
+        for h in workers {
+            let _ = h.join();
+        }
+        return false;
+    };
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_bg = Arc::clone(&done);
+    let joiner = thread::Builder::new()
+        .name("minicrond-archiver-join".to_string())
+        .spawn(move || {
+            for h in workers {
+                let _ = h.join();
+            }
+            let (m, cv) = &*done_bg;
+            *m.lock() = true;
+            cv.notify_all();
+        })
+        .expect("spawn archiver joiner");
+
+    let (m, cv) = &*done;
+    let mut finished = m.lock();
+    let mut timed_out = false;
+    while !*finished {
+        if tok.is_cancelled() {
+            timed_out = true;
+            drop(finished);
+            on_cancel();
+            break;
+        }
+        cv.wait_for(&mut finished, Duration::from_millis(20));
+    }
+    let _ = joiner.join();
+    timed_out
+}
+
+fn parallel_do<T: Sync>(items: &[T], f: impl Fn(&T) + Sync) {
+    if items.len() <= 1 {
+        for item in items {
+            f(item);
+        }
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let n_workers = SEAL_SYNC_WORKERS.min(items.len());
+    thread::scope(|s| {
+        for _ in 0..n_workers {
+            s.spawn(|| loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= items.len() {
+                    break;
+                }
+                f(&items[idx]);
+            });
+        }
+    });
+}
+
+fn read_orphan_index(base: &Path) -> Result<(Index, HashMap<i32, ChunkMeta>), LogStoreError> {
+    let mut sealed = HashMap::new();
+    let b = match fs::read(index_path(base)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Index::default(), sealed)),
+        Err(e) => return Err(LogStoreError::Other(format!("read orphan log index: {e}"))),
+    };
+    if b.is_empty() {
+        return Ok((Index::default(), sealed));
+    }
+    let idx: Index = serde_json::from_slice(&b)
+        .map_err(|e| LogStoreError::Other(format!("decode orphan log index: {e}")))?;
+    if idx.version != VERSION as i32 {
+        return Err(LogStoreError::Other(format!(
+            "unsupported orphan log index version {}",
+            idx.version
+        )));
+    }
+    for m in &idx.chunks {
+        if m.number <= 0 || m.first == 0 || m.last < m.first || m.bytes < 0 || m.raw < 0 {
+            return Err(LogStoreError::Other(format!(
+                "invalid orphan log chunk {} metadata",
+                m.number
+            )));
+        }
+        if sealed.insert(m.number, m.clone()).is_some() {
+            return Err(LogStoreError::Other(format!(
+                "duplicate orphan log chunk {}",
+                m.number
+            )));
+        }
+    }
+    Ok((idx, sealed))
+}
+
+fn write_stub_index(base: &Path, orig: &Index, open: i32) -> io::Result<()> {
+    let mut idx = orig.clone();
+    idx.version = VERSION as i32;
+    idx.chunks.clear();
+    idx.open = open;
+    let b = serde_json::to_vec(&idx).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+    let tmp = index_tmp_path(base);
+    {
+        let mut f = open_0600_create_trunc(&tmp)?;
+        f.write_all(&b)?;
+    }
+    fs::rename(&tmp, index_path(base))
+}
+
+fn remove_short_buffer(base: &Path, r: &RunBatch) -> io::Result<()> {
+    for c in &r.chunks {
+        remove_file_if_exists(&chunk_path(base, c.number))?;
+    }
+    remove_file_if_exists(&index_path(base))
+}
+
+fn join_errs(errs: Vec<String>) -> Option<String> {
+    if errs.is_empty() {
+        None
+    } else {
+        Some(errs.join("; "))
+    }
+}
+
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store").field("root", &self.root).finish()
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{KIND_JOB, KIND_WORKER};
+    use crate::sqlite;
+    use chrono::TimeZone;
+    use tempfile::TempDir;
+
+    fn open_store_with_db() -> (TempDir, Arc<Store>, Arc<LogDb>) {
+        let dir = TempDir::new().unwrap();
+        let ldb = LogDb::open(dir.path(), sqlite::Options::default()).unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+        store.attach_db(Some(Arc::clone(&ldb)));
+        (dir, store, ldb)
+    }
+
+    fn payload_bytes(n: usize) -> Vec<u8> {
+        // Pseudo-incompressible-ish mixed ASCII pattern that still compresses nicely.
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(b'a' + ((i.wrapping_mul(31) ^ (i >> 3)) % 26) as u8);
+        }
+        out
+    }
+
+    fn random_incompressible(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            out.push((x & 0xff) as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn binary_frame_encode_decode_and_json_format() {
+        let ts = Utc
+            .with_ymd_and_hms(2026, 11, 15, 12, 34, 56)
+            .unwrap()
+            + chrono::Duration::microseconds(123_456);
+        let frame = Frame {
+            sequence: 42,
+            timestamp: ts,
+            stream: STDERR,
+            flags: FLAG_PARTIAL | FLAG_TRUNCATED,
+            payload: b"hello world".to_vec(),
+        };
+
+        let mut raw = Vec::new();
+        encode_frame(&mut raw, &frame).unwrap();
+        assert_eq!(raw.len(), 24 + 11);
+        assert_eq!(raw[0], VERSION);
+        assert_eq!(raw[1], STDERR);
+        assert_eq!(raw[2], FLAG_PARTIAL | FLAG_TRUNCATED);
+        assert_eq!(raw[3], 0);
+        assert_eq!(u64::from_be_bytes(raw[4..12].try_into().unwrap()), 42);
+        assert_eq!(
+            i64::from_be_bytes(raw[12..20].try_into().unwrap()),
+            ts.timestamp_micros()
+        );
+        assert_eq!(u32::from_be_bytes(raw[20..24].try_into().unwrap()), 11);
+        assert_eq!(&raw[24..], b"hello world");
+
+        let mut appended = Vec::new();
+        append_frame(&mut appended, &frame);
+        assert_eq!(raw, appended);
+
+        let mut cur = Cursor::new(&raw);
+        let decoded = decode_frame(&mut cur).unwrap().unwrap();
+        assert_eq!(decoded, frame);
+        assert!(decode_frame(&mut cur).unwrap().is_none());
+
+        // Torn header -> UnexpectedEof.
+        let mut torn_hdr = Cursor::new(&raw[..10]);
+        let err = decode_frame(&mut torn_hdr).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+
+        // Torn payload -> UnexpectedEof.
+        let mut torn_pay = Cursor::new(&raw[..27]);
+        let err = decode_frame(&mut torn_pay).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+
+        // JSON format must match Go logstore.Frame exactly.
+        let json = serde_json::to_string(&frame).unwrap();
+        assert_eq!(
+            json,
+            r#"{"sequence":42,"timestamp":"2026-11-15T12:34:56.123456Z","stream":2,"flags":5,"payload":"aGVsbG8gd29ybGQ="}"#
+        );
+        let roundtrip: Frame = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, frame);
+
+        // Empty payload marshals as "" (not null), matching Go non-nil empty []byte.
+        let empty = Frame {
+            sequence: 1,
+            timestamp: ts,
+            stream: STDOUT,
+            flags: 0,
+            payload: Vec::new(),
+        };
+        let ej = serde_json::to_string(&empty).unwrap();
+        assert!(ej.contains(r#""payload":"""#), "got {ej}");
+    }
+
+    #[test]
+    fn valid_run_id_and_flat_layout_discovery() {
+        assert!(valid_run_id("run-123_abc"));
+        assert!(!valid_run_id(""));
+        assert!(!valid_run_id("a.b"));
+        assert!(!valid_run_id("a/b"));
+        assert!(!valid_run_id("a\\b"));
+        assert!(!valid_run_id(".quarantine"));
+
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+        assert!(store.open("bad.id", "j", KIND_JOB, WriterOptions::default()).is_err());
+
+        let w = store
+            .open("run1", "job1", KIND_JOB, WriterOptions::default())
+            .unwrap();
+        w.write(STDOUT, b"line 1", 0).unwrap();
+        w.write(STDERR, b"line 2", 0).unwrap();
+        store.close("run1").unwrap();
+
+        // Flat layout: logs/run1.json and logs/run1.000001.zst, NO directory logs/run1/.
+        let base = store.base("run1");
+        assert!(!base.is_dir());
+        assert!(index_path(&base).is_file());
+        assert!(chunk_path(&base, 1).is_file());
+
+        // Plain chunk is valid zstd decodable by standard zstd::decode_all!
+        let plain_bytes = fs::read(chunk_path(&base, 1)).unwrap();
+        assert!(plain_bytes.starts_with(&PLAIN_FRAME_HEADER));
+        let decoded_stream = zstd::decode_all(Cursor::new(&plain_bytes)).unwrap();
+        let mut cur = Cursor::new(&decoded_stream);
+        let f1 = decode_frame(&mut cur).unwrap().unwrap();
+        let f2 = decode_frame(&mut cur).unwrap().unwrap();
+        assert!(decode_frame(&mut cur).unwrap().is_none());
+        assert_eq!(f1.payload, b"line 1");
+        assert_eq!(f2.payload, b"line 2");
+        assert_eq!(plain_records(&plain_bytes).unwrap(), decoded_stream);
+
+        // Index JSON matches Go schema.
+        let idx_raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(index_path(&base)).unwrap()).unwrap();
+        assert_eq!(idx_raw["version"], 1);
+        assert_eq!(idx_raw["job"], "job1");
+        assert_eq!(idx_raw["kind"], KIND_JOB);
+        assert_eq!(idx_raw["final"], true);
+        assert_eq!(idx_raw["chunks"][0]["plain"], true);
+
+        // Raw output formatting.
+        let mut raw_out = Vec::new();
+        store.raw("run1", &mut raw_out, None).unwrap();
+        assert_eq!(String::from_utf8(raw_out).unwrap(), "line 1\n[err] line 2\n");
+
+        // Delete removes chunk and index cleanly.
+        store.delete("run1", None).unwrap();
+        assert!(!index_path(&base).exists());
+        assert!(!chunk_path(&base, 1).exists());
+    }
+
+    #[test]
+    fn adaptive_plain_to_zstd_promotion_and_checkpoint_encoder_release() {
+        let (_dir, store, ldb) = open_store_with_db();
+        store.plain_limit.store(512, Ordering::Relaxed);
+
+        let w = store
+            .open("worker1", "w", KIND_WORKER, WriterOptions::default())
+            .unwrap();
+        // Under 512 bytes: stays plain with NO zstd encoder allocated.
+        w.write(STDOUT, &vec![b'a'; 100], 0).unwrap();
+        {
+            let inner = w.mu.lock();
+            assert!(inner.plain);
+            assert!(inner.enc.is_none());
+            assert!(!inner.promoted);
+            assert_eq!(inner.chunk, 1);
+        }
+
+        // Crossing plain_limit promotes to compressed chunk 2 and allocates encoder.
+        w.write(STDOUT, &vec![b'b'; 500], 0).unwrap();
+        {
+            let inner = w.mu.lock();
+            assert!(!inner.plain);
+            assert!(inner.enc.is_some());
+            assert!(inner.promoted);
+            assert_eq!(inner.chunk, 2);
+            assert_eq!(inner.idx.chunks.len(), 1);
+            assert!(inner.idx.chunks[0].plain);
+        }
+
+        // Worker checkpoint (`flush_active`) archives chunks 1..=2, resets promoted=false,
+        // switches chunk 3 back to plain, and releases the zstd encoder!
+        store.flush_active(None).unwrap();
+        {
+            let inner = w.mu.lock();
+            assert!(inner.plain);
+            assert!(inner.enc.is_none());
+            assert!(inner.saved_enc.is_none());
+            assert!(!inner.promoted);
+            assert_eq!(inner.chunk, 3);
+            assert!(inner.idx.chunks.is_empty());
+        }
+
+        // Both archived chunks are readable merged with new live chunk 3 output!
+        w.write(STDOUT, b"after checkpoint", 0).unwrap();
+        let frames = store.read("worker1", 0, 100, None).unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].payload, vec![b'a'; 100]);
+        assert_eq!(frames[1].payload, vec![b'b'; 500]);
+        assert_eq!(frames[2].payload, b"after checkpoint");
+
+        // Verify chunk 1 was compressed at archive time (plain -> zstd smaller than plain).
+        let mut archived_count = 0;
+        ldb.each_chunk::<LogDbError, _>("worker1", 0, None, |c| {
+            archived_count += 1;
+            if c.number == 1 {
+                assert!(c.blob.len() < 100 + 24 + 9); // compressed 100 'a's is tiny!
+            }
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(archived_count, 2);
+
+        store.close("worker1").unwrap();
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn pipe_parser_batching_flags_truncation_invalid_utf8_and_partial() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+        let w = store
+            .open(
+                "pipe1",
+                "j",
+                KIND_JOB,
+                WriterOptions {
+                    max_line: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Feed incremental chunks simulating non-blocking AsyncFd pipe reads.
+        let mut parser = w.new_pipe_parser(STDOUT);
+        // Line 1: CRLF, Line 2: >10 bytes truncated, Line 3: invalid UTF-8, Line 4: split across reads + partial EOF
+        w.write_pipe_chunk(&mut parser, b"hello\r\n0123456789abcdef\n", false)
+            .unwrap();
+        w.write_pipe_chunk(&mut parser, &[0xff, 0xfe, b'\n', b'p', b'a'], false)
+            .unwrap();
+        w.write_pipe_chunk(&mut parser, b"rt", true).unwrap();
+
+        let frames = store.read("pipe1", 0, 100, None).unwrap();
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0].payload, b"hello");
+        assert_eq!(frames[0].flags, 0);
+        assert_eq!(frames[1].payload, b"0123456789");
+        assert_eq!(frames[1].flags, FLAG_TRUNCATED);
+        assert_eq!(frames[2].payload, vec![0xff, 0xfe]);
+        assert_eq!(frames[2].flags, FLAG_INVALID_UTF8);
+        assert_eq!(frames[3].payload, b"part");
+        assert_eq!(frames[3].flags, FLAG_PARTIAL);
+
+        // Also test synchronous `pipe_from_reader`.
+        let mut reader = Cursor::new(b"sync1\nsync2\r\ntail".as_slice());
+        w.pipe_from_reader(STDERR, &mut reader).unwrap();
+        let after4 = store.read("pipe1", 4, 100, None).unwrap();
+        assert_eq!(after4.len(), 3);
+        assert_eq!(after4[0].stream, STDERR);
+        assert_eq!(after4[0].payload, b"sync1");
+        assert_eq!(after4[1].payload, b"sync2");
+        assert_eq!(after4[2].payload, b"tail");
+        assert_eq!(after4[2].flags, FLAG_PARTIAL);
+
+        let (_bytes, truncated) = w.stats();
+        assert!(truncated);
+        store.close("pipe1").unwrap();
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn degraded_capture_and_lazy_recovery() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+        store
+            .capture_retry_min_ns
+            .store(Duration::from_millis(10).as_nanos() as i64, Ordering::Relaxed);
+        store
+            .capture_retry_max_ns
+            .store(Duration::from_millis(20).as_nanos() as i64, Ordering::Relaxed);
+
+        let w = store.open_degraded(
+            "deg1",
+            "j",
+            KIND_JOB,
+            WriterOptions::default(),
+            "disk full",
+        );
+        assert_eq!(store.capture_failures(), 1);
+        assert!(w.capture_status().degraded);
+
+        // Writes while degraded before retry window are discarded without returning error.
+        w.capture(STDOUT, b"lost 1", 0, true).unwrap();
+        w.capture(STDOUT, b"lost 2", 0, true).unwrap();
+        let st = w.capture_status();
+        assert_eq!(st.dropped_frames, 2);
+        assert_eq!(st.dropped_bytes, (6 + 24) * 2);
+
+        // Direct `write` while degraded returns NoChunk.
+        assert!(w.write(SYSTEM, b"sys", 0).unwrap_err().is_no_chunk());
+
+        // Diagnostics sees the degraded run.
+        let cap_diag = store.capture_diagnostics();
+        assert_eq!(cap_diag.degraded, 1);
+        assert_eq!(cap_diag.degraded_runs.len(), 1);
+        assert_eq!(cap_diag.degraded_runs[0].run_id, "deg1");
+        assert_eq!(cap_diag.dropped_frames, 2);
+
+        // After retry delay elapses, next capture recovers, emits system summary frame,
+        // and stores the new line!
+        thread::sleep(Duration::from_millis(25));
+        w.capture(STDOUT, b"recovered line", 0, true).unwrap();
+        let st = w.capture_status();
+        assert!(!st.degraded);
+        assert_eq!(st.dropped_frames, 2);
+
+        let frames = store.read("deg1", 0, 100, None).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].stream, SYSTEM);
+        assert_eq!(frames[0].flags, FLAG_TRUNCATED);
+        assert!(
+            String::from_utf8_lossy(&frames[0].payload)
+                .contains("log capture recovered: 2 lines (60 bytes)"),
+            "got {:?}",
+            String::from_utf8_lossy(&frames[0].payload)
+        );
+        assert_eq!(frames[1].stream, STDOUT);
+        assert_eq!(frames[1].payload, b"recovered line");
+
+        store.close("deg1").unwrap();
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn log_max_drop_new_and_drop_old() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+
+        // drop_new
+        let w_new = store
+            .open(
+                "dn",
+                "j",
+                KIND_JOB,
+                WriterOptions {
+                    max_bytes: 100,
+                    drop_new: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        w_new.write(STDOUT, b"0123456789", 0).unwrap(); // 34 bytes
+        w_new.write(STDOUT, b"0123456789", 0).unwrap(); // 68 bytes
+        w_new.write(STDOUT, b"0123456789", 0).unwrap(); // 102 > 100 -> dropped!
+        let (total, trunc) = w_new.stats();
+        assert_eq!(total, 68);
+        assert!(trunc);
+        let frames = store.read("dn", 0, 100, None).unwrap();
+        assert_eq!(frames.len(), 2);
+        store.close("dn").unwrap();
+
+        // drop_old
+        let w_old = store
+            .open(
+                "do",
+                "j",
+                KIND_JOB,
+                WriterOptions {
+                    max_bytes: 100,
+                    drop_new: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        w_old.write(STDOUT, b"first_line_payload_1", 0).unwrap(); // 44 bytes (chunk 1)
+        w_old.write(STDOUT, b"second_line_payload2", 0).unwrap(); // 88 bytes (chunk 1)
+        w_old.write(STDOUT, b"third_line_payload_3", 0).unwrap(); // rotates & evicts chunk 1!
+        let (_total, trunc) = w_old.stats();
+        assert!(trunc);
+        let frames = store.read("do", 0, 100, None).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload, b"third_line_payload_3");
+        assert_eq!(frames[0].sequence, 3);
+        store.close("do").unwrap();
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn group_sync_and_archive_on_group_sync_in_memory_handoff() {
+        let (_dir, store, ldb) = open_store_with_db();
+        let sync_count = Arc::new(AtomicI64::new(0));
+        let sc = Arc::clone(&sync_count);
+        *store.sync_file_hook.write() = Some(Arc::new(move |f: &File| {
+            sc.fetch_add(1, Ordering::Relaxed);
+            f.sync_all()
+        }));
+        store.set_group_sync(Duration::from_millis(80), 1 << 20);
+        store.start_archiver();
+
+        // Seal 5 short plain runs: archiver lingers, then group sync wakes
+        // archiver FIRST, archives all 5 in one multi-run tx from memory images,
+        // deletes their buffers, and calls drop_seals so 0 buffer fsyncs happen!
+        for i in 0..5 {
+            let id = format!("short{i}");
+            let w = store.open(&id, "j", KIND_JOB, WriterOptions::default()).unwrap();
+            w.write(STDOUT, format!("hello {i}").as_bytes(), 0).unwrap();
+            store.seal(&id).unwrap();
+        }
+
+        // Wait for group-sync pass to trigger archive-on-group-sync.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if ldb.stats().unwrap().runs == 5 && store.archive_backlog() == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(ldb.stats().unwrap().runs, 5);
+        assert_eq!(store.archived_from_image.load(Ordering::Relaxed), 5);
+        // Because archiver committed & deleted all 5 buffers before group sync fsynced,
+        // ZERO sealed buffer files were fsynced!
+        assert_eq!(sync_count.load(Ordering::Relaxed), 0);
+
+        for i in 0..5 {
+            let frames = store.read(&format!("short{i}"), 0, 10, None).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].payload, format!("hello {i}").as_bytes());
+        }
+
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn file_chunk_archive_commit_before_rename_and_sweep() {
+        let (_dir, store, ldb) = open_store_with_db();
+        // Shrink plain_limit and file_chunk_min so a small incompressible chunk
+        // takes the ADR-20 external file path under `log-archive/<run>/`.
+        store.plain_limit.store(256, Ordering::Relaxed);
+        store.file_chunk_min.store(1024, Ordering::Relaxed);
+
+        let w = store
+            .open("big1", "j", KIND_JOB, WriterOptions::default())
+            .unwrap();
+        // First write promotes immediately to compressed chunk 1 with >1 KiB incompressible data.
+        let data = random_incompressible(4096, 12345);
+        w.write(STDOUT, &data, 0).unwrap();
+        store.close("big1").unwrap();
+
+        // Archived as an external file chunk!
+        let file_chunks = ldb.file_chunks("big1").unwrap();
+        assert!(file_chunks.contains(&1), "expected chunk 1 in log-archive/");
+        assert!(ldb.chunk_path("big1", 1).is_file());
+        // Buffer files were removed.
+        assert!(!chunk_path(&store.base("big1"), 1).exists());
+        assert!(!index_path(&store.base("big1")).exists());
+
+        // Merged read reads from log-archive/ seamlessly.
+        let frames = store.read("big1", 0, 10, None).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload, data);
+
+        // Leave an unreferenced stray file in log-archive/big1/ and verify sweep removes it.
+        let stray = ldb.chunk_path("big1", 99);
+        fs::write(&stray, b"stray").unwrap();
+        assert!(stray.is_file());
+        store.sweep_archive_files(None).unwrap();
+        assert!(!stray.exists());
+        assert!(ldb.chunk_path("big1", 1).is_file());
+
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn orphan_salvage_torn_and_corrupt_quarantine_and_purge() {
+        let (_dir, store, ldb) = open_store_with_db();
+
+        // 1. Torn unindexed chunk: write 2 frames, then simulate crash (drop without Close,
+        //    no index file, append truncated garbage tail to raw frame).
+        let base_torn = store.base("torn1");
+        let f1 = Frame {
+            sequence: 1,
+            timestamp: Utc::now(),
+            stream: STDOUT,
+            flags: 0,
+            payload: b"intact 1".to_vec(),
+        };
+        let f2 = Frame {
+            sequence: 2,
+            timestamp: Utc::now(),
+            stream: STDOUT,
+            flags: 0,
+            payload: b"intact 2".to_vec(),
+        };
+        let mut raw_stream = Vec::new();
+        append_frame(&mut raw_stream, &f1);
+        append_frame(&mut raw_stream, &f2);
+        // Append a torn 10-byte partial header of frame 3.
+        raw_stream.extend_from_slice(&[VERSION, STDOUT, 0, 0, 0, 0, 0, 0, 0, 3]);
+        // Build an unclosed plain zstd chunk with raw block holding raw_stream.
+        let mut torn_chunk = Vec::from(PLAIN_FRAME_HEADER);
+        let mut blk_hdr = [0u8; 3];
+        put_raw_block_header(&mut blk_hdr, raw_stream.len(), false);
+        torn_chunk.extend_from_slice(&blk_hdr);
+        torn_chunk.extend_from_slice(&raw_stream);
+        fs::write(chunk_path(&base_torn, 1), &torn_chunk).unwrap();
+
+        // 2. Completely corrupt undecodable chunk -> moved to .quarantine immediately.
+        let base_bad = store.base("badchunk1");
+        fs::write(chunk_path(&base_bad, 1), b"not valid zstd at all").unwrap();
+
+        // 3. Buffer with corrupt index -> quarantined as whole buffer after 3 sweeps.
+        let base_badidx = store.base("badidx1");
+        fs::write(index_path(&base_badidx), b"{broken json").unwrap();
+        fs::write(chunk_path(&base_badidx, 1), b"some data").unwrap();
+
+        let _ = store.archive_orphans(None);
+        // torn1 salvaged cleanly (2 intact frames in archive, buffer removed).
+        let frames = store.read("torn1", 0, 10, None).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].payload, b"intact 1");
+        assert_eq!(frames[1].payload, b"intact 2");
+        assert!(!chunk_path(&base_torn, 1).exists());
+
+        // badchunk1 chunk was moved into logs/.quarantine/badchunk1.000001.zst.corrupt.
+        let q_file = store
+            .root()
+            .join(QUARANTINE_DIR)
+            .join("badchunk1.000001.zst.corrupt");
+        assert!(q_file.is_file());
+        assert!(!chunk_path(&base_bad, 1).exists());
+
+        // Two more sweeps hit ORPHAN_QUARANTINE_AFTER (3) for badidx1 -> whole buffer quarantined.
+        let _ = store.archive_orphans(None);
+        assert!(index_path(&base_badidx).is_file());
+        let _ = store.archive_orphans(None);
+        assert!(!index_path(&base_badidx).exists());
+        assert!(store
+            .root()
+            .join(QUARANTINE_DIR)
+            .join("badidx1")
+            .join("badidx1.json")
+            .is_file());
+
+        // Purge quarantine by max_bytes.
+        let res = store
+            .purge_quarantine(
+                QuarantinePolicy {
+                    keep_for: Duration::ZERO,
+                    max_bytes: 1,
+                },
+                SystemTime::now() + Duration::from_secs(10),
+                None,
+            )
+            .unwrap();
+        assert_eq!(res.entries, 2);
+        assert_eq!(res.by_bytes, 2);
+        assert!(res.bytes > 0);
+        let _ = ldb.stats().unwrap();
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn disk_budget_pressure_prunes_oldest_archive_and_protects_active_tail() {
+        let (dir, store, ldb) = open_store_with_db();
+        store.active_tail_bytes.store(2048, Ordering::Relaxed);
+        // Mock statfs so headroom never interferes with the byte budget test.
+        *store.disk.statfs.write() = Some(Arc::new(|_| Ok((10 << 30, 20 << 30))));
+
+        // Create 3 archived runs with incompressible payloads so DB grows past budget.
+        for i in 0..3 {
+            let id = format!("old{i}");
+            let w = store.open(&id, "j", KIND_JOB, WriterOptions::default()).unwrap();
+            w.write(STDOUT, &random_incompressible(40 << 10, 100 + i), 0)
+                .unwrap();
+            store.close(&id).unwrap();
+        }
+
+        // Also create an active worker with 2 archived chunks (chunk 1 older, chunk 2 newest tail).
+        let worker = store
+            .open("activew", "w", KIND_WORKER, WriterOptions::default())
+            .unwrap();
+        worker
+            .write(STDOUT, &random_incompressible(20 << 10, 500), 0)
+            .unwrap();
+        store.flush_active(None).unwrap();
+        worker
+            .write(STDOUT, &random_incompressible(20 << 10, 501), 0)
+            .unwrap();
+        store.flush_active(None).unwrap();
+
+        let (usage_before, _) = store.measure_disk_usage(None);
+        assert!(usage_before.archive_bytes > 100 << 10);
+
+        // Set budget below current usage to force Stage 1 pruning + compaction.
+        store.set_disk_policy(Some(DiskPolicy {
+            dir: dir.path().to_path_buf(),
+            budget_bytes: 70 << 10,
+            min_free_bytes: 0,
+        }));
+        let (st, err) = store.enforce_disk_budget(None);
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        assert!(st.pressure);
+        assert!(st.pruned_chunks > 0);
+        assert!(st.pruned_bytes > 0);
+
+        // Active worker's newest chunk (chunk 2) MUST still be readable!
+        let worker_frames = store.read("activew", 0, 10, None).unwrap();
+        assert!(
+            worker_frames.iter().any(|f| f.sequence == 2),
+            "active worker's recent tail must be protected"
+        );
+
+        // Diagnostics JSON includes all expected keys.
+        let diag = store.diagnostics(None);
+        let json = serde_json::to_string(&diag).unwrap();
+        for key in [
+            r#""hot_bytes""#,
+            r#""sealed_bytes""#,
+            r#""quarantine_bytes""#,
+            r#""archive_bytes""#,
+            r#""maintenance""#,
+            r#""writer_lock_waits""#,
+            r#""capture""#,
+            r#""pruned_chunks""#,
+        ] {
+            assert!(json.contains(key), "missing {key} in {json}");
+        }
+
+        store.close("activew").unwrap();
+        let _ = ldb.stats().unwrap();
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn merged_archive_and_live_cursor_pagination_and_delete_runs() {
+        let (_dir, store, _ldb) = open_store_with_db();
+        let w = store
+            .open("cursor1", "w", KIND_WORKER, WriterOptions::default())
+            .unwrap();
+        for i in 1..=20 {
+            w.write(STDOUT, format!("msg-{i:03}").as_bytes(), 0).unwrap();
+        }
+        // Checkpoint first 20 frames into SQLite archive.
+        store.flush_active(None).unwrap();
+        // Write 10 more frames into the live buffer chunk.
+        for i in 21..=30 {
+            w.write(STDERR, format!("msg-{i:03}").as_bytes(), 0).unwrap();
+        }
+
+        // Paginate across both tiers using StreamReader with limit=7.
+        let mut reader = store.new_stream_reader("cursor1");
+        let mut all = Vec::new();
+        let mut after = 0u64;
+        loop {
+            let page = reader.read(after, 7, None).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            for f in page {
+                assert!(f.sequence > after);
+                after = f.sequence;
+                all.push(f);
+            }
+        }
+        reader.close();
+        assert_eq!(all.len(), 30);
+        assert_eq!(all[0].payload, b"msg-001");
+        assert_eq!(all[0].stream, STDOUT);
+        assert_eq!(all[29].payload, b"msg-030");
+        assert_eq!(all[29].stream, STDERR);
+
+        // DeleteRuns skips active writers and deletes inactive runs.
+        let w2 = store.open("done1", "j", KIND_JOB, WriterOptions::default()).unwrap();
+        w2.write(STDOUT, b"bye", 0).unwrap();
+        store.close("done1").unwrap();
+
+        let (deleted, err) = store.delete_runs(&["cursor1", "done1", "done1"], None);
+        assert_eq!(deleted, vec!["done1".to_string()]);
+        assert!(err.is_some());
+        assert!(store.read("done1", 0, 10, None).unwrap().is_empty());
+
+        store.close("cursor1").unwrap();
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn writer_lock_waits_and_maintenance_stats() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+        let w = store
+            .open("lw1", "j", KIND_JOB, WriterOptions::default())
+            .unwrap();
+        for _ in 0..10 {
+            w.write(STDOUT, b"x", 0).unwrap();
+        }
+        assert_eq!(store.writer_lock_waits().count, 0);
+
+        // Hold run lock to force a timed wait.
+        let lock = store.lock_run("lw1", true);
+        let w2 = Arc::clone(&w);
+        let t = thread::spawn(move || {
+            w2.write(STDOUT, b"blocked", 0).unwrap();
+        });
+        thread::sleep(Duration::from_millis(40));
+        drop(lock);
+        t.join().unwrap();
+
+        let waits = store.writer_lock_waits();
+        assert_eq!(waits.count, 1);
+        assert!(waits.max_ms >= 30);
+
+        // Maintenance stats.
+        store.record_maintenance("retention", Duration::from_millis(30));
+        store.record_maintenance("retention", Duration::from_millis(10));
+        let m = store.maintenance_stats();
+        let r = &m["retention"];
+        assert_eq!(r.runs, 2);
+        assert_eq!(r.last_ms, 10);
+        assert_eq!(r.max_ms, 30);
+        assert_eq!(r.total_ms, 40);
+
+        store.close("lw1").unwrap();
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn frame_sync_mode_fsyncs_every_write_and_seal() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+        store.set_frame_sync(true);
+        let syncs = Arc::new(AtomicI64::new(0));
+        let s2 = Arc::clone(&syncs);
+        *store.sync_file_hook.write() = Some(Arc::new(move |f: &File| {
+            s2.fetch_add(1, Ordering::Relaxed);
+            f.sync_all()
+        }));
+
+        let w = store
+            .open("fsync1", "j", KIND_JOB, WriterOptions::default())
+            .unwrap();
+        w.write(STDOUT, b"one", 0).unwrap();
+        w.write(STDOUT, b"two", 0).unwrap();
+        assert_eq!(syncs.load(Ordering::Relaxed), 2);
+        store.close("fsync1").unwrap();
+        // Close fsyncs the sealed chunk inline as well!
+        assert_eq!(syncs.load(Ordering::Relaxed), 3);
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn oversized_single_frame_still_makes_progress_in_read_stream() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+        let w = store
+            .open("huge1", "j", KIND_JOB, WriterOptions::default())
+            .unwrap();
+        let big = payload_bytes((1 << 20) + 100);
+        w.write(STDOUT, &big, 0).unwrap();
+        w.write(STDOUT, b"next", 0).unwrap();
+        store.close("huge1").unwrap();
+
+        // ReadStream has 1 MiB page cap, yet must return the >1 MiB frame alone on page 1.
+        let p1 = store.read_stream("huge1", 0, 100, None).unwrap();
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].payload.len(), big.len());
+        let p2 = store.read_stream("huge1", p1[0].sequence, 100, None).unwrap();
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].payload, b"next");
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn capture_diagnostics_never_waits_for_busy_writer() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+        let w = store
+            .open("busy1", "j", KIND_JOB, WriterOptions::default())
+            .unwrap();
+        let _guard = w.mu.lock();
+        let c = store.capture_diagnostics();
+        assert_eq!(c.active_writers, 1);
+        assert_eq!(c.unavailable, 1);
+        drop(_guard);
+        store.close("busy1").unwrap();
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn partly_corrupt_chunk_archives_prefix_and_preserves_original_in_quarantine() {
+        let (_dir, store, _ldb) = open_store_with_db();
+        let base = store.base("partcorrupt1");
+
+        let f1 = Frame {
+            sequence: 1,
+            timestamp: Utc::now(),
+            stream: STDOUT,
+            flags: 0,
+            payload: b"good prefix".to_vec(),
+        };
+        let mut raw_stream = Vec::new();
+        append_frame(&mut raw_stream, &f1);
+        // Append a frame header with an invalid version byte (99) so decode_frame
+        // fails with InvalidData (corruption, not UnexpectedEof) after f1!
+        raw_stream.extend_from_slice(&[99, STDOUT, 0, 0]);
+        raw_stream.extend_from_slice(&[0u8; 20]);
+
+        let mut chunk_bytes = Vec::from(PLAIN_FRAME_HEADER);
+        let mut blk_hdr = [0u8; 3];
+        put_raw_block_header(&mut blk_hdr, raw_stream.len(), true);
+        chunk_bytes.extend_from_slice(&blk_hdr);
+        chunk_bytes.extend_from_slice(&raw_stream);
+        fs::write(chunk_path(&base, 1), &chunk_bytes).unwrap();
+
+        store.archive_orphans(None).unwrap();
+        // Readable prefix was archived.
+        let frames = store.read("partcorrupt1", 0, 10, None).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload, b"good prefix");
+        // Original corrupt chunk was preserved in .quarantine and buffer removed.
+        assert!(!chunk_path(&base, 1).exists());
+        let q = store
+            .root()
+            .join(QUARANTINE_DIR)
+            .join("partcorrupt1.000001.zst.corrupt");
+        assert_eq!(fs::read(q).unwrap(), chunk_bytes);
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn file_chunk_fallback_to_inline_blob_and_buffer_read_fallback() {
+        let (_dir, store, ldb) = open_store_with_db();
+        store.plain_limit.store(256, Ordering::Relaxed);
+        store.file_chunk_min.store(1024, Ordering::Relaxed);
+
+        // Block creation of log-archive/ by placing a regular file there.
+        fs::write(ldb.files_dir(), b"not a directory").unwrap();
+
+        let w = store
+            .open("fallback1", "j", KIND_JOB, WriterOptions::default())
+            .unwrap();
+        let data = random_incompressible(4096, 777);
+        w.write(STDOUT, &data, 0).unwrap();
+        store.close("fallback1").unwrap();
+
+        // Fell back to inline blob in SQLite; buffer removed; readable!
+        assert!(ldb.file_chunks("fallback1").unwrap().is_empty());
+        assert!(!chunk_path(&store.base("fallback1"), 1).exists());
+        let frames = store.read("fallback1", 0, 10, None).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload, data);
+
+        // Restore log-archive path before testing open_file_chunk ENOENT fallback.
+        fs::remove_file(ldb.files_dir()).unwrap();
+
+        // Now test open_file_chunk fallback: DB row says file_bytes > 0, archive file missing,
+        // buffer file still present at logs/<run>.000001.zst.
+        let encoded = encode_frames(&[Frame {
+            sequence: 1,
+            timestamp: Utc::now(),
+            stream: STDOUT,
+            flags: 0,
+            payload: b"pre-rename".to_vec(),
+        }])
+        .unwrap();
+        fs::write(chunk_path(&store.base("unrenamed"), 1), &encoded).unwrap();
+        ldb.put_chunks(
+            "unrenamed",
+            "j",
+            KIND_JOB,
+            &[DbChunk {
+                number: 1,
+                first: 1,
+                last: 1,
+                raw_bytes: 34,
+                blob: Vec::new(),
+                file_bytes: encoded.len() as i64,
+            }],
+            None,
+        )
+        .unwrap();
+        let frames = store.read("unrenamed", 0, 10, None).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload, b"pre-rename");
+
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn disk_budget_stage2_prunes_sealed_and_reports_insufficient_and_clamps_headroom() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+        // Fake filesystem: 100 MiB total, 10 MiB free.
+        *store.disk.statfs.write() = Some(Arc::new(|_| Ok((10 << 20, 100 << 20))));
+
+        // Headroom larger than 25% of filesystem is clamped to 25 MiB.
+        store.set_disk_policy(Some(DiskPolicy {
+            dir: dir.path().to_path_buf(),
+            budget_bytes: 10 << 10,
+            min_free_bytes: 60 << 20,
+        }));
+        let (eff, total, err) = store.effective_disk_policy().unwrap();
+        assert!(err.is_none());
+        assert_eq!(total, 100 << 20);
+        assert_eq!(eff.min_free_bytes, 25 << 20);
+
+        // Create two sealed buffers (no DB attached) and one active hot writer.
+        for id in ["sealed1", "sealed2"] {
+            let w = store.open(id, "j", KIND_JOB, WriterOptions::default()).unwrap();
+            w.write(STDOUT, &random_incompressible(8 << 10, 42), 0).unwrap();
+            store.close(id).unwrap();
+        }
+        let hot = store
+            .open("hot1", "w", KIND_WORKER, WriterOptions::default())
+            .unwrap();
+        hot.write(STDOUT, &random_incompressible(12 << 10, 99), 0).unwrap();
+
+        // Enforce: Stage 2 deletes both sealed buffers, leaves hot buffer untouched,
+        // and reports insufficient because hot buffer alone exceeds 10 KiB budget (and headroom is low).
+        let (st, err) = store.enforce_disk_budget(None);
+        assert!(err.is_none());
+        assert_eq!(st.sealed_runs_deleted, 2);
+        assert!(st.sealed_bytes_deleted > 0);
+        assert!(st.insufficient);
+        assert!(store.disk_pressure());
+        assert!(!index_path(&store.base("sealed1")).exists());
+        assert!(!index_path(&store.base("sealed2")).exists());
+        // Hot writer is untouched and readable!
+        assert_eq!(store.read("hot1", 0, 10, None).unwrap().len(), 1);
+
+        // Canceled DiskUsageCached must NOT populate cache.
+        store.disk.usage_mu.lock().valid = false;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let (_, cerr) = store.disk_usage_cached(Duration::from_secs(60), Some(&cancel));
+        assert!(cerr.is_some());
+        assert!(!store.disk.usage_mu.lock().valid);
+
+        store.close("hot1").unwrap();
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn archiver_queue_overflow_rediscovers_sealed_buffers() {
+        let (_dir, store, ldb) = open_store_with_db();
+        store.max_archive_queue.store(2, Ordering::Relaxed);
+        store.set_group_sync(Duration::from_millis(30), 1 << 20);
+        store.start_archiver();
+
+        for i in 0..8 {
+            let id = format!("ov{i}");
+            let w = store.open(&id, "j", KIND_JOB, WriterOptions::default()).unwrap();
+            w.write(STDOUT, format!("run {i}").as_bytes(), 0).unwrap();
+            store.seal(&id).unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if ldb.stats().unwrap().runs == 8 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(ldb.stats().unwrap().runs, 8);
+        for i in 0..8 {
+            let frames = store.read(&format!("ov{i}"), 0, 10, None).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].payload, format!("run {i}").as_bytes());
+        }
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn buffer_chunks_probes_downward_and_upward_without_readdir() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+        let base = store.base("probe1");
+        // Write chunks 1, 2, 3, 4 and an index mentioning ONLY chunk 3.
+        for n in 1..=4 {
+            fs::write(chunk_path(&base, n), b"x").unwrap();
+        }
+        let idx = Index {
+            version: VERSION as i32,
+            chunks: vec![ChunkMeta {
+                number: 3,
+                first: 3,
+                last: 3,
+                bytes: 1,
+                raw: 25,
+                archived: false,
+                plain: true,
+            }],
+            ..Default::default()
+        };
+        fs::write(index_path(&base), serde_json::to_vec(&idx).unwrap()).unwrap();
+
+        let (found, loaded_idx) = buffer_chunks(&base, &[]).unwrap();
+        assert!(loaded_idx.is_some());
+        let nums: Vec<i32> = found.iter().map(|c| c.number).collect();
+        assert_eq!(nums, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn sync_failure_records_capture_evidence_and_age_quarantine_purge() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+        store.set_frame_sync(true);
+        *store.sync_file_hook.write() = Some(Arc::new(|_| {
+            Err(io::Error::new(ErrorKind::Other, "injected EIO"))
+        }));
+
+        let w = store
+            .open("sf1", "j", KIND_JOB, WriterOptions::default())
+            .unwrap();
+        assert!(w.write(STDOUT, b"line", 0).is_err());
+        assert_eq!(w.capture_status().sync_failures, 1);
+        assert!(w.stats().1); // truncated
+        assert_eq!(store.capture_diagnostics().sync_failures, 1);
+
+        // Quarantine age purge.
+        let qdir = store.root().join(QUARANTINE_DIR);
+        create_dir_0700(&qdir).unwrap();
+        fs::write(qdir.join("old.corrupt"), b"12345").unwrap();
+        let res = store
+            .purge_quarantine(
+                QuarantinePolicy {
+                    keep_for: Duration::from_secs(60),
+                    max_bytes: 0,
+                },
+                SystemTime::now() + Duration::from_secs(120),
+                None,
+            )
+            .unwrap();
+        assert_eq!(res.entries, 1);
+        assert_eq!(res.by_age, 1);
+        assert_eq!(res.bytes, 5);
+
+        *store.sync_file_hook.write() = None;
+        store.close("sf1").unwrap();
+        store.stop_archiver(None).unwrap();
+    }
+}

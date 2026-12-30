@@ -1,0 +1,46 @@
+[package]
+name = "minicrond"
+version = "0.10.4"
+edition = "2021"
+description = "Rust port of minicrond job scheduler and worker supervisor"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+chrono-tz = "0.10"
+flate2 = "1"
+getrandom = "0.2"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1"] }
+libc = "0.2"
+parking_lot = "0.13"
+percent-encoding = "2"
+regex-lite = "0.1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "io-util", "signal", "macros"] }
+tokio-stream = "0.1"
+tokio-util = "0.7"
+toml = "1"
+tower = { version = "0.5", features = ["util"] }
+ureq = "3"
+uuid = { version = "1", features = ["v7"] }
+zstd = "0.14"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

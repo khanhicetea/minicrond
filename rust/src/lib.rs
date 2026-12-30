@@ -1,0 +1,21 @@
+pub mod alerts;
+pub mod api;
+pub mod cli;
+pub mod config;
+pub mod cron;
+pub mod daemon;
+pub mod executor;
+pub mod fault;
+pub mod log;
+pub mod logdb;
+pub mod logstore;
+pub mod model;
+pub mod procstats;
+pub mod scheduler;
+pub mod sqlite;
+pub mod store;
+pub mod supervisor;
+pub mod trustedpath;
+
+pub const VERSION: &str = env!("MINICROND_BUILD_VERSION");
+pub const COMMIT: &str = env!("MINICROND_BUILD_COMMIT");
