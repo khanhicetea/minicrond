@@ -9,6 +9,7 @@
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Once;
 use std::time::Instant;
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -35,6 +36,47 @@ pub const SCHEMA_VERSION: i32 = 1;
 
 /// Prepared statement cache capacity per SQLite connection.
 const STMT_CACHE_CAPACITY: usize = 64;
+
+/// Ensures `SQLITE_CONFIG_MEMSTATUS` is disabled at most once before the first
+/// SQLite connection is opened in this process.
+static MEMSTATUS_INIT: Once = Once::new();
+
+/// Disables SQLite global memory-statistics accounting (and its global
+/// allocator mutex) once before opening any pool connection. Ignores the
+/// return code in case SQLite was already initialized in a test binary.
+fn disable_memstatus_once() {
+    MEMSTATUS_INIT.call_once(|| {
+        // SAFETY: `SQLITE_CONFIG_MEMSTATUS` takes a single `c_int` boolean
+        // flag. If SQLite is already initialized, `sqlite3_config` safely
+        // returns `SQLITE_MISUSE` without mutating state.
+        let _ = unsafe {
+            rusqlite::ffi::sqlite3_config(
+                rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS,
+                0 as std::ffi::c_int,
+            )
+        };
+    });
+}
+
+/// Active `PRAGMA synchronous` state tracked per writer connection so callers
+/// (such as the metadata writer actor) only emit `PRAGMA synchronous = ...`
+/// when transitioning modes rather than around every relaxed commit (ADR-18 /
+/// ADR-23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    Full,
+    Normal,
+}
+
+impl SyncMode {
+    pub(crate) fn from_sync_full(sync_full: bool) -> Self {
+        if sync_full {
+            SyncMode::Full
+        } else {
+            SyncMode::Normal
+        }
+    }
+}
 
 /// Characters that must be percent-encoded in a SQLite `file:` URI path.
 const SQLITE_URI_PATH_ENCODE: &AsciiSet = &CONTROLS
@@ -135,14 +177,18 @@ fn build_sqlite_uri(path: &Path, query: Option<&str>) -> Result<String, SqliteEr
 }
 
 fn open_writer_conn(uri: &str, opt: &Options) -> Result<Connection, SqliteError> {
+    disable_memstatus_once();
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(uri, flags)?;
     conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
+    // `PRAGMA temp_store = MEMORY` keeps ephemeral/temp B-trees in RAM (faster
+    // sorts/CTEs and avoids disk writes on full volumes under ADR-16).
     let pragmas = format!(
         "PRAGMA synchronous = {};\n\
+         PRAGMA temp_store = MEMORY;\n\
          PRAGMA foreign_keys = ON;\n\
          PRAGMA busy_timeout = 5000;\n\
          PRAGMA journal_size_limit = {};",
@@ -154,16 +200,21 @@ fn open_writer_conn(uri: &str, opt: &Options) -> Result<Connection, SqliteError>
 }
 
 fn open_reader_conn(uri: &str, immutable: bool) -> Result<Connection, SqliteError> {
+    disable_memstatus_once();
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(uri, flags)?;
     conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
     if immutable {
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(
+            "PRAGMA temp_store = MEMORY;\n\
+             PRAGMA foreign_keys = ON;",
+        )?;
     } else {
         conn.execute_batch(
             "PRAGMA query_only = 1;\n\
+             PRAGMA temp_store = MEMORY;\n\
              PRAGMA foreign_keys = ON;\n\
              PRAGMA busy_timeout = 5000;",
         )?;
@@ -173,6 +224,7 @@ fn open_reader_conn(uri: &str, immutable: bool) -> Result<Connection, SqliteErro
 
 struct WriterState {
     conn: Option<Connection>,
+    current_sync: SyncMode,
     closed: bool,
 }
 
@@ -195,11 +247,13 @@ impl WriterPool {
     pub fn open(path: impl AsRef<Path>, opt: Options) -> Result<Self, SqliteError> {
         let uri = build_sqlite_uri(path.as_ref(), None)?;
         let conn = open_writer_conn(&uri, &opt)?;
+        let default_sync = SyncMode::from_sync_full(opt.sync_full());
         Ok(Self {
             uri,
             options: opt,
             mu: Mutex::new(WriterState {
                 conn: Some(conn),
+                current_sync: default_sync,
                 closed: false,
             }),
             open: AtomicI64::new(1),
@@ -220,9 +274,45 @@ impl WriterPool {
     }
 
     /// Acquires exclusive access to the writer connection, lazily reopening it
-    /// if a previous caller discarded it.
+    /// if a previous caller discarded it and restoring `PRAGMA synchronous =
+    /// FULL` if the cached connection was left in `NORMAL` while `sync_full` is
+    /// configured.
     pub fn lock(&self) -> Result<WriterGuard<'_>, SqliteError> {
-        let mut guard = match self.mu.try_lock() {
+        let mut guard = self.lock_state();
+
+        if guard.closed {
+            return Err(SqliteError::Closed);
+        }
+
+        let default_sync = SyncMode::from_sync_full(self.options.sync_full());
+        if guard.conn.is_none() {
+            let conn = open_writer_conn(&self.uri, &self.options)?;
+            guard.conn = Some(conn);
+            guard.current_sync = default_sync;
+            self.open.store(1, Ordering::Relaxed);
+        } else if self.options.sync_full() && guard.current_sync != SyncMode::Full {
+            let conn = guard.conn.as_mut().expect("checked is_some above");
+            if let Err(err) = conn.execute_batch("PRAGMA synchronous = FULL;") {
+                // Failed to restore FULL; discard the connection so the next
+                // caller opens a fresh connection with clean default pragmas.
+                guard.conn = None;
+                guard.current_sync = default_sync;
+                self.open.store(0, Ordering::Relaxed);
+                return Err(SqliteError::from(err));
+            }
+            guard.current_sync = SyncMode::Full;
+        }
+
+        self.in_use.store(1, Ordering::Relaxed);
+        Ok(WriterGuard {
+            pool: self,
+            guard,
+            discard: false,
+        })
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, WriterState> {
+        match self.mu.try_lock() {
             Some(g) => g,
             None => {
                 let start = Instant::now();
@@ -232,24 +322,72 @@ impl WriterPool {
                 self.wait_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
                 g
             }
-        };
+        }
+    }
 
+    /// Checks out ownership of the writer connection and its tracked
+    /// [`SyncMode`] for a dedicated writer actor (lazily reopening it if
+    /// previously discarded). Callers must coordinate exclusive ownership and
+    /// return the connection via [`WriterPool::return_conn`].
+    pub(crate) fn take_conn(&self) -> Result<(Connection, SyncMode), SqliteError> {
+        let mut guard = self.lock_state();
         if guard.closed {
             return Err(SqliteError::Closed);
         }
 
-        if guard.conn.is_none() {
-            let conn = open_writer_conn(&self.uri, &self.options)?;
-            guard.conn = Some(conn);
-            self.open.store(1, Ordering::Relaxed);
-        }
-
+        let default_sync = SyncMode::from_sync_full(self.options.sync_full());
+        let (conn, mode) = match guard.conn.take() {
+            Some(conn) => (conn, guard.current_sync),
+            None => {
+                let conn = open_writer_conn(&self.uri, &self.options)?;
+                guard.current_sync = default_sync;
+                self.open.store(1, Ordering::Relaxed);
+                (conn, default_sync)
+            }
+        };
         self.in_use.store(1, Ordering::Relaxed);
-        Ok(WriterGuard {
-            pool: self,
-            guard,
-            discard: false,
-        })
+        Ok((conn, mode))
+    }
+
+    /// Returns a connection checked out via [`WriterPool::take_conn`] (or
+    /// `None` if it was discarded after a bad pragma/transaction state),
+    /// recording its current [`SyncMode`] and updating pool statistics.
+    pub(crate) fn return_conn(&self, conn: Option<Connection>, sync_mode: SyncMode) {
+        let mut guard = self.mu.lock();
+        let default_sync = SyncMode::from_sync_full(self.options.sync_full());
+        self.in_use.store(0, Ordering::Relaxed);
+        if guard.closed {
+            drop(conn);
+            guard.current_sync = default_sync;
+            self.open.store(0, Ordering::Relaxed);
+            return;
+        }
+        match conn {
+            Some(c) => {
+                guard.conn = Some(c);
+                guard.current_sync = sync_mode;
+                self.open.store(1, Ordering::Relaxed);
+            }
+            None => {
+                guard.conn = None;
+                guard.current_sync = default_sync;
+                self.open.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Updates the reported `in_use` metric while a dedicated writer actor
+    /// holds the checked-out connection (busy during SQL execution, idle while
+    /// sleeping for the next command or sync timer).
+    pub(crate) fn set_in_use(&self, busy: bool) {
+        self.in_use.store(i64::from(busy), Ordering::Relaxed);
+    }
+
+    /// Records contention observed by callers waiting on the writer actor's
+    /// connection handoff.
+    pub(crate) fn record_wait(&self, elapsed_ns: u64) {
+        self.wait_count.fetch_add(1, Ordering::Relaxed);
+        self.wait_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
     }
 
     /// Runs `f` with exclusive access to the writer connection, automatically
@@ -304,6 +442,7 @@ impl WriterPool {
     pub fn close(&self) {
         let mut guard = self.mu.lock();
         guard.closed = true;
+        guard.current_sync = SyncMode::from_sync_full(self.options.sync_full());
         if guard.conn.take().is_some() {
             self.open.store(0, Ordering::Relaxed);
         }
@@ -354,6 +493,7 @@ impl DerefMut for WriterGuard<'_> {
 impl Drop for WriterGuard<'_> {
     fn drop(&mut self) {
         if self.discard && self.guard.conn.take().is_some() {
+            self.guard.current_sync = SyncMode::from_sync_full(self.pool.options.sync_full());
             self.pool.open.store(0, Ordering::Relaxed);
         }
         self.pool.in_use.store(0, Ordering::Relaxed);
@@ -774,6 +914,7 @@ mod tests {
         pool.with_conn(|conn| -> Result<(), SqliteError> {
             assert_eq!(query_pragma_i64(conn, "foreign_keys"), 1);
             assert_eq!(query_pragma_i64(conn, "synchronous"), 2); // FULL
+            assert_eq!(query_pragma_i64(conn, "temp_store"), 2); // MEMORY
             assert_eq!(query_pragma_i64(conn, "busy_timeout"), 5000);
             assert_eq!(
                 query_pragma_i64(conn, "journal_size_limit"),
@@ -789,6 +930,7 @@ mod tests {
         rpool
             .with_conn(|conn| -> Result<(), SqliteError> {
                 assert_eq!(query_pragma_i64(conn, "query_only"), 1);
+                assert_eq!(query_pragma_i64(conn, "temp_store"), 2); // MEMORY
                 assert_eq!(query_pragma_i64(conn, "foreign_keys"), 1);
                 assert_eq!(query_pragma_i64(conn, "busy_timeout"), 5000);
                 let val: i64 = conn.query_row("SELECT id FROM t", [], |r| r.get(0))?;
@@ -803,6 +945,7 @@ mod tests {
         let ipool = ReaderPool::open_immutable(&reserved).unwrap();
         ipool
             .with_conn(|conn| -> Result<(), SqliteError> {
+                assert_eq!(query_pragma_i64(conn, "temp_store"), 2); // MEMORY
                 assert_eq!(query_pragma_i64(conn, "foreign_keys"), 1);
                 let val: i64 = conn.query_row("SELECT id FROM t", [], |r| r.get(0))?;
                 assert_eq!(val, 42);
@@ -1322,5 +1465,49 @@ mod tests {
         })
         .unwrap();
         pool.close();
+    }
+
+    #[test]
+    fn writer_take_return_sync_mode_tracking_and_discard() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("sync_track.db");
+        let pool = WriterPool::open(&path, Options::default()).unwrap();
+
+        // Checkout returns Full by default; switching to Normal and returning
+        // Normal must restore Full when a subsequent lock() caller checks out.
+        let (conn, mode) = pool.take_conn().unwrap();
+        assert_eq!(mode, SyncMode::Full);
+        assert_eq!(pool.stats().in_use, 1);
+        conn.execute_batch("PRAGMA synchronous = NORMAL;").unwrap();
+        assert_eq!(query_pragma_i64(&conn, "synchronous"), 1);
+        pool.return_conn(Some(conn), SyncMode::Normal);
+        assert_eq!(pool.stats().in_use, 0);
+        assert_eq!(pool.stats().open, 1);
+
+        // Cold lock() restores FULL automatically.
+        pool.with_conn(|conn| -> Result<(), SqliteError> {
+            assert_eq!(query_pragma_i64(conn, "synchronous"), 2);
+            Ok(())
+        })
+        .unwrap();
+
+        // Returning None discards the connection and next take_conn reopens clean.
+        let (conn2, mode2) = pool.take_conn().unwrap();
+        assert_eq!(mode2, SyncMode::Full);
+        drop(conn2);
+        pool.return_conn(None, SyncMode::Full);
+        assert_eq!(pool.stats().open, 0);
+        assert_eq!(pool.stats().in_use, 0);
+
+        let (conn3, mode3) = pool.take_conn().unwrap();
+        assert_eq!(mode3, SyncMode::Full);
+        assert_eq!(query_pragma_i64(&conn3, "synchronous"), 2);
+        assert_eq!(query_pragma_i64(&conn3, "temp_store"), 2);
+        pool.return_conn(Some(conn3), SyncMode::Full);
+        assert_eq!(pool.stats().open, 1);
+        assert_eq!(pool.stats().in_use, 0);
+
+        pool.close();
+        assert!(matches!(pool.take_conn(), Err(SqliteError::Closed)));
     }
 }

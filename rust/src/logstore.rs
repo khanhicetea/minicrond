@@ -6,15 +6,18 @@
 //! Ported from Go's `internal/logstore/` (`logstore.go`, `archive.go`, `budget.go`,
 //! `coordination.go`, `diagnostics.go`, `layout.go`, `quarantine.go`).
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
@@ -23,8 +26,7 @@ use parking_lot::{Condvar, Mutex, RawRwLock, RwLock};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio_util::sync::CancellationToken;
 use zstd::bulk::Compressor;
-use zstd::stream::raw::Operation as _;
-use zstd::stream::{raw as zraw, read as zread, zio};
+use zstd::stream::read as zread;
 use zstd::zstd_safe::{self, CParameter, DParameter};
 
 use crate::fault;
@@ -46,6 +48,18 @@ pub const CHUNK_LIMIT: usize = 1 << 20;
 pub const ENCODER_WINDOW: usize = 128 << 10;
 const ENCODER_WINDOW_LOG: u32 = 17;
 const DECODER_WINDOW_LOG_MAX: u32 = 24; // 16 MiB (matches Go WithDecoderMaxWindow(16<<20))
+
+/// Fast zstd compression level matching Go's `klauspost/compress/zstd` `SpeedFastest` (ADR-26).
+const ZSTD_FAST_LEVEL: i32 = -1;
+
+/// Maximum zstd block size for streaming writer encoders (16 KiB).
+/// Bounds per-writer `ZSTD_CCtx` workspace to ~200 KiB instead of ~750 KiB+
+/// while preserving `ENCODER_WINDOW_LOG = 17` and full RFC 8878 compatibility.
+const ENCODER_MAX_BLOCK_SIZE: i32 = 16 << 10;
+
+/// Thread-local scratch buffer sizing for streaming zstd compression output.
+const ZSTD_OUT_INIT: usize = 32 << 10;
+const ZSTD_OUT_MAX: usize = 64 << 10;
 
 /// Adaptive capture threshold: runs start in a plain chunk (raw zstd blocks,
 /// no encoder allocated) and promote to compressed chunks past this raw byte limit.
@@ -105,8 +119,15 @@ pub const QUARANTINE_DIR: &str = ".quarantine";
 /// Read chunk size for pipe pumps (16 KiB).
 pub const PIPE_READ_BUFFER: usize = 16 << 10;
 
-/// Concurrent fsync workers within a group-sync or file-move pass.
-const SEAL_SYNC_WORKERS: usize = 8;
+/// Number of lazy helper threads in `SyncPool` (caller is always worker #0,
+/// giving 8 total concurrent fsync workers matching ADR-20 `SEAL_SYNC_WORKERS`
+/// so btrfs/ext4 group-commits all 8 concurrent fsyncs per barrier wave).
+const SYNC_POOL_HELPERS: usize = 7;
+
+/// Helper threads exit after 5 s without multi-item fsync work (still >2× the
+/// 2 s group-sync cadence while active, and exiting cleanly before idle
+/// measurements begin).
+const SYNC_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Disk budget watermarks and headroom constants (ADR-10).
 const BUDGET_HIGH_PERCENT: i64 = 90;
@@ -418,8 +439,153 @@ fn put_raw_block_header(dst: &mut [u8], size: usize, last: bool) {
     dst[2] = (v >> 16) as u8;
 }
 
+/// Fast Unix epoch microseconds without `chrono::Utc::now()` Gregorian calendar conversion.
+#[inline]
+fn now_unix_us() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as i64
+}
+
+thread_local! {
+    /// Reusable per-thread output buffer for streaming zstd compression, avoiding
+    /// per-writer output buffers while bounding retained capacity to `ZSTD_OUT_MAX`.
+    static ZSTD_OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Direct RAII wrapper around `zstd_sys::ZSTD_CCtx` configured with level `-1`,
+/// `WindowLog(17)` (128 KiB), and `ZSTD_c_maxBlockSize` (`ZSTD_c_experimentalParam18`,
+/// 16 KiB).
+///
+/// Calling `ZSTD_compressStream2` directly removes `zio::Writer`'s extra
+/// internal buffering layer and allows configuring `ZSTD_c_maxBlockSize`
+/// (unconditionally supported by bundled libzstd 1.6.0) without requiring the
+/// `zstd/experimental` crate feature.
+struct StreamCCtx(NonNull<zstd_safe::zstd_sys::ZSTD_CCtx>);
+
+// SAFETY: `ZSTD_CCtx` has no thread affinity and is exclusively owned under
+// `Writer::mu` (identical Send invariant to `zstd_safe::CCtx<'static>`).
+unsafe impl Send for StreamCCtx {}
+
+impl Drop for StreamCCtx {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was created by `ZSTD_createCCtx()` and has not been freed.
+        unsafe {
+            zstd_safe::zstd_sys::ZSTD_freeCCtx(self.0.as_ptr());
+        }
+    }
+}
+
+impl StreamCCtx {
+    fn new() -> io::Result<Self> {
+        use zstd_safe::zstd_sys::{self, ZSTD_cParameter};
+        let raw = unsafe { zstd_sys::ZSTD_createCCtx() };
+        let ptr = NonNull::new(raw).ok_or_else(|| io::Error::from(ErrorKind::OutOfMemory))?;
+        let mut ctx = Self(ptr);
+        ctx.set_param(ZSTD_cParameter::ZSTD_c_compressionLevel, ZSTD_FAST_LEVEL)?;
+        ctx.set_param(
+            ZSTD_cParameter::ZSTD_c_windowLog,
+            ENCODER_WINDOW_LOG as std::ffi::c_int,
+        )?;
+        ctx.set_param(
+            ZSTD_cParameter::ZSTD_c_experimentalParam18,
+            ENCODER_MAX_BLOCK_SIZE,
+        )?;
+        Ok(ctx)
+    }
+
+    fn set_param(
+        &mut self,
+        param: zstd_safe::zstd_sys::ZSTD_cParameter,
+        val: std::ffi::c_int,
+    ) -> io::Result<()> {
+        let rc = unsafe {
+            zstd_safe::zstd_sys::ZSTD_CCtx_setParameter(self.0.as_ptr(), param, val)
+        };
+        Self::check_rc(rc).map(|_| ())
+    }
+
+    fn reset_session(&mut self) -> io::Result<()> {
+        let rc = unsafe {
+            zstd_safe::zstd_sys::ZSTD_CCtx_reset(
+                self.0.as_ptr(),
+                zstd_safe::zstd_sys::ZSTD_ResetDirective::ZSTD_reset_session_only,
+            )
+        };
+        Self::check_rc(rc).map(|_| ())
+    }
+
+    /// Streams `src` through `ZSTD_compressStream2` with `end_op` (`ZSTD_e_flush`
+    /// or `ZSTD_e_end`) and writes all compressed bytes into `file` using the
+    /// thread-local scratch buffer. Handles arbitrarily large frames cleanly.
+    fn compress_stream_to_file(
+        &mut self,
+        src: &[u8],
+        end_op: zstd_safe::zstd_sys::ZSTD_EndDirective,
+        file: &File,
+    ) -> io::Result<()> {
+        use zstd_safe::zstd_sys;
+        ZSTD_OUT.with(|cell| {
+            let mut out = cell.borrow_mut();
+            if out.len() < ZSTD_OUT_INIT {
+                out.resize(ZSTD_OUT_INIT, 0);
+            }
+            let mut in_buf = zstd_sys::ZSTD_inBuffer {
+                src: src.as_ptr() as *const std::ffi::c_void,
+                size: src.len(),
+                pos: 0,
+            };
+            let res = loop {
+                let mut out_buf = zstd_sys::ZSTD_outBuffer {
+                    dst: out.as_mut_ptr() as *mut std::ffi::c_void,
+                    size: out.len(),
+                    pos: 0,
+                };
+                let rc = unsafe {
+                    zstd_sys::ZSTD_compressStream2(
+                        self.0.as_ptr(),
+                        &mut out_buf,
+                        &mut in_buf,
+                        end_op,
+                    )
+                };
+                let remaining = match Self::check_rc(rc) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = self.reset_session();
+                        break Err(e);
+                    }
+                };
+                if out_buf.pos > 0 {
+                    if let Err(e) = (&*file).write_all(&out[..out_buf.pos]) {
+                        break Err(e);
+                    }
+                }
+                if in_buf.pos == in_buf.size && remaining == 0 {
+                    break Ok(());
+                }
+            };
+            if out.capacity() > ZSTD_OUT_MAX {
+                *out = Vec::new();
+            }
+            res
+        })
+    }
+
+    #[inline]
+    fn check_rc(rc: usize) -> io::Result<usize> {
+        if unsafe { zstd_safe::zstd_sys::ZSTD_isError(rc) } != 0 {
+            Err(io::Error::other(zstd_safe::get_error_name(rc)))
+        } else {
+            Ok(rc)
+        }
+    }
+}
+
 /// Extracts concatenated raw-block frame payloads from a complete plain chunk.
-fn plain_records(chunk: &[u8]) -> Result<Vec<u8>, &'static str> {
+/// Returns `Cow::Borrowed` without copying for single-block plain chunks.
+fn plain_records(chunk: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
     if !chunk.starts_with(&PLAIN_FRAME_HEADER) {
         return Err("not a plain log chunk");
     }
@@ -452,25 +618,24 @@ fn plain_records(chunk: &[u8]) -> Result<Vec<u8>, &'static str> {
                 return Err("data after the end of a plain log chunk");
             }
             return Ok(match out {
-                Some(v) => v,
-                None => first.unwrap_or(&[]).to_vec(),
+                Some(v) => Cow::Owned(v),
+                None => Cow::Borrowed(first.unwrap_or(&[])),
             });
         }
     }
     Err("plain log chunk without its last block")
 }
 
-/// Encodes `frames` into a single zstd-compressed chunk blob (level 1, 128 KiB window).
+/// Encodes `frames` into a single zstd-compressed chunk blob (level -1, 128 KiB window).
 fn encode_frames(frames: &[Frame]) -> io::Result<Vec<u8>> {
-    let mut raw_enc = zraw::Encoder::new(1)?;
-    raw_enc.set_parameter(CParameter::WindowLog(ENCODER_WINDOW_LOG))?;
-    let mut enc = zio::Writer::new(Vec::new(), raw_enc);
-    let mut h = [0u8; 24];
+    let raw_len: usize = frames.iter().map(|f| 24 + f.payload.len()).sum();
+    let mut raw = Vec::with_capacity(raw_len);
     for f in frames {
-        encode_frame_with_header(&mut enc, f, &mut h)?;
+        append_frame(&mut raw, f);
     }
-    enc.finish()?;
-    Ok(enc.into_inner().0)
+    let mut comp = Compressor::new(ZSTD_FAST_LEVEL)?;
+    comp.set_parameter(CParameter::WindowLog(ENCODER_WINDOW_LOG))?;
+    comp.compress(&raw)
 }
 
 /// Creates a zstd decompression context with the 16 MiB window cap.
@@ -783,6 +948,142 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     d.sync_all()
 }
 
+#[cfg(unix)]
+fn open_dir_fd(dir: &Path) -> io::Result<std::os::unix::io::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+    let c_path = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path contains NUL"))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a valid, freshly-opened directory descriptor owned exclusively here.
+    Ok(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) })
+}
+
+/// Formats `<run_id>.<number:06>.zst\0` onto a 128-byte stack buffer for
+/// zero-allocation `openat`/`unlinkat`/`fstatat` syscalls, falling back to a
+/// heap `CString` if `run_id.len() > 100`.
+#[cfg(unix)]
+fn with_chunk_cname<R>(
+    run_id: &str,
+    number: i32,
+    f: impl FnOnce(*const libc::c_char) -> R,
+) -> io::Result<R> {
+    if run_id.len() <= 100 && !run_id.as_bytes().contains(&0) {
+        let mut buf = [0u8; 128];
+        let mut cur = Cursor::new(&mut buf[..127]);
+        let _ = write!(cur, "{run_id}.{number:06}{CHUNK_SUFFIX}");
+        let len = cur.position() as usize;
+        buf[len] = 0;
+        return Ok(f(buf.as_ptr() as *const libc::c_char));
+    }
+    let s = format!("{run_id}.{number:06}{CHUNK_SUFFIX}");
+    let c = std::ffi::CString::new(s)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path contains NUL"))?;
+    Ok(f(c.as_ptr()))
+}
+
+/// Formats `<run_id><suffix>\0` onto a 128-byte stack buffer for zero-allocation
+/// `*at` syscalls, falling back to a heap `CString` when longer than 127 bytes.
+#[cfg(unix)]
+fn with_suffix_cname<R>(
+    run_id: &str,
+    suffix: &str,
+    f: impl FnOnce(*const libc::c_char) -> R,
+) -> io::Result<R> {
+    let total = run_id.len() + suffix.len();
+    if total < 128 && !run_id.as_bytes().contains(&0) && !suffix.as_bytes().contains(&0) {
+        let mut buf = [0u8; 128];
+        buf[..run_id.len()].copy_from_slice(run_id.as_bytes());
+        buf[run_id.len()..total].copy_from_slice(suffix.as_bytes());
+        buf[total] = 0;
+        return Ok(f(buf.as_ptr() as *const libc::c_char));
+    }
+    let mut s = String::with_capacity(total);
+    s.push_str(run_id);
+    s.push_str(suffix);
+    let c = std::ffi::CString::new(s)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path contains NUL"))?;
+    Ok(f(c.as_ptr()))
+}
+
+#[cfg(unix)]
+fn openat_0600(
+    dirfd: libc::c_int,
+    cname: *const libc::c_char,
+    flags: libc::c_int,
+) -> io::Result<File> {
+    use std::os::unix::io::FromRawFd;
+    let fd = unsafe { libc::openat(dirfd, cname, flags, 0o600 as libc::c_uint) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a valid, freshly-opened file descriptor owned exclusively here.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn openat_rdonly(dirfd: libc::c_int, cname: *const libc::c_char) -> io::Result<File> {
+    use std::os::unix::io::FromRawFd;
+    let fd = unsafe { libc::openat(dirfd, cname, libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a valid, freshly-opened file descriptor owned exclusively here.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn unlinkat_if_exists(dirfd: libc::c_int, cname: *const libc::c_char) -> io::Result<()> {
+    let rc = unsafe { libc::unlinkat(dirfd, cname, 0) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == ErrorKind::NotFound {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(unix)]
+fn fstatat_exists(dirfd: libc::c_int, cname: *const libc::c_char) -> io::Result<bool> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(dirfd, cname, &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == ErrorKind::NotFound {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(unix)]
+fn fsync_fd(fd: libc::c_int) -> io::Result<()> {
+    loop {
+        let rc = unsafe { libc::fsync(fd) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 /// Lists chunk files in an archive directory (`log-archive/<run>`).
 fn list_archive_chunk_files(dir: &Path) -> io::Result<Vec<ChunkFile>> {
     let entries = match fs::read_dir(dir) {
@@ -850,13 +1151,14 @@ struct RunLockGuard<'a> {
     run_id: String,
     lock: Arc<RunLock>,
     guard: Option<RawRunGuard>,
-    /// When `true`, the caller borrowed the writer's own reference so `Drop`
-    /// unlocks the lock without touching `Store::run_locks`.
+    /// When `true`, `Drop` unlocks the lock without touching `Store::run_locks`
+    /// (used when transferring ownership or batch-releasing lock references).
     own_ref: bool,
 }
 
-impl Drop for RunLockGuard<'_> {
-    fn drop(&mut self) {
+impl RunLockGuard<'_> {
+    #[inline]
+    fn unlock_raw(&mut self) {
         if let Some(guard) = self.guard.take() {
             // SAFETY: This guard token was returned by the matching lock call on `self.lock.raw`.
             unsafe {
@@ -866,6 +1168,12 @@ impl Drop for RunLockGuard<'_> {
                 }
             }
         }
+    }
+}
+
+impl Drop for RunLockGuard<'_> {
+    fn drop(&mut self) {
+        self.unlock_raw();
         if !self.own_ref {
             let mut st = self.store.mu.lock();
             if let Some(entry) = st.run_locks.get_mut(&self.run_id) {
@@ -873,6 +1181,25 @@ impl Drop for RunLockGuard<'_> {
                 if entry.refs == 0 {
                     st.run_locks.remove(&self.run_id);
                 }
+            }
+        }
+    }
+}
+
+/// Zero-allocation exclusive guard borrowing a `Writer`'s own `RunLock` reference
+/// (avoids `run_id.clone()` and `Arc::clone(&lock_ref)` on every write/pipe batch).
+struct OwnRunLockGuard<'a> {
+    lock: &'a RunLock,
+    guard: Option<<RawRwLock as RawRwLockTrait>::ExclusiveGuard>,
+}
+
+impl Drop for OwnRunLockGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            // SAFETY: This guard token was returned by the matching exclusive lock call on `self.lock.raw`.
+            unsafe {
+                self.lock.raw.unlock_exclusive(guard);
             }
         }
     }
@@ -1330,12 +1657,33 @@ fn evaluate_pressure(p: &DiskPolicy, st: &DiskStatus) -> (bool, i64) {
 // Internal Store / Archiver / Group-Sync State
 // ============================================================================
 
+/// Key for tracking unsynced sealed files without allocating/hashing `PathBuf`s
+/// for flat buffer chunks under `logs/` (ADR-24).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SealKey {
+    BufferChunk(String, i32),
+    ArchiveFile(PathBuf),
+}
+
 #[derive(Clone, Debug)]
-struct SealedChunk {
-    buf: Option<PathBuf>,
-    path: Option<PathBuf>,
-    index: Option<PathBuf>,
-    dir: Option<PathBuf>,
+enum SealedChunk {
+    /// Flat buffer chunk under `logs/`: `<run_id>.<number:06>.zst` and `<run_id>.json`.
+    Buffer { run_id: String, number: i32 },
+    /// Moved ≥64 KiB archive file under `log-archive/<run>/<number:06>.zst`.
+    ArchiveFile(PathBuf),
+    /// Directory whose entries need fsyncing (e.g. `log-archive/<run>`).
+    Dir(PathBuf),
+}
+
+enum SealedFileItem {
+    BufferChunk { run_id: String, number: i32 },
+    BufferIndex(String),
+    ArchiveFile(PathBuf),
+}
+
+enum SyncDirTarget {
+    Root,
+    Dir(PathBuf),
 }
 
 struct SealedRun {
@@ -1343,6 +1691,13 @@ struct SealedRun {
     kind: String,
     meta: ChunkMeta,
     image: Vec<u8>,
+}
+
+/// Pooled bulk compressor paired with a reusable output scratch buffer (capped
+/// at `ZSTD_OUT_MAX`) for archive-time compression of plain chunks.
+struct ArchiveCompressor {
+    comp: Compressor<'static>,
+    scratch: Vec<u8>,
 }
 
 struct ArchiverState {
@@ -1393,7 +1748,7 @@ struct StoreCore {
 struct SyncState {
     dirty: HashMap<usize, Arc<Writer>>,
     sealed: Vec<SealedChunk>,
-    unsynced_seals: HashSet<PathBuf>,
+    unsynced_seals: HashSet<SealKey>,
     deadline: Option<Instant>,
     timer_spawned: bool,
     stopped: bool,
@@ -1406,16 +1761,14 @@ struct MovedChunk {
     foreign: bool,
 }
 
-struct ShortRun<'a> {
-    id: String,
-    _lock: RunLockGuard<'a>,
-    run_chunks: RunBatch,
-}
-
 /// Hybrid live/archive zstd log store.
 pub struct Store {
     self_weak: Weak<Store>,
     root: PathBuf,
+    /// Cached `O_RDONLY | O_DIRECTORY | O_CLOEXEC` fd for `self.root` (`logs/`)
+    /// enabling zero-allocation `openat`/`unlinkat`/`fstatat`/`renameat`/`fsync`.
+    #[cfg(unix)]
+    root_fd: Option<std::os::unix::io::OwnedFd>,
     db: RwLock<Option<Arc<LogDb>>>,
     mu: Mutex<StoreCore>,
     released: Condvar,
@@ -1426,15 +1779,19 @@ pub struct Store {
     frame_sync: AtomicBool,
     sync_interval_ns: AtomicI64,
     sync_max_dirty: AtomicI64,
+    /// Lock-free mirror of `sync_mu.sealed.len()` updated under `sync_mu`.
+    deferred_seal_count: AtomicUsize,
     sync_mu: Mutex<SyncState>,
     sync_cond: Condvar,
     sync_thread: Mutex<Option<JoinHandle<()>>>,
+    sync_pool: SyncPool,
     flush_mu: Mutex<()>,
     started: SystemTime,
     sync_file_hook: RwLock<Option<SyncFileFn>>,
 
-    /// Pooled bulk compressors for archive-time compression of plain chunks (at most `ARCHIVE_WORKERS`).
-    archive_enc_pool: Mutex<Vec<Compressor<'static>>>,
+    /// Pooled bulk compressors + scratch buffers for archive-time compression of
+    /// plain chunks (at most `ARCHIVE_WORKERS`).
+    archive_enc_pool: Mutex<Vec<ArchiveCompressor>>,
     archived_from_image: AtomicI64,
 
     // Tunables (default to production constants; tests can adjust per-Store safely).
@@ -1459,10 +1816,13 @@ pub struct Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        let mut st = self.sync_mu.lock();
-        st.stopped = true;
-        st.deadline = None;
-        self.sync_cond.notify_all();
+        {
+            let mut st = self.sync_mu.lock();
+            st.stopped = true;
+            st.deadline = None;
+            self.sync_cond.notify_all();
+        }
+        self.sync_pool.shutdown();
     }
 }
 
@@ -1483,9 +1843,13 @@ impl Store {
     pub fn new(root: impl AsRef<Path>) -> Result<Arc<Self>, LogStoreError> {
         let root = root.as_ref().to_path_buf();
         create_dir_0700(&root)?;
+        #[cfg(unix)]
+        let root_fd = open_dir_fd(&root).ok();
         let store = Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
             root,
+            #[cfg(unix)]
+            root_fd,
             db: RwLock::new(None),
             mu: Mutex::new(StoreCore {
                 writers: HashMap::new(),
@@ -1502,6 +1866,7 @@ impl Store {
             frame_sync: AtomicBool::new(false),
             sync_interval_ns: AtomicI64::new(DEFAULT_SYNC_INTERVAL.as_nanos() as i64),
             sync_max_dirty: AtomicI64::new(DEFAULT_SYNC_MAX_DIRTY),
+            deferred_seal_count: AtomicUsize::new(0),
             sync_mu: Mutex::new(SyncState {
                 dirty: HashMap::new(),
                 sealed: Vec::new(),
@@ -1512,6 +1877,7 @@ impl Store {
             }),
             sync_cond: Condvar::new(),
             sync_thread: Mutex::new(None),
+            sync_pool: SyncPool::new(),
             flush_mu: Mutex::new(()),
             started: SystemTime::now(),
             sync_file_hook: RwLock::new(None),
@@ -1544,6 +1910,150 @@ impl Store {
         self.root.join(run_id)
     }
 
+    // ------------------------------------------------------------------------
+    // Cached `root_fd` Flat-Buffer File Operations (Zero-Alloc `*at` Syscalls)
+    // ------------------------------------------------------------------------
+
+    fn open_chunk_create_excl(&self, run_id: &str, number: i32) -> io::Result<File> {
+        #[cfg(unix)]
+        if let Some(ref dirfd) = self.root_fd {
+            use std::os::unix::io::AsRawFd;
+            return with_chunk_cname(run_id, number, |cname| {
+                openat_0600(
+                    dirfd.as_raw_fd(),
+                    cname,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                )
+            })?;
+        }
+        open_0600_create_excl(&chunk_path(&self.base(run_id), number))
+    }
+
+    fn open_chunk_readonly(&self, run_id: &str, number: i32) -> io::Result<File> {
+        #[cfg(unix)]
+        if let Some(ref dirfd) = self.root_fd {
+            use std::os::unix::io::AsRawFd;
+            return with_chunk_cname(run_id, number, |cname| {
+                openat_rdonly(dirfd.as_raw_fd(), cname)
+            })?;
+        }
+        File::open(chunk_path(&self.base(run_id), number))
+    }
+
+    fn open_index_readonly(&self, run_id: &str) -> io::Result<File> {
+        #[cfg(unix)]
+        if let Some(ref dirfd) = self.root_fd {
+            use std::os::unix::io::AsRawFd;
+            return with_suffix_cname(run_id, INDEX_SUFFIX, |cname| {
+                openat_rdonly(dirfd.as_raw_fd(), cname)
+            })?;
+        }
+        File::open(index_path(&self.base(run_id)))
+    }
+
+    fn open_index_create_excl(&self, run_id: &str) -> io::Result<File> {
+        #[cfg(unix)]
+        if let Some(ref dirfd) = self.root_fd {
+            use std::os::unix::io::AsRawFd;
+            return with_suffix_cname(run_id, INDEX_SUFFIX, |cname| {
+                openat_0600(
+                    dirfd.as_raw_fd(),
+                    cname,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                )
+            })?;
+        }
+        open_0600_create_excl(&index_path(&self.base(run_id)))
+    }
+
+    fn open_index_tmp_create_trunc(&self, run_id: &str) -> io::Result<File> {
+        #[cfg(unix)]
+        if let Some(ref dirfd) = self.root_fd {
+            use std::os::unix::io::AsRawFd;
+            return with_suffix_cname(run_id, TMP_SUFFIX, |cname| {
+                openat_0600(
+                    dirfd.as_raw_fd(),
+                    cname,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+                )
+            })?;
+        }
+        open_0600_create_trunc(&index_tmp_path(&self.base(run_id)))
+    }
+
+    fn rename_index_tmp(&self, run_id: &str) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(ref dirfd) = self.root_fd {
+            use std::os::unix::io::AsRawFd;
+            let raw_fd = dirfd.as_raw_fd();
+            return with_suffix_cname(run_id, TMP_SUFFIX, |tmp_c| -> io::Result<()> {
+                with_suffix_cname(run_id, INDEX_SUFFIX, |idx_c| -> io::Result<()> {
+                    let rc = unsafe { libc::renameat(raw_fd, tmp_c, raw_fd, idx_c) };
+                    if rc == 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::last_os_error())
+                    }
+                })?
+            })?;
+        }
+        let base = self.base(run_id);
+        fs::rename(index_tmp_path(&base), index_path(&base))
+    }
+
+    fn chunk_exists(&self, run_id: &str, number: i32) -> io::Result<bool> {
+        #[cfg(unix)]
+        if let Some(ref dirfd) = self.root_fd {
+            use std::os::unix::io::AsRawFd;
+            return with_chunk_cname(run_id, number, |cname| {
+                fstatat_exists(dirfd.as_raw_fd(), cname)
+            })?;
+        }
+        match fs::symlink_metadata(chunk_path(&self.base(run_id), number)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn unlink_chunk_if_exists(&self, run_id: &str, number: i32) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(ref dirfd) = self.root_fd {
+            use std::os::unix::io::AsRawFd;
+            return with_chunk_cname(run_id, number, |cname| {
+                unlinkat_if_exists(dirfd.as_raw_fd(), cname)
+            })?;
+        }
+        remove_file_if_exists(&chunk_path(&self.base(run_id), number))
+    }
+
+    fn unlink_index_if_exists(&self, run_id: &str) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(ref dirfd) = self.root_fd {
+            use std::os::unix::io::AsRawFd;
+            return with_suffix_cname(run_id, INDEX_SUFFIX, |cname| {
+                unlinkat_if_exists(dirfd.as_raw_fd(), cname)
+            })?;
+        }
+        remove_file_if_exists(&index_path(&self.base(run_id)))
+    }
+
+    fn sync_root_dir(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(ref dirfd) = self.root_fd {
+            use std::os::unix::io::AsRawFd;
+            return fsync_fd(dirfd.as_raw_fd());
+        }
+        sync_dir(&self.root)
+    }
+
+    fn remove_short_buffer(&self, run_id: &str, r: &RunBatch) -> io::Result<()> {
+        for c in &r.chunks {
+            self.unlink_chunk_if_exists(run_id, c.number)?;
+        }
+        self.unlink_index_if_exists(run_id)
+    }
+
     fn arc_self(&self) -> Arc<Self> {
         self.self_weak
             .upgrade()
@@ -1562,6 +2072,11 @@ impl Store {
     /// Selects strict per-frame fsync (`true`) vs batched group sync (`false`).
     pub fn set_frame_sync(&self, enabled: bool) {
         self.frame_sync.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Reports whether strict per-frame fsync durability is active.
+    pub fn is_frame_sync(&self) -> bool {
+        self.frame_sync.load(Ordering::Relaxed)
     }
 
     /// Configures batch-durability window. Non-positive values select defaults.
@@ -1698,16 +2213,55 @@ impl Store {
         Ok(())
     }
 
+    fn drop_run_locks(&self, mut locks: Vec<RunLockGuard<'_>>) {
+        if locks.is_empty() {
+            return;
+        }
+        // Unlock all raw rwlocks before touching `Store::mu`.
+        for l in &mut locks {
+            l.unlock_raw();
+        }
+        let mut st = self.mu.lock();
+        for l in &mut locks {
+            if !l.own_ref {
+                if let Some(entry) = st.run_locks.get_mut(&l.run_id) {
+                    entry.refs = entry.refs.saturating_sub(1);
+                    if entry.refs == 0 {
+                        st.run_locks.remove(&l.run_id);
+                    }
+                }
+                l.own_ref = true;
+            }
+        }
+    }
+
     fn release(&self, run_id: &str) {
-        let again = {
-            let mut st = self.mu.lock();
-            st.owners.remove(run_id);
-            let again = st.deferred.remove(run_id);
-            self.released.notify_all();
-            again
-        };
-        if again {
-            self.enqueue(run_id);
+        let mut st = self.mu.lock();
+        st.owners.remove(run_id);
+        let again = !st.deferred.is_empty() && st.deferred.remove(run_id);
+        self.released.notify_all();
+        if again && st.archiver.running {
+            self.enqueue_locked(&mut st.archiver, run_id);
+        }
+    }
+
+    fn release_many(&self, run_ids: &[String]) {
+        if run_ids.is_empty() {
+            return;
+        }
+        let mut st = self.mu.lock();
+        let mut reenqueue: Vec<&str> = Vec::new();
+        for id in run_ids {
+            st.owners.remove(id);
+            if !st.deferred.is_empty() && st.deferred.remove(id) {
+                reenqueue.push(id.as_str());
+            }
+        }
+        self.released.notify_all();
+        if !reenqueue.is_empty() && st.archiver.running {
+            for id in reenqueue {
+                self.enqueue_locked(&mut st.archiver, id);
+            }
         }
     }
 
@@ -1856,18 +2410,21 @@ impl Store {
         if !valid_run_id(run_id) {
             return Err(LogStoreError::InvalidRunId(run_id.to_string()));
         }
-        let lock = self.lock_run(run_id, true);
+        let mut lock = self.lock_run(run_id, true);
         let lock_arc = Arc::clone(&lock.lock);
-        let writer = Arc::new(Writer::new_inner(
-            self.arc_self(),
-            run_id,
-            job,
-            kind,
-            self.base(run_id),
-            opt,
-            self.frame_sync.load(Ordering::Relaxed),
-            Arc::clone(&lock_arc),
-        ));
+        let writer = Arc::new_cyclic(|weak| {
+            Writer::new_inner(
+                weak.clone(),
+                self.arc_self(),
+                run_id,
+                job,
+                kind,
+                self.base(run_id),
+                opt,
+                self.frame_sync.load(Ordering::Relaxed),
+                lock_arc,
+            )
+        });
         {
             let mut inner = writer.mu.lock();
             writer.rotate_locked(&mut inner)?;
@@ -1875,10 +2432,10 @@ impl Store {
         {
             let mut st = self.mu.lock();
             st.writers.insert(run_id.to_string(), Arc::clone(&writer));
-            if let Some(entry) = st.run_locks.get_mut(run_id) {
-                entry.refs += 1; // writer's own reference, released by Writer::close
-            }
         }
+        // Transfer `lock`'s `run_locks` reference directly to `writer` (released
+        // on close), avoiding a redundant refs += 1 followed by refs -= 1.
+        lock.own_ref = true;
         drop(lock);
         Ok(writer)
     }
@@ -1892,18 +2449,21 @@ impl Store {
         opt: WriterOptions,
         cause: impl Into<String>,
     ) -> Arc<Writer> {
-        let lock = self.lock_run(run_id, true);
+        let mut lock = self.lock_run(run_id, true);
         let lock_arc = Arc::clone(&lock.lock);
-        let writer = Arc::new(Writer::new_inner(
-            self.arc_self(),
-            run_id,
-            job,
-            kind,
-            self.base(run_id),
-            opt,
-            self.frame_sync.load(Ordering::Relaxed),
-            Arc::clone(&lock_arc),
-        ));
+        let writer = Arc::new_cyclic(|weak| {
+            Writer::new_inner(
+                weak.clone(),
+                self.arc_self(),
+                run_id,
+                job,
+                kind,
+                self.base(run_id),
+                opt,
+                self.frame_sync.load(Ordering::Relaxed),
+                lock_arc,
+            )
+        });
         {
             let mut inner = writer.mu.lock();
             writer.enter_degraded_locked(&mut inner, cause.into());
@@ -1911,10 +2471,8 @@ impl Store {
         {
             let mut st = self.mu.lock();
             st.writers.insert(run_id.to_string(), Arc::clone(&writer));
-            if let Some(entry) = st.run_locks.get_mut(run_id) {
-                entry.refs += 1;
-            }
         }
+        lock.own_ref = true;
         drop(lock);
         writer
     }
@@ -1933,25 +2491,47 @@ impl Store {
         let Some(w) = self.active(run_id) else {
             return Ok(());
         };
-        let err = w.close();
-        let sealed = if err.is_ok() { w.sealed_plain() } else { None };
-        {
-            let mut st = self.sync_mu.lock();
-            st.dirty.remove(&writer_key(&w));
-        }
-        {
-            let _lock = self.lock_run(run_id, true);
-            let mut st = self.mu.lock();
-            st.writers.remove(run_id);
-        }
+        let (err, enqueued, has_db) = {
+            // Borrow the writer's own `RunLock` directly instead of acquiring a
+            // fresh `RunLockGuard` (which previously allocated and freed a brand
+            // new `Arc<RunLock>` right after `w.close()` dropped the original).
+            let _lock = w.lock_run_timed();
+            let (err, sealed, release_ref) = w.close_inner(true);
+            // On the common batched path, `finish_chunk_locked` already cleared
+            // `dirty` inside the same `sync_mu` acquisition as `defer_seal_buffer`.
+            if w.dirty_registered.load(Ordering::Acquire) {
+                let mut st = self.sync_mu.lock();
+                if st.dirty.remove(&writer_key(&w)).is_some() {
+                    w.dirty_registered.store(false, Ordering::Release);
+                }
+            }
+            let has_db = err.is_ok() && self.get_db().is_some();
+            let mut enqueued = false;
+            {
+                let mut st = self.mu.lock();
+                if st.writers.get(run_id).is_some_and(|cur| Arc::ptr_eq(cur, &w)) {
+                    st.writers.remove(run_id);
+                }
+                if release_ref {
+                    if let Some(entry) = st.run_locks.get_mut(run_id) {
+                        entry.refs = entry.refs.saturating_sub(1);
+                        if entry.refs == 0 {
+                            st.run_locks.remove(run_id);
+                        }
+                    }
+                }
+                if has_db && async_archive && st.archiver.running {
+                    self.enqueue_sealed_locked(&mut st.archiver, run_id, sealed);
+                    enqueued = true;
+                }
+            }
+            (err, enqueued, has_db)
+        };
         self.signal_pressure();
         if let Err(e) = err {
             return Err(e);
         }
-        if self.get_db().is_none() {
-            return Ok(());
-        }
-        if async_archive && self.enqueue_sealed(run_id, sealed) {
+        if !has_db || enqueued {
             return Ok(());
         }
         self.claim_wait(run_id, None)?;
@@ -1975,7 +2555,8 @@ impl Store {
         if st.stopped {
             return;
         }
-        if st.deadline.is_none() {
+        let armed_now = st.deadline.is_none();
+        if armed_now {
             st.deadline = Some(Instant::now() + self.sync_interval());
         }
         if !st.timer_spawned {
@@ -1990,65 +2571,91 @@ impl Store {
                 st.timer_spawned = false;
             }
         }
-        self.sync_cond.notify_all();
+        // Only wake the sleeping timer thread when transitioning from disarmed
+        // to armed; waking it while a deadline is already pending causes a
+        // spurious futex wakeup on every write/seal.
+        if armed_now {
+            self.sync_cond.notify_one();
+        }
     }
 
     fn mark_dirty(&self, w: Arc<Writer>) {
         let mut st = self.sync_mu.lock();
-        st.dirty.insert(writer_key(&w), w);
-        self.ensure_sync_timer_locked(&mut st);
+        if !w.dirty_registered.load(Ordering::Relaxed) {
+            w.dirty_registered.store(true, Ordering::Release);
+            st.dirty.insert(writer_key(&w), w);
+            self.ensure_sync_timer_locked(&mut st);
+        }
     }
 
     fn defer_seal_room(&self) -> bool {
-        self.sync_mu.lock().sealed.len() < MAX_DEFERRED_SEALS
+        self.deferred_seal_count.load(Ordering::Relaxed) < MAX_DEFERRED_SEALS
     }
 
-    fn defer_seal(&self, base: &Path, number: i32) {
+    fn defer_seal_buffer(
+        &self,
+        run_id: &str,
+        number: i32,
+        clear_dirty: Option<(usize, &AtomicBool)>,
+    ) {
         let mut st = self.sync_mu.lock();
+        if let Some((wkey, dirty_flag)) = clear_dirty {
+            if dirty_flag.load(Ordering::Relaxed) {
+                st.dirty.remove(&wkey);
+                dirty_flag.store(false, Ordering::Release);
+            }
+        }
         self.defer_seal_locked(
             &mut st,
-            SealedChunk {
-                buf: Some(base.to_path_buf()),
-                path: Some(chunk_path(base, number)),
-                index: Some(index_path(base)),
-                dir: None,
+            SealedChunk::Buffer {
+                run_id: run_id.to_string(),
+                number,
             },
         );
     }
 
     fn defer_seal_locked(&self, st: &mut SyncState, c: SealedChunk) {
-        if let Some(ref p) = c.path {
-            st.unsynced_seals.insert(p.clone());
+        match &c {
+            SealedChunk::Buffer { run_id, number } => {
+                st.unsynced_seals
+                    .insert(SealKey::BufferChunk(run_id.clone(), *number));
+            }
+            SealedChunk::ArchiveFile(p) => {
+                st.unsynced_seals.insert(SealKey::ArchiveFile(p.clone()));
+            }
+            SealedChunk::Dir(_) => {}
         }
         st.sealed.push(c);
+        self.deferred_seal_count
+            .store(st.sealed.len(), Ordering::Relaxed);
         self.ensure_sync_timer_locked(st);
     }
 
-    fn drop_seals(&self, bufs: &HashSet<PathBuf>) {
-        if bufs.is_empty() {
+    fn drop_seals(&self, run_ids: &HashSet<&str>) {
+        if run_ids.is_empty() {
             return;
         }
         let mut st = self.sync_mu.lock();
         let old = std::mem::take(&mut st.sealed);
         for c in old {
-            if let Some(ref b) = c.buf {
-                if bufs.contains(b) {
-                    if let Some(ref p) = c.path {
-                        st.unsynced_seals.remove(p);
-                    }
-                    continue;
+            match c {
+                SealedChunk::Buffer { run_id, number } if run_ids.contains(run_id.as_str()) => {
+                    st.unsynced_seals
+                        .remove(&SealKey::BufferChunk(run_id, number));
                 }
+                other => st.sealed.push(other),
             }
-            st.sealed.push(c);
         }
+        self.deferred_seal_count
+            .store(st.sealed.len(), Ordering::Relaxed);
     }
 
     fn timer_flush(&self) {
         let Some(_guard) = self.flush_mu.try_lock() else {
             let mut st = self.sync_mu.lock();
-            if !st.stopped {
+            if !st.stopped && st.deadline.is_none() {
                 st.deadline = Some(Instant::now() + self.sync_interval());
-                self.sync_cond.notify_all();
+                self.sync_cond.notify_one();
             }
             return;
         };
@@ -2068,83 +2675,118 @@ impl Store {
         let (batch, sealed) = {
             let mut st = self.sync_mu.lock();
             st.deadline = None;
-            let batch: Vec<Arc<Writer>> = st.dirty.drain().map(|(_, w)| w).collect();
+            let batch: Vec<Arc<Writer>> = st
+                .dirty
+                .drain()
+                .map(|(_, w)| {
+                    w.dirty_registered.store(false, Ordering::Release);
+                    w
+                })
+                .collect();
             let sealed = std::mem::take(&mut st.sealed);
+            self.deferred_seal_count.store(0, Ordering::Relaxed);
             (batch, sealed)
         };
-        parallel_do(&batch, |w| {
-            let _ = w.sync();
-        });
+        if !batch.is_empty() {
+            let _ = self.sync_pool.run(SyncWork::Writers { items: batch });
+        }
         self.sync_sealed(sealed);
+    }
+
+    fn open_sealed_file(&self, item: &SealedFileItem) -> io::Result<File> {
+        match item {
+            SealedFileItem::BufferChunk { run_id, number } => {
+                self.open_chunk_readonly(run_id, *number)
+            }
+            SealedFileItem::BufferIndex(run_id) => self.open_index_readonly(run_id),
+            SealedFileItem::ArchiveFile(path) => File::open(path),
+        }
+    }
+
+    fn record_seal_sync_fail(&self, first_err: &Mutex<Option<String>>, err: io::Error) {
+        self.sync_failures.fetch_add(1, Ordering::Relaxed);
+        let mut guard = first_err.lock();
+        if guard.is_none() {
+            *guard = Some(err.to_string());
+        }
     }
 
     fn sync_sealed(&self, sealed: Vec<SealedChunk>) {
         if sealed.is_empty() {
             return;
         }
-        let first_err: Mutex<Option<String>> = Mutex::new(None);
-        let record_fail = |err: io::Error| {
-            self.sync_failures.fetch_add(1, Ordering::Relaxed);
-            let mut guard = first_err.lock();
-            if guard.is_none() {
-                *guard = Some(err.to_string());
-            }
-        };
+        let mut files: Vec<SealedFileItem> = Vec::with_capacity(sealed.len() * 2);
+        let mut seen_idx: HashSet<String> = HashSet::new();
+        let mut extra_dirs: HashSet<PathBuf> = HashSet::new();
 
-        let mut files: Vec<PathBuf> = Vec::with_capacity(sealed.len() * 2);
-        let mut seen_idx: HashSet<PathBuf> = HashSet::new();
-        let dirs: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
-        {
-            let mut d = dirs.lock();
-            for c in &sealed {
-                if let Some(ref dir) = c.dir {
-                    d.insert(dir.clone());
-                }
-                if let Some(ref path) = c.path {
-                    files.push(path.clone());
-                }
-                if let Some(ref idx) = c.index {
-                    if seen_idx.insert(idx.clone()) {
-                        files.push(idx.clone());
+        for c in sealed {
+            match c {
+                SealedChunk::Buffer { run_id, number } => {
+                    if seen_idx.insert(run_id.clone()) {
+                        files.push(SealedFileItem::BufferIndex(run_id.clone()));
                     }
+                    files.push(SealedFileItem::BufferChunk { run_id, number });
+                }
+                SealedChunk::ArchiveFile(path) => {
+                    files.push(SealedFileItem::ArchiveFile(path));
+                }
+                SealedChunk::Dir(dir) => {
+                    extra_dirs.insert(dir);
                 }
             }
         }
 
-        parallel_do(&files, |path| {
-            let ok = match File::open(path) {
-                Ok(f) => {
-                    if let Err(err) = self.fsync_file(&f) {
-                        record_fail(err);
-                        false
-                    } else {
-                        true
-                    }
+        let mut first_err: Option<String> = None;
+        let mut root_dirty = false;
+
+        if !files.is_empty() {
+            let job = self.sync_pool.run(SyncWork::SealedFiles {
+                store: self.arc_self(),
+                items: files,
+                root_dirty: AtomicBool::new(false),
+                extra_dirs: Mutex::new(HashSet::new()),
+                first_err: Mutex::new(None),
+            });
+            if let SyncWork::SealedFiles {
+                root_dirty: rd,
+                extra_dirs: ed,
+                first_err: fe,
+                ..
+            } = &job.work
+            {
+                root_dirty = rd.load(Ordering::Relaxed);
+                for d in ed.lock().drain() {
+                    extra_dirs.insert(d);
                 }
-                Err(err) if err.kind() == ErrorKind::NotFound => false,
-                Err(err) => {
-                    record_fail(err);
-                    false
-                }
-            };
-            self.sync_mu.lock().unsynced_seals.remove(path);
-            if ok {
-                if let Some(parent) = path.parent() {
-                    dirs.lock().insert(parent.to_path_buf());
+                if first_err.is_none() {
+                    first_err = fe.lock().take();
                 }
             }
-        });
+        }
 
-        let dir_list: Vec<PathBuf> = dirs.into_inner().into_iter().collect();
-        parallel_do(&dir_list, |dir| {
-            if let Err(err) = sync_dir(dir) {
-                if err.kind() != ErrorKind::NotFound {
-                    record_fail(err);
+        let mut dir_list: Vec<SyncDirTarget> =
+            Vec::with_capacity(extra_dirs.len() + usize::from(root_dirty));
+        if root_dirty {
+            dir_list.push(SyncDirTarget::Root);
+        }
+        for d in extra_dirs {
+            dir_list.push(SyncDirTarget::Dir(d));
+        }
+
+        if !dir_list.is_empty() {
+            let job = self.sync_pool.run(SyncWork::Dirs {
+                store: self.arc_self(),
+                items: dir_list,
+                first_err: Mutex::new(None),
+            });
+            if let SyncWork::Dirs { first_err: fe, .. } = &job.work {
+                if first_err.is_none() {
+                    first_err = fe.lock().take();
                 }
             }
-        });
+        }
 
-        if let Some(err) = first_err.into_inner() {
+        if let Some(err) = first_err {
             crate::log_error!(
                 "log fsync of sealed chunks failed; recent output may not be durable",
                 "error" => err
@@ -2162,6 +2804,7 @@ impl Store {
         if let Some(handle) = self.sync_thread.lock().take() {
             let _ = handle.join();
         }
+        self.sync_pool.shutdown();
     }
 
     // ------------------------------------------------------------------------
@@ -2310,62 +2953,55 @@ impl Store {
         }
     }
 
-    fn enqueue_sealed(&self, run_id: &str, r: Option<SealedRun>) -> bool {
-        let mut st = self.mu.lock();
-        if !st.archiver.running {
-            return false;
-        }
-        let queued = self.enqueue_locked(&mut st.archiver, run_id);
+    fn enqueue_sealed_locked(
+        &self,
+        a: &mut ArchiverState,
+        run_id: &str,
+        r: Option<SealedRun>,
+    ) {
+        let queued = self.enqueue_locked(a, run_id);
         if queued {
             if let Some(run) = r {
                 let img_len = run.image.len() as i64;
-                if !st.archiver.sealed.contains_key(run_id)
-                    && st.archiver.sealed_bytes + img_len <= MAX_SEALED_IMAGES
+                if !a.sealed.contains_key(run_id)
+                    && a.sealed_bytes + img_len <= MAX_SEALED_IMAGES
                 {
-                    st.archiver.sealed_bytes += img_len;
-                    st.archiver.sealed.insert(run_id.to_string(), run);
+                    a.sealed_bytes += img_len;
+                    a.sealed.insert(run_id.to_string(), run);
                 }
             }
         }
-        true
-    }
-
-    fn take_sealed(&self, run_id: &str) -> Option<SealedRun> {
-        let mut st = self.mu.lock();
-        let r = st.archiver.sealed.remove(run_id)?;
-        st.archiver.sealed_bytes -= r.image.len() as i64;
-        Some(r)
-    }
-
-    fn has_sealed(&self, run_id: &str) -> bool {
-        self.mu.lock().archiver.sealed.contains_key(run_id)
-    }
-
-    fn enqueue(&self, run_id: &str) -> bool {
-        let mut st = self.mu.lock();
-        if !st.archiver.running {
-            return false;
-        }
-        self.enqueue_locked(&mut st.archiver, run_id);
-        true
     }
 
     fn enqueue_locked(&self, a: &mut ArchiverState, run_id: &str) -> bool {
+        let prev_len = a.queue.len();
         let mut queued = true;
+        let mut overflow_triggered = false;
         if !a.queued.contains(run_id) {
             if a.queue.len() >= self.max_archive_queue() {
                 a.overflow = true;
                 a.overflow_total += 1;
+                overflow_triggered = true;
                 queued = false;
             } else {
-                if a.queue.is_empty() {
+                if prev_len == 0 {
                     a.oldest = Instant::now();
                 }
                 a.queued.insert(run_id.to_string());
                 a.queue.push_back(run_id.to_string());
             }
         }
-        self.archiver_cond.notify_one();
+        // Only wake an archiver worker when transitioning empty -> non-empty,
+        // reaching a full multi-run batch, flushing on group sync, handling
+        // overflow, or operating in frame_sync mode (0 linger).
+        if prev_len == 0
+            || a.queue.len() >= ARCHIVE_RUN_BATCH
+            || a.flush
+            || overflow_triggered
+            || self.frame_sync.load(Ordering::Relaxed)
+        {
+            self.archiver_cond.notify_one();
+        }
         queued
     }
 
@@ -2465,7 +3101,7 @@ impl Store {
     }
 
     fn archive_sealed_batch(&self, cancel: &CancellationToken, ids: &[String]) {
-        let owned = {
+        let (owned, single_has_sealed) = {
             let mut st = self.mu.lock();
             let mut owned = Vec::with_capacity(ids.len());
             for id in ids {
@@ -2476,9 +3112,11 @@ impl Store {
                 st.owners.insert(id.clone());
                 owned.push(id.clone());
             }
-            owned
+            let single_has_sealed =
+                owned.len() == 1 && st.archiver.sealed.contains_key(&owned[0]);
+            (owned, single_has_sealed)
         };
-        let rest = if owned.len() > 1 || (owned.len() == 1 && self.has_sealed(&owned[0])) {
+        let rest = if owned.len() > 1 || single_has_sealed {
             self.archive_short_runs(cancel, &owned)
         } else {
             owned.clone()
@@ -2494,9 +3132,7 @@ impl Store {
                 );
             }
         }
-        for id in &owned {
-            self.release(id);
-        }
+        self.release_many(&owned);
     }
 
     fn archive_short_runs(&self, cancel: &CancellationToken, ids: &[String]) -> Vec<String> {
@@ -2508,7 +3144,10 @@ impl Store {
         };
 
         let mut rest: Vec<String> = Vec::new();
-        let mut batch: Vec<ShortRun<'_>> = Vec::new();
+        // Keep locks and `RunBatch`es in parallel vecs so `db.put_runs_at(&runs, ...)`
+        // borrows `&runs` directly without deep-cloning 32 `RunBatch` blobs.
+        let mut locks: Vec<RunLockGuard<'_>> = Vec::with_capacity(ids.len());
+        let mut runs: Vec<RunBatch> = Vec::with_capacity(ids.len());
         let mut results: Vec<(String, Option<LogStoreError>)> = Vec::new();
 
         {
@@ -2516,21 +3155,28 @@ impl Store {
             let mut chunks = 0usize;
             for id in ids {
                 let lock = self.lock_run(id, true);
-                let sealed = self.take_sealed(id);
-                if self.active(id).is_some() {
+                let (is_active, sealed) = {
+                    let mut st = self.mu.lock();
+                    let is_active = st.writers.contains_key(id);
+                    let sealed = st.archiver.sealed.remove(id).map(|r| {
+                        st.archiver.sealed_bytes -= r.image.len() as i64;
+                        r
+                    });
+                    (is_active, sealed)
+                };
+                if is_active {
                     drop(lock);
                     continue;
                 }
-                let base = self.base(id);
                 let loaded = sealed
-                    .and_then(|s| self.sealed_short_run(&base, s))
-                    .or_else(|| self.load_short_run(&base));
+                    .and_then(|s| self.sealed_short_run(id, s))
+                    .or_else(|| self.load_short_run(&self.base(id)));
                 let Some((mut r, size)) = loaded else {
                     drop(lock);
                     rest.push(id.clone());
                     continue;
                 };
-                if !batch.is_empty()
+                if !runs.is_empty()
                     && (bytes + size > ARCHIVE_BATCH_BYTES
                         || chunks + r.chunks.len() > ARCHIVE_BATCH_CHUNKS)
                 {
@@ -2541,45 +3187,43 @@ impl Store {
                 r.run_id = id.clone();
                 bytes += size;
                 chunks += r.chunks.len();
-                batch.push(ShortRun {
-                    id: id.clone(),
-                    _lock: lock,
-                    run_chunks: r,
-                });
+                locks.push(lock);
+                runs.push(r);
             }
 
-            if !batch.is_empty() {
-                let runs: Vec<RunBatch> = batch.iter().map(|r| r.run_chunks.clone()).collect();
+            if !runs.is_empty() {
                 match db.put_runs_at(Utc::now(), &runs, Some(cancel)) {
                     Err(err) => {
                         let msg = err.to_string();
                         if !cancel.is_cancelled() {
                             crate::log_error!(
                                 "log archival failed; the orphan sweep will retry",
-                                "runs" => batch.len(),
+                                "runs" => runs.len(),
                                 "error" => msg
                             );
                         }
-                        for r in &batch {
-                            results.push((r.id.clone(), Some(LogStoreError::ArchiveDb(msg.clone()))));
+                        for r in &runs {
+                            results.push((
+                                r.run_id.clone(),
+                                Some(LogStoreError::ArchiveDb(msg.clone())),
+                            ));
                         }
                     }
                     Ok(()) => {
-                        let mut removed: HashSet<PathBuf> = HashSet::with_capacity(batch.len());
-                        for r in &batch {
-                            let base = self.base(&r.id);
-                            match remove_short_buffer(&base, &r.run_chunks) {
+                        let mut removed: HashSet<&str> = HashSet::with_capacity(runs.len());
+                        for r in &runs {
+                            match self.remove_short_buffer(&r.run_id, r) {
                                 Ok(()) => {
-                                    removed.insert(base);
-                                    results.push((r.id.clone(), None));
+                                    removed.insert(r.run_id.as_str());
+                                    results.push((r.run_id.clone(), None));
                                 }
                                 Err(err) => {
                                     crate::log_error!(
                                         "removing an archived log buffer failed; the orphan sweep will retry",
-                                        "run" => r.id,
+                                        "run" => r.run_id,
                                         "error" => err
                                     );
-                                    results.push((r.id.clone(), Some(LogStoreError::Io(err))));
+                                    results.push((r.run_id.clone(), Some(LogStoreError::Io(err))));
                                 }
                             }
                         }
@@ -2587,20 +3231,48 @@ impl Store {
                     }
                 }
             }
-            // Release all run locks before calling `record_orphan_result` (which
-            // may quarantine a buffer and acquire the run lock itself).
-            drop(batch);
+            // Release all run locks in one batched `Store::mu` acquisition before
+            // orphan-failure handling (which may quarantine and acquire a run lock).
+            self.drop_run_locks(locks);
         }
 
-        for (id, err) in results {
-            self.record_orphan_result(&id, err.as_ref());
+        // Batch orphan-failure updates under a single `Store::mu` lock.
+        let mut to_quarantine: Vec<(String, String)> = Vec::new();
+        if !results.is_empty() {
+            let mut st = self.mu.lock();
+            for (id, err) in &results {
+                match err {
+                    Some(e) if e.is_canceled() => {}
+                    None => {
+                        if !st.orphan_failures.is_empty() {
+                            st.orphan_failures.remove(id);
+                        }
+                    }
+                    Some(e) if e.is_archive_db() || e.is_chunk_quarantined() => {
+                        if !st.orphan_failures.is_empty() {
+                            st.orphan_failures.remove(id);
+                        }
+                    }
+                    Some(e) => {
+                        let count = st.orphan_failures.entry(id.clone()).or_insert(0);
+                        *count += 1;
+                        if *count >= ORPHAN_QUARANTINE_AFTER {
+                            st.orphan_failures.remove(id);
+                            to_quarantine.push((id.clone(), e.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        for (id, cause_str) in to_quarantine {
+            self.quarantine_run(&id, &cause_str);
         }
         rest
     }
 
-    fn sealed_short_run(&self, base: &Path, sealed: SealedRun) -> Option<(RunBatch, i64)> {
+    fn sealed_short_run(&self, run_id: &str, sealed: SealedRun) -> Option<(RunBatch, i64)> {
         let m = sealed.meta;
-        if fs::symlink_metadata(chunk_path(base, m.number)).is_err() {
+        if !self.chunk_exists(run_id, m.number).unwrap_or(false) {
             return None;
         }
         let blob = self.archive_blob(&m, sealed.image);
@@ -2668,7 +3340,9 @@ impl Store {
     }
 
     /// Compresses a plain chunk once at archive time using the shared bulk
-    /// compressor pool, storing compressed bytes only when smaller than the plain frame.
+    /// compressor pool (`-1` fast level + reusable scratch buffer capped at
+    /// `ZSTD_OUT_MAX`), storing compressed bytes only when smaller than the
+    /// plain frame.
     fn archive_blob(&self, m: &ChunkMeta, blob: Vec<u8>) -> Vec<u8> {
         if !m.plain {
             return blob;
@@ -2679,38 +3353,59 @@ impl Store {
         if records.is_empty() {
             return blob;
         }
-        let mut comp = match self.archive_enc_pool.lock().pop() {
-            Some(c) => c,
-            None => match Compressor::new(1) {
-                Ok(mut c) => {
-                    let _ = c.set_parameter(CParameter::WindowLog(ENCODER_WINDOW_LOG));
-                    c
+        let mut entry = match self.archive_enc_pool.lock().pop() {
+            Some(e) => e,
+            None => match Compressor::new(ZSTD_FAST_LEVEL) {
+                Ok(mut comp) => {
+                    let _ = comp.set_parameter(CParameter::WindowLog(ENCODER_WINDOW_LOG));
+                    ArchiveCompressor {
+                        comp,
+                        scratch: Vec::new(),
+                    }
                 }
                 Err(_) => return blob,
             },
         };
-        let compressed = comp.compress(&records);
+        let bound = zstd_safe::compress_bound(records.len());
+        entry.scratch.clear();
+        if entry.scratch.capacity() < bound {
+            entry.scratch.reserve(bound);
+        }
+        let out = match entry.comp.compress_to_buffer(&records, &mut entry.scratch) {
+            Ok(n) if n < blob.len() => entry.scratch[..n].to_vec(),
+            _ => blob,
+        };
+        entry.scratch.clear();
+        if entry.scratch.capacity() > ZSTD_OUT_MAX {
+            entry.scratch = Vec::new();
+        }
         {
             let mut pool = self.archive_enc_pool.lock();
             if pool.len() < ARCHIVE_WORKERS {
-                pool.push(comp);
+                pool.push(entry);
             }
         }
-        match compressed {
-            Ok(out) if out.len() < blob.len() => out,
-            _ => blob,
-        }
+        out
     }
 
     // ------------------------------------------------------------------------
     // File Chunks (ADR-20) & Archive Worker Transfers (archive.go)
     // ------------------------------------------------------------------------
 
-    fn classify_moves(&self, moves: &mut [MovedChunk]) -> io::Result<()> {
+    fn classify_moves(&self, run_id: &str, moves: &mut [MovedChunk]) -> io::Result<()> {
+        {
+            let st = self.sync_mu.lock();
+            for m in moves.iter_mut() {
+                if st
+                    .unsynced_seals
+                    .contains(&SealKey::BufferChunk(run_id.to_string(), m.number))
+                {
+                    m.queued = true;
+                }
+            }
+        }
         for m in moves.iter_mut() {
-            let queued = self.sync_mu.lock().unsynced_seals.contains(&m.src);
-            if queued {
-                m.queued = true;
+            if m.queued {
                 continue;
             }
             let info = fs::metadata(&m.src)?;
@@ -2722,28 +3417,28 @@ impl Store {
         Ok(())
     }
 
-    fn sync_moves(&self, moves: &mut [MovedChunk]) -> io::Result<()> {
+    fn sync_moves(&self, run_id: &str, moves: &mut [MovedChunk]) -> io::Result<()> {
         if moves.is_empty() {
             return Ok(());
         }
-        self.classify_moves(moves)?;
+        self.classify_moves(run_id, moves)?;
         let foreign_paths: Vec<PathBuf> = moves
             .iter()
             .filter(|m| m.foreign)
             .map(|m| m.src.clone())
             .collect();
-        let err_slot: Mutex<Option<io::Error>> = Mutex::new(None);
-        parallel_do(&foreign_paths, |path| {
-            let res = File::open(path).and_then(|f| self.fsync_file(&f));
-            if let Err(e) = res {
-                let mut g = err_slot.lock();
-                if g.is_none() {
-                    *g = Some(e);
-                }
-            }
+        if foreign_paths.is_empty() {
+            return Ok(());
+        }
+        let job = self.sync_pool.run(SyncWork::ForeignMoves {
+            store: self.arc_self(),
+            items: foreign_paths,
+            first_err: Mutex::new(None),
         });
-        if let Some(e) = err_slot.into_inner() {
-            return Err(e);
+        if let SyncWork::ForeignMoves { first_err, .. } = &job.work {
+            if let Some(e) = first_err.lock().take() {
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -2755,16 +3450,9 @@ impl Store {
         }
         let mut st = self.sync_mu.lock();
         fs::rename(&m.src, &dest)?;
-        st.unsynced_seals.remove(&m.src);
-        self.defer_seal_locked(
-            &mut st,
-            SealedChunk {
-                buf: None,
-                path: Some(dest),
-                index: None,
-                dir: None,
-            },
-        );
+        st.unsynced_seals
+            .remove(&SealKey::BufferChunk(run_id.to_string(), m.number));
+        self.defer_seal_locked(&mut st, SealedChunk::ArchiveFile(dest));
         Ok(())
     }
 
@@ -2791,15 +3479,7 @@ impl Store {
             }
             if !foreign {
                 let mut st = self.sync_mu.lock();
-                self.defer_seal_locked(
-                    &mut st,
-                    SealedChunk {
-                        buf: None,
-                        path: None,
-                        index: None,
-                        dir: Some(dir.clone()),
-                    },
-                );
+                self.defer_seal_locked(&mut st, SealedChunk::Dir(dir.clone()));
                 Ok(())
             } else {
                 sync_dir(&dir)
@@ -2924,14 +3604,14 @@ impl Store {
         if pending.is_empty() {
             return Ok(false);
         }
-        self.sync_moves(&mut moves)?;
+        self.sync_moves(&w.run_id, &mut moves)?;
         let at = Utc::now();
         db.put_chunks_at(&w.run_id, &w.job, &w.kind, at, &pending, cancel)?;
         self.place_files(&db, cancel, &w.run_id, &w.job, &w.kind, at, &pending, &moves)?;
         let mut removed = 0usize;
         let mut remove_err: Option<io::Error> = None;
         for c in &pending {
-            if let Err(err) = remove_file_if_exists(&chunk_path(&w.base, c.number)) {
+            if let Err(err) = self.unlink_chunk_if_exists(&w.run_id, c.number) {
                 remove_err = Some(err);
                 break;
             }
@@ -2999,7 +3679,7 @@ impl Store {
             if is_canceled(cancel) {
                 return Err(LogStoreError::Canceled);
             }
-            self.sync_moves(moves)?;
+            self.sync_moves(run_id, moves)?;
             let at = Utc::now();
             if let Err(err) = db.put_chunks_at(run_id, &idx.job, &idx.kind, at, chunks, cancel) {
                 if err.is_canceled() {
@@ -3242,11 +3922,15 @@ impl Store {
             match cause {
                 Some(e) if e.is_canceled() => return,
                 None => {
-                    st.orphan_failures.remove(run_id);
+                    if !st.orphan_failures.is_empty() {
+                        st.orphan_failures.remove(run_id);
+                    }
                     return;
                 }
                 Some(e) if e.is_archive_db() || e.is_chunk_quarantined() => {
-                    st.orphan_failures.remove(run_id);
+                    if !st.orphan_failures.is_empty() {
+                        st.orphan_failures.remove(run_id);
+                    }
                     return;
                 }
                 Some(_) => {
@@ -3264,6 +3948,11 @@ impl Store {
         if !should_quarantine {
             return;
         }
+        let cause_str = cause.map(|e| e.to_string()).unwrap_or_default();
+        self.quarantine_run(run_id, &cause_str);
+    }
+
+    fn quarantine_run(&self, run_id: &str, cause_str: &str) {
         let _lock = self.lock_run(run_id, true);
         let target = self.root.join(QUARANTINE_DIR).join(run_id);
         if let Err(err) = self.quarantine_buffer(run_id, &target) {
@@ -3274,7 +3963,6 @@ impl Store {
             );
             return;
         }
-        let cause_str = cause.map(|e| e.to_string()).unwrap_or_default();
         crate::log_error!(
             "log buffer could not be archived and was quarantined for repair",
             "run" => run_id,
@@ -4100,9 +4788,7 @@ impl Store {
     fn open_file_chunk(&self, db: &LogDb, run_id: &str, number: i32) -> io::Result<File> {
         match File::open(db.chunk_path(run_id, number)) {
             Ok(f) => Ok(f),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                File::open(chunk_path(&self.base(run_id), number))
-            }
+            Err(e) if e.kind() == ErrorKind::NotFound => self.open_chunk_readonly(run_id, number),
             Err(e) => Err(e),
         }
     }
@@ -4364,21 +5050,6 @@ impl StreamReader {
 // Writer: Adaptive Plain -> Zstd Capture, Degraded Capture & PipeParser
 // ============================================================================
 
-/// Shared `File` wrapper implementing `io::Write` so `Writer::sync()` can call
-/// `sync_all()` without holding `Writer::mu` while `zio::Writer` holds a write handle.
-#[derive(Clone)]
-struct SharedFile(Arc<File>);
-
-impl Write for SharedFile {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        (&*self.0).write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        (&*self.0).flush()
-    }
-}
-
 /// Snapshot of a writer's capture health (ADR-8 2A).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureStatus {
@@ -4389,12 +5060,29 @@ pub struct CaptureStatus {
     pub err: Option<String>,
 }
 
+/// Post-unlock follow-up action returned from `flush_locked` / `write_locked`
+/// so neither `Store::mu` nor `Store::sync_mu` is ever touched while holding
+/// `Writer::mu` or `OwnRunLockGuard`.
+#[derive(Clone, Copy, Debug, Default)]
+struct FlushOutcome {
+    need_sync: bool,
+    mark_dirty: bool,
+}
+
+impl FlushOutcome {
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        self.need_sync |= other.need_sync;
+        self.mark_dirty |= other.mark_dirty;
+    }
+}
+
 struct WriterInner {
     file: Option<Arc<File>>,
-    enc: Option<zio::Writer<SharedFile, zraw::Encoder<'static>>>,
+    enc: Option<StreamCCtx>,
     /// Retained encoder context reused across compressed chunk rotations while
     /// `promoted == true`; dropped on plain mode / checkpoint / close.
-    saved_enc: Option<zraw::Encoder<'static>>,
+    saved_enc: Option<StreamCCtx>,
     chunk: i32,
     chunk_raw: usize,
     chunk_first: u64,
@@ -4404,6 +5092,9 @@ struct WriterInner {
     pend_raw: usize,
 
     plain: bool,
+    /// In plain mode, holds the full plain zstd frame image (for write-through
+    /// and 8 MiB in-memory sealed handoff). In compressed mode, reused as the
+    /// batch staging buffer fed to `StreamCCtx::compress_stream_to_file`.
     plain_img: Vec<u8>,
     plain_out: usize,
     plain_blk: isize,
@@ -4414,8 +5105,14 @@ struct WriterInner {
     unsynced: usize,
     truncated: bool,
     idx: Index,
-    header: [u8; 24],
+    /// Tracks whether `<run>.json` has already been created on disk so the very
+    /// first non-synced write can use direct `O_CREAT | O_EXCL` instead of
+    /// `.json.tmp` + `renameat`.
+    index_written: bool,
+    /// Reusable JSON serialization scratch buffer for `write_index_sync_locked`.
+    index_buf: Vec<u8>,
     closed: bool,
+    lock_ref_released: bool,
     close_err: Option<String>,
     chunk_err: Option<String>,
     chunk_index_only: bool,
@@ -4423,7 +5120,7 @@ struct WriterInner {
     // Degraded capture (ADR-8 2A).
     degraded: bool,
     degraded_err: Option<String>,
-    retry_at: Instant,
+    retry_at: Option<Instant>,
     retry_delay: Duration,
     episode_frames: i64,
     episode_bytes: i64,
@@ -4434,6 +5131,7 @@ struct WriterInner {
 
 /// Live run log writer.
 pub struct Writer {
+    self_weak: Weak<Writer>,
     store: Arc<Store>,
     run_id: String,
     job: String,
@@ -4444,6 +5142,9 @@ pub struct Writer {
     drop_new: bool,
     frame_sync: bool,
     lock_ref: Arc<RunLock>,
+    /// Mirror of membership in `store.sync_mu.dirty`, mutated strictly under
+    /// `store.sync_mu` so repeated flushes skip locking `sync_mu` altogether.
+    dirty_registered: AtomicBool,
     mu: Mutex<WriterInner>,
     syncs: AtomicI64,
     sync_failing: AtomicBool,
@@ -4458,6 +5159,7 @@ fn writer_key(w: &Arc<Writer>) -> usize {
 impl Writer {
     #[allow(clippy::too_many_arguments)]
     fn new_inner(
+        self_weak: Weak<Writer>,
         store: Arc<Store>,
         run_id: &str,
         job: &str,
@@ -4467,7 +5169,14 @@ impl Writer {
         frame_sync: bool,
         lock_ref: Arc<RunLock>,
     ) -> Self {
+        let idx = Index {
+            job: job.to_string(),
+            kind: kind.to_string(),
+            version: VERSION as i32,
+            ..Default::default()
+        };
         Self {
+            self_weak,
             store,
             run_id: run_id.to_string(),
             job: job.to_string(),
@@ -4478,6 +5187,7 @@ impl Writer {
             drop_new: opt.drop_new,
             frame_sync,
             lock_ref,
+            dirty_registered: AtomicBool::new(false),
             mu: Mutex::new(WriterInner {
                 file: None,
                 enc: None,
@@ -4498,15 +5208,17 @@ impl Writer {
                 buffered: 0,
                 unsynced: 0,
                 truncated: false,
-                idx: Index::default(),
-                header: [0u8; 24],
+                idx,
+                index_written: false,
+                index_buf: Vec::new(),
                 closed: false,
+                lock_ref_released: false,
                 close_err: None,
                 chunk_err: None,
                 chunk_index_only: false,
                 degraded: false,
                 degraded_err: None,
-                retry_at: Instant::now(),
+                retry_at: None,
                 retry_delay: DEFAULT_CAPTURE_RETRY_MIN,
                 episode_frames: 0,
                 episode_bytes: 0,
@@ -4520,8 +5232,16 @@ impl Writer {
         }
     }
 
-    /// Takes the writer's own run-lock reference exclusively, timing any contention.
-    fn lock_run_timed(&self) -> RunLockGuard<'_> {
+    /// Reports whether this writer was opened in per-frame fsync durability mode.
+    #[inline]
+    pub fn is_frame_sync(&self) -> bool {
+        self.frame_sync
+    }
+
+    /// Takes the writer's own run-lock reference exclusively with zero heap
+    /// allocations, timing any contention.
+    #[inline]
+    fn lock_run_timed(&self) -> OwnRunLockGuard<'_> {
         let g = match self.lock_ref.raw.try_lock_exclusive() {
             Some(g) => g,
             None => {
@@ -4531,15 +5251,13 @@ impl Writer {
                 g
             }
         };
-        RunLockGuard {
-            store: &self.store,
-            run_id: self.run_id.clone(),
-            lock: Arc::clone(&self.lock_ref),
-            guard: Some(RawRunGuard::Exclusive(g)),
-            own_ref: true,
+        OwnRunLockGuard {
+            lock: &self.lock_ref,
+            guard: Some(g),
         }
     }
 
+    #[inline]
     fn lock_mu_timed(&self) -> parking_lot::MutexGuard<'_, WriterInner> {
         match self.mu.try_lock() {
             Some(g) => g,
@@ -4549,6 +5267,18 @@ impl Writer {
                 self.store.lock_waits.observe(start.elapsed());
                 g
             }
+        }
+    }
+
+    /// Registers this writer with the group-sync dirty set via `self_weak`
+    /// (avoiding any `Store::mu` lock) when not already registered.
+    #[inline]
+    fn register_dirty(&self) {
+        if self.dirty_registered.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(w_arc) = self.self_weak.upgrade() {
+            self.store.mark_dirty(w_arc);
         }
     }
 
@@ -4602,7 +5332,7 @@ impl Writer {
     }
 
     fn seal_for_archive(&self) -> Result<i32, LogStoreError> {
-        let _lock = self.store.lock_run(&self.run_id, true);
+        let _lock = self.lock_run_timed();
         let mut inner = self.mu.lock();
         if inner.closed || self.store.get_db().is_none() {
             return Ok(0);
@@ -4612,10 +5342,8 @@ impl Writer {
         inner.saved_enc = None;
         if inner.chunk_raw > 0 {
             self.rotate_locked(&mut inner)?;
-        } else if let Some(file) = inner.file.clone() {
-            if !inner.plain {
-                let _ = self.start_chunk_locked(&mut inner, file, false);
-            }
+        } else if inner.file.is_some() && !inner.plain {
+            let _ = self.start_chunk_locked(&mut inner, false);
         }
         Ok(inner.chunk - 1)
     }
@@ -4625,8 +5353,9 @@ impl Writer {
             return Err(LogStoreError::Other(e.clone()));
         }
         let next = inner.chunk + 1;
-        let path = chunk_path(&self.base, next);
-        let f = open_0600_create_excl(&path)
+        let f = self
+            .store
+            .open_chunk_create_excl(&self.run_id, next)
             .map_err(|e| LogStoreError::Other(format!("open log chunk {next}: {e}")))?;
         let f = Arc::new(f);
         let prev_open = inner.idx.open;
@@ -4635,7 +5364,7 @@ impl Writer {
             if let Err(err) = self.finish_chunk_locked(inner) {
                 inner.idx.open = prev_open;
                 drop(f);
-                let rm_err = fs::remove_file(&path).err();
+                let rm_err = self.store.unlink_chunk_if_exists(&self.run_id, next).err();
                 let msg = match rm_err {
                     Some(re) => format!("{err}; {re}"),
                     None => err.to_string(),
@@ -4645,9 +5374,9 @@ impl Writer {
             }
         }
         let compressed = inner.promoted;
-        if let Err(err) = self.start_chunk_locked(inner, Arc::clone(&f), compressed) {
+        if let Err(err) = self.start_chunk_locked(inner, compressed) {
             drop(f);
-            let _ = fs::remove_file(&path);
+            let _ = self.store.unlink_chunk_if_exists(&self.run_id, next);
             return Err(LogStoreError::Io(err));
         }
         inner.chunk = next;
@@ -4659,17 +5388,12 @@ impl Writer {
         Ok(())
     }
 
-    fn start_chunk_locked(
-        &self,
-        inner: &mut WriterInner,
-        file: Arc<File>,
-        compressed: bool,
-    ) -> io::Result<()> {
+    fn start_chunk_locked(&self, inner: &mut WriterInner, compressed: bool) -> io::Result<()> {
         if !compressed {
             inner.enc = None;
             inner.saved_enc = None;
             inner.plain = true;
-            if inner.plain_img.capacity() < 1024 {
+            if inner.plain_img.capacity() < 1024 || inner.plain_img.capacity() > ZSTD_OUT_MAX {
                 inner.plain_img = Vec::with_capacity(1024);
             } else {
                 inner.plain_img.clear();
@@ -4680,18 +5404,19 @@ impl Writer {
             return Ok(());
         }
         inner.plain = false;
-        inner.plain_img = Vec::new();
+        inner.plain_img.clear();
+        if inner.plain_img.capacity() > ZSTD_OUT_MAX {
+            inner.plain_img = Vec::new();
+        }
         inner.plain_out = 0;
         inner.plain_blk = -1;
-        let raw_enc = if let Some(mut enc) = inner.saved_enc.take() {
-            enc.reinit()?;
+        let enc = if let Some(mut enc) = inner.saved_enc.take() {
+            enc.reset_session()?;
             enc
         } else {
-            let mut enc = zraw::Encoder::new(1)?;
-            enc.set_parameter(CParameter::WindowLog(ENCODER_WINDOW_LOG))?;
-            enc
+            StreamCCtx::new()?
         };
-        inner.enc = Some(zio::Writer::new(SharedFile(file), raw_enc));
+        inner.enc = Some(enc);
         Ok(())
     }
 
@@ -4712,7 +5437,7 @@ impl Writer {
             return Ok(());
         }
         let Some(ref f) = inner.file else {
-            return Err(io::Error::new(ErrorKind::Other, "no open chunk file"));
+            return Err(io::Error::other("no open chunk file"));
         };
         (&**f).write_all(&inner.plain_img[inner.plain_out..])?;
         inner.plain_out = inner.plain_img.len();
@@ -4738,10 +5463,17 @@ impl Writer {
         let enc_err = if inner.plain {
             self.flush_plain_locked(inner, true).err()
         } else if let Some(mut enc) = inner.enc.take() {
-            let res = enc.finish();
-            let (_sf, raw_enc) = enc.into_inner();
-            if !inner.closed && inner.promoted {
-                inner.saved_enc = Some(raw_enc);
+            let res = enc.compress_stream_to_file(
+                &inner.plain_img,
+                zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_end,
+                &file,
+            );
+            inner.plain_img.clear();
+            if inner.plain_img.capacity() > ZSTD_OUT_MAX {
+                inner.plain_img = Vec::new();
+            }
+            if res.is_ok() && !inner.closed && inner.promoted {
+                inner.saved_enc = Some(enc);
             }
             res.err()
         } else {
@@ -4800,7 +5532,13 @@ impl Writer {
         }
         let idx_res = self.write_index_sync_locked(inner, !deferred);
         if deferred {
-            self.store.defer_seal(&self.base, inner.chunk);
+            let clear_dirty = if inner.closed {
+                Some((self as *const Writer as usize, &self.dirty_registered))
+            } else {
+                None
+            };
+            self.store
+                .defer_seal_buffer(&self.run_id, inner.chunk, clear_dirty);
         }
         if let Err(err) = idx_res {
             let msg = format!("index log chunk {}: {err}", inner.chunk);
@@ -4812,28 +5550,46 @@ impl Writer {
     }
 
     fn write_index_sync_locked(&self, inner: &mut WriterInner, do_sync: bool) -> io::Result<()> {
-        inner.idx.job = self.job.clone();
-        inner.idx.kind = self.kind.clone();
-        inner.idx.version = VERSION as i32;
         inner.idx.truncated = inner.truncated;
         inner.idx.dropped_frames = inner.dropped_frames;
         inner.idx.dropped_bytes = inner.dropped_bytes;
         inner.idx.sync_failures = inner.sync_failures;
-        let b = serde_json::to_vec(&inner.idx)
+        inner.index_buf.clear();
+        serde_json::to_writer(&mut inner.index_buf, &inner.idx)
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-        let tmp = index_tmp_path(&self.base);
+
+        // Direct first-create of `<run>.json` in non-synced batch mode (still
+        // writes the full index file, preserving ADR-24 crash-recovery contracts
+        // while eliminating `.json.tmp` creation + `renameat` on short runs).
+        if !inner.index_written && !do_sync {
+            match self.store.open_index_create_excl(&self.run_id) {
+                Ok(mut f) => {
+                    if let Err(err) = f.write_all(&inner.index_buf) {
+                        drop(f);
+                        let _ = self.store.unlink_index_if_exists(&self.run_id);
+                        return Err(err);
+                    }
+                    inner.index_written = true;
+                    return Ok(());
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    // Index already exists on disk: fall back cleanly to tmp + rename.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
         {
-            let mut f = open_0600_create_trunc(&tmp)?;
-            f.write_all(&b)?;
+            let mut f = self.store.open_index_tmp_create_trunc(&self.run_id)?;
+            f.write_all(&inner.index_buf)?;
             if do_sync {
                 f.sync_all()?;
             }
         }
-        fs::rename(&tmp, index_path(&self.base))?;
+        self.store.rename_index_tmp(&self.run_id)?;
+        inner.index_written = true;
         if do_sync {
-            if let Some(parent) = self.base.parent() {
-                sync_dir(parent)?;
-            }
+            self.store.sync_root_dir()?;
         }
         Ok(())
     }
@@ -4841,20 +5597,23 @@ impl Writer {
     /// Appends one frame (primarily for daemon system lines) and returns storage
     /// errors to the caller.
     pub fn write(&self, stream: Stream, payload: &[u8], flags: Flags) -> Result<(), LogStoreError> {
-        let (need_sync, res) = {
+        let ts_us = now_unix_us();
+        let (out, res) = {
             let _run_guard = self.lock_run_timed();
             let mut inner = self.lock_mu_timed();
-            match self.write_locked(&mut inner, stream, payload, flags, true) {
-                Ok(ns) => (ns, Ok(())),
-                Err(e) => (false, Err(e)),
+            match self.write_locked(&mut inner, stream, payload, flags, true, ts_us) {
+                Ok(o) => (o, Ok(())),
+                Err(e) => (FlushOutcome::default(), Err(e)),
             }
         };
-        if need_sync {
+        if out.need_sync {
             if let Err(sync_err) = self.sync() {
                 if res.is_ok() && self.frame_sync {
                     return Err(sync_err);
                 }
             }
+        } else if out.mark_dirty {
+            self.register_dirty();
         }
         res
     }
@@ -4868,16 +5627,19 @@ impl Writer {
         flags: Flags,
         flush: bool,
     ) -> Result<(), LogStoreError> {
-        let (need_sync, res) = {
+        let ts_us = now_unix_us();
+        let (out, res) = {
             let _run_guard = self.lock_run_timed();
             let mut inner = self.lock_mu_timed();
-            match self.capture_locked(&mut inner, stream, payload, flags, flush) {
-                Ok(ns) => (ns, Ok(())),
-                Err(e) => (false, Err(e)),
+            match self.capture_locked(&mut inner, stream, payload, flags, flush, ts_us) {
+                Ok(o) => (o, Ok(())),
+                Err(e) => (FlushOutcome::default(), Err(e)),
             }
         };
-        if need_sync {
+        if out.need_sync {
             let _ = self.sync();
+        } else if out.mark_dirty {
+            self.register_dirty();
         }
         res
     }
@@ -4889,23 +5651,35 @@ impl Writer {
         payload: &[u8],
         flags: Flags,
         flush: bool,
-    ) -> Result<bool, LogStoreError> {
+        ts_us: i64,
+    ) -> Result<FlushOutcome, LogStoreError> {
         if inner.closed {
             return Err(LogStoreError::WriterClosed);
         }
+        let mut out = FlushOutcome::default();
         if inner.degraded {
             let now = Instant::now();
-            if now < inner.retry_at || !self.recover_locked(inner, now) {
+            if inner.retry_at.is_some_and(|at| now < at) {
                 self.discard_locked(inner, payload.len());
-                return Ok(false);
+                return Ok(out);
+            }
+            match self.recover_locked(inner, now) {
+                Some(rec_out) => out.merge(rec_out),
+                None => {
+                    self.discard_locked(inner, payload.len());
+                    return Ok(out);
+                }
             }
         }
-        match self.write_locked(inner, stream, payload, flags, flush) {
-            Ok(ns) => Ok(ns),
+        match self.write_locked(inner, stream, payload, flags, flush, ts_us) {
+            Ok(w_out) => {
+                out.merge(w_out);
+                Ok(out)
+            }
             Err(err) => {
                 self.enter_degraded_locked(inner, err.to_string());
                 self.discard_locked(inner, payload.len());
-                Ok(false)
+                Ok(out)
             }
         }
     }
@@ -4941,27 +5715,31 @@ impl Writer {
                 inner.plain_img.truncate(keep);
             }
             inner.plain_blk = -1;
+        } else {
+            inner.plain_img.clear();
         }
     }
 
     fn flush_pending(&self) {
-        let need_sync = {
+        let out = {
             let _run_guard = self.lock_run_timed();
             let mut inner = self.lock_mu_timed();
             if inner.pend_frames > 0 && !inner.closed {
                 match self.flush_locked(&mut inner, 0) {
-                    Ok(ns) => ns,
+                    Ok(o) => o,
                     Err(err) => {
                         self.enter_degraded_locked(&mut inner, err.to_string());
-                        false
+                        FlushOutcome::default()
                     }
                 }
             } else {
-                false
+                FlushOutcome::default()
             }
         };
-        if need_sync {
+        if out.need_sync {
             let _ = self.sync();
+        } else if out.mark_dirty {
+            self.register_dirty();
         }
     }
 
@@ -4980,29 +5758,38 @@ impl Writer {
         }
         inner.degraded_err = Some(err);
         inner.truncated = true;
-        inner.retry_at = now + inner.retry_delay;
+        inner.retry_at = Some(now + inner.retry_delay);
         let max_delay = self.store.capture_retry_max();
         inner.retry_delay = (inner.retry_delay.saturating_mul(2)).min(max_delay);
     }
 
-    fn recover_locked(&self, inner: &mut WriterInner, now: Instant) -> bool {
+    fn recover_locked(&self, inner: &mut WriterInner, now: Instant) -> Option<FlushOutcome> {
         if let Err(err) = self.reopen_chunk_locked(inner) {
             inner.degraded_err = Some(err.to_string());
-            inner.retry_at = now + inner.retry_delay;
+            inner.retry_at = Some(now + inner.retry_delay);
             let max_delay = self.store.capture_retry_max();
             inner.retry_delay = (inner.retry_delay.saturating_mul(2)).min(max_delay);
-            return false;
+            return None;
         }
         let cause = inner.degraded_err.as_deref().unwrap_or("unknown error");
         let summary = format!(
             "log capture recovered: {} lines ({} bytes) of output were not stored: {}",
             inner.episode_frames, inner.episode_bytes, cause
         );
-        if let Err(err) = self.write_locked(inner, SYSTEM, summary.as_bytes(), FLAG_TRUNCATED, true)
-        {
-            self.enter_degraded_locked(inner, err.to_string());
-            return false;
-        }
+        let rec_out = match self.write_locked(
+            inner,
+            SYSTEM,
+            summary.as_bytes(),
+            FLAG_TRUNCATED,
+            true,
+            now_unix_us(),
+        ) {
+            Ok(o) => o,
+            Err(err) => {
+                self.enter_degraded_locked(inner, err.to_string());
+                return None;
+            }
+        };
         crate::log_warn!(
             "log capture recovered",
             "run" => self.run_id,
@@ -5011,9 +5798,10 @@ impl Writer {
         );
         inner.degraded = false;
         inner.degraded_err = None;
+        inner.retry_at = None;
         inner.episode_frames = 0;
         inner.episode_bytes = 0;
-        true
+        Some(rec_out)
     }
 
     fn reopen_chunk_locked(&self, inner: &mut WriterInner) -> Result<(), LogStoreError> {
@@ -5066,7 +5854,8 @@ impl Writer {
         mut payload: &[u8],
         mut flags: Flags,
         flush: bool,
-    ) -> Result<bool, LogStoreError> {
+        ts_us: i64,
+    ) -> Result<FlushOutcome, LogStoreError> {
         if inner.closed {
             return Err(LogStoreError::WriterClosed);
         }
@@ -5091,7 +5880,7 @@ impl Writer {
                 if (flush || self.frame_sync) && inner.pend_frames > 0 {
                     return self.flush_locked(inner, 0);
                 }
-                return Ok(false);
+                return Ok(FlushOutcome::default());
             }
             if inner.chunk_raw > 0 {
                 if let Err(err) = self.rotate_locked(inner) {
@@ -5105,7 +5894,10 @@ impl Writer {
                 && inner.buffered + (frame_size as i64) > self.max_bytes
             {
                 let oldest = &inner.idx.chunks[evicted];
-                if let Err(err) = remove_file_if_exists(&chunk_path(&self.base, oldest.number)) {
+                if let Err(err) = self
+                    .store
+                    .unlink_chunk_if_exists(&self.run_id, oldest.number)
+                {
                     if evicted > 0 {
                         inner.idx.chunks.drain(0..evicted);
                     }
@@ -5129,8 +5921,8 @@ impl Writer {
                     self.drop_pending_locked(inner);
                     return Err(err);
                 }
-            } else if let Some(file) = inner.file.clone() {
-                self.start_chunk_locked(inner, file, true)?;
+            } else if inner.file.is_some() {
+                self.start_chunk_locked(inner, true)?;
             }
         }
         if inner.chunk_raw + frame_size > CHUNK_LIMIT && inner.chunk_raw > 0 {
@@ -5141,61 +5933,56 @@ impl Writer {
         }
 
         inner.seq += 1;
-        let ts = Utc::now();
         let seq = inner.seq;
-        if inner.plain {
-            if inner.plain_blk < 0 {
-                inner.plain_blk = inner.plain_img.len() as isize;
-                inner.plain_img.extend_from_slice(&[0, 0, 0]);
-            }
-            inner.plain_img.reserve(24 + payload.len());
-            inner.plain_img.push(VERSION);
-            inner.plain_img.push(stream);
-            inner.plain_img.push(flags);
-            inner.plain_img.push(0);
-            inner.plain_img.extend_from_slice(&seq.to_be_bytes());
-            inner
-                .plain_img
-                .extend_from_slice(&ts.timestamp_micros().to_be_bytes());
-            inner
-                .plain_img
-                .extend_from_slice(&(payload.len() as u32).to_be_bytes());
-            inner.plain_img.extend_from_slice(payload);
-        } else {
-            let mut h = inner.header;
-            h[0] = VERSION;
-            h[1] = stream;
-            h[2] = flags;
-            h[3] = 0;
-            h[4..12].copy_from_slice(&seq.to_be_bytes());
-            h[12..20].copy_from_slice(&ts.timestamp_micros().to_be_bytes());
-            h[20..24].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-            let enc = inner.enc.as_mut().expect("compressed mode has encoder");
-            let write_res = enc.write_all(&h).and_then(|()| enc.write_all(payload));
-            inner.header = h;
-            if let Err(err) = write_res {
-                self.drop_pending_locked(inner);
-                return Err(LogStoreError::Io(err));
-            }
+        if inner.plain && inner.plain_blk < 0 {
+            inner.plain_blk = inner.plain_img.len() as isize;
+            inner.plain_img.extend_from_slice(&[0, 0, 0]);
         }
+        let mut h = [0u8; 24];
+        h[0] = VERSION;
+        h[1] = stream;
+        h[2] = flags;
+        h[3] = 0;
+        h[4..12].copy_from_slice(&seq.to_be_bytes());
+        h[12..20].copy_from_slice(&ts_us.to_be_bytes());
+        h[20..24].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        inner.plain_img.reserve(frame_size);
+        inner.plain_img.extend_from_slice(&h);
+        inner.plain_img.extend_from_slice(payload);
+
         inner.chunk_raw += frame_size;
         inner.total += frame_size as i64;
         inner.buffered += frame_size as i64;
         if !flush && !self.frame_sync {
             inner.pend_frames += 1;
             inner.pend_raw += frame_size;
-            return Ok(false);
+            return Ok(FlushOutcome::default());
         }
         self.flush_locked(inner, frame_size)
     }
 
-    fn flush_locked(&self, inner: &mut WriterInner, frame_size: usize) -> Result<bool, LogStoreError> {
+    fn flush_locked(
+        &self,
+        inner: &mut WriterInner,
+        frame_size: usize,
+    ) -> Result<FlushOutcome, LogStoreError> {
         let res = if inner.plain {
             self.flush_plain_locked(inner, false)
-        } else if let Some(enc) = inner.enc.as_mut() {
-            enc.flush()
+        } else if inner.plain_img.is_empty() {
+            Ok(())
+        } else if let (Some(enc), Some(file)) = (inner.enc.as_mut(), inner.file.as_ref()) {
+            let r = enc.compress_stream_to_file(
+                &inner.plain_img,
+                zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_flush,
+                file,
+            );
+            inner.plain_img.clear();
+            if inner.plain_img.capacity() > ZSTD_OUT_MAX {
+                inner.plain_img = Vec::new();
+            }
+            r
         } else {
-            Err(io::Error::new(ErrorKind::Other, "no active encoder"))
+            Err(io::Error::other("no active encoder"))
         };
         if let Err(err) = res {
             self.drop_pending_locked(inner);
@@ -5212,14 +5999,18 @@ impl Writer {
         inner.pend_frames = 0;
         inner.pend_raw = 0;
         if self.frame_sync {
-            return Ok(true);
+            return Ok(FlushOutcome {
+                need_sync: true,
+                mark_dirty: false,
+            });
         }
-        if before == 0 {
-            if let Some(w_arc) = self.store.active(&self.run_id) {
-                self.store.mark_dirty(w_arc);
-            }
-        }
-        Ok((inner.unsynced as i64) >= self.store.sync_max_dirty())
+        let need_sync = (inner.unsynced as i64) >= self.store.sync_max_dirty();
+        let mark_dirty =
+            !need_sync && (before == 0 || !self.dirty_registered.load(Ordering::Acquire));
+        Ok(FlushOutcome {
+            need_sync,
+            mark_dirty,
+        })
     }
 
     /// Fsyncs the open chunk file without holding `Writer::mu`.
@@ -5265,19 +6056,24 @@ impl Writer {
         }
     }
 
-    /// Closes this writer, writing the final index and releasing the writer's
-    /// run-lock reference.
-    pub fn close(&self) -> Result<(), LogStoreError> {
-        let _lock = self.store.lock_run(&self.run_id, true);
+    fn close_inner(&self, take_sealed: bool) -> (Result<(), LogStoreError>, Option<SealedRun>, bool) {
         let mut inner = self.mu.lock();
         if inner.closed {
-            return match inner.close_err.as_ref() {
+            let res = match inner.close_err.as_ref() {
                 Some(e) => Err(LogStoreError::Other(e.clone())),
                 None => Ok(()),
             };
+            let sealed = if take_sealed && res.is_ok() {
+                self.take_sealed_plain_locked(&mut inner)
+            } else {
+                None
+            };
+            let release_ref = !inner.lock_ref_released;
+            inner.lock_ref_released = true;
+            return (res, sealed, release_ref);
         }
         if inner.degraded {
-            self.recover_locked(&mut inner, Instant::now());
+            let _ = self.recover_locked(&mut inner, Instant::now());
             if inner.degraded {
                 crate::log_error!(
                     "run finished with log output missing",
@@ -5296,18 +6092,34 @@ impl Writer {
         if let Err(ref e) = res {
             inner.close_err = Some(e.to_string());
         }
-        // Drop the writer's own run-lock reference; `_lock` still holds its own.
-        {
+        let sealed = if take_sealed && res.is_ok() {
+            self.take_sealed_plain_locked(&mut inner)
+        } else {
+            None
+        };
+        let release_ref = !inner.lock_ref_released;
+        inner.lock_ref_released = true;
+        (res, sealed, release_ref)
+    }
+
+    /// Closes this writer, writing the final index and releasing the writer's
+    /// run-lock reference.
+    pub fn close(&self) -> Result<(), LogStoreError> {
+        let _lock = self.lock_run_timed();
+        let (res, _, release_ref) = self.close_inner(false);
+        if release_ref {
             let mut st = self.store.mu.lock();
             if let Some(entry) = st.run_locks.get_mut(&self.run_id) {
                 entry.refs = entry.refs.saturating_sub(1);
+                if entry.refs == 0 {
+                    st.run_locks.remove(&self.run_id);
+                }
             }
         }
         res
     }
 
-    fn sealed_plain(&self) -> Option<SealedRun> {
-        let mut inner = self.mu.lock();
+    fn take_sealed_plain_locked(&self, inner: &mut WriterInner) -> Option<SealedRun> {
         if !inner.closed
             || inner.close_err.is_some()
             || inner.degraded
@@ -5395,12 +6207,15 @@ impl Writer {
 /// and synchronous `Writer::pipe_from_reader`. Splits on `\n`, strips trailing `\r`,
 /// enforces `max_line` (`FLAG_TRUNCATED`), flags invalid UTF-8 (`FLAG_INVALID_UTF8`),
 /// flags non-empty trailing partial lines on EOF (`FLAG_PARTIAL`), and batches
-/// flushes to once per read chunk (or `min(16 KiB, sync_max_dirty)`).
+/// lock acquisitions, timestamps, and flushes per pipe read chunk.
 pub struct PipeParser {
     stream: Stream,
     limit: usize,
     line: Vec<u8>,
     truncated: bool,
+    /// `true` while every byte currently buffered in `self.line` is ASCII (<= 0x7f).
+    /// Reset to `true` whenever `self.line` is cleared.
+    line_ascii: bool,
     batched: usize,
 }
 
@@ -5416,82 +6231,165 @@ impl PipeParser {
             limit,
             line: Vec::new(),
             truncated: false,
+            line_ascii: true,
             batched: 0,
         }
     }
 
-    /// Processes an incoming chunk of bytes from the pipe.
-    pub fn feed(&mut self, w: &Writer, data: &[u8]) -> Result<(), LogStoreError> {
-        let max_dirty = w.store.sync_max_dirty().max(1) as usize;
-        let batch_limit = PIPE_READ_BUFFER.min(max_dirty);
-        let mut rem = data;
-
-        while !rem.is_empty() {
-            if let Some(pos) = rem.iter().position(|&b| b == b'\n') {
-                let frag = &rem[..pos];
-                rem = &rem[pos + 1..];
-                let more_lines_in_chunk = rem.contains(&b'\n');
-
-                if self.line.is_empty() && !self.truncated && frag.len() <= self.limit {
-                    // Fast path: whole line is inside `data` without copying.
-                    let payload = frag.strip_suffix(b"\r").unwrap_or(frag);
-                    let mut flags: Flags = 0;
-                    if std::str::from_utf8(payload).is_err() {
-                        flags |= FLAG_INVALID_UTF8;
-                    }
-                    self.batched += payload.len() + 24;
-                    let flush = !more_lines_in_chunk || self.batched >= batch_limit;
-                    if flush {
-                        self.batched = 0;
-                    }
-                    w.capture(self.stream, payload, flags, flush)?;
-                    continue;
-                }
-
-                if !self.truncated {
-                    let remaining = self.limit.saturating_sub(self.line.len());
-                    if frag.len() > remaining {
-                        self.line.extend_from_slice(&frag[..remaining]);
-                        self.truncated = true;
-                    } else {
-                        self.line.extend_from_slice(frag);
-                    }
-                }
-                if self.line.last() == Some(&b'\r') {
-                    self.line.pop();
-                }
-                let mut flags: Flags = 0;
-                if self.truncated {
-                    flags |= FLAG_TRUNCATED;
-                }
-                if std::str::from_utf8(&self.line).is_err() {
-                    flags |= FLAG_INVALID_UTF8;
-                }
-                self.batched += self.line.len() + 24;
-                let flush = !more_lines_in_chunk || self.batched >= batch_limit;
-                if flush {
-                    self.batched = 0;
-                }
-                w.capture(self.stream, &self.line, flags, flush)?;
-                self.line.clear();
-                if self.line.capacity() > PIPE_READ_BUFFER {
-                    self.line = Vec::new();
-                }
-                self.truncated = false;
-            } else {
-                // Fragment without newline: buffer up to `limit` for next read or EOF.
-                if !self.truncated {
-                    let remaining = self.limit.saturating_sub(self.line.len());
-                    if rem.len() > remaining {
-                        self.line.extend_from_slice(&rem[..remaining]);
-                        self.truncated = true;
-                    } else {
-                        self.line.extend_from_slice(rem);
-                    }
-                }
-                break;
+    #[inline]
+    fn buffer_fragment(&mut self, frag: &[u8], chunk_ascii: bool) {
+        if self.truncated || frag.is_empty() {
+            return;
+        }
+        let remaining = self.limit.saturating_sub(self.line.len());
+        if frag.len() > remaining {
+            let slice = &frag[..remaining];
+            self.line.extend_from_slice(slice);
+            if !chunk_ascii && self.line_ascii {
+                self.line_ascii = slice.is_ascii();
+            }
+            self.truncated = true;
+        } else {
+            self.line.extend_from_slice(frag);
+            if !chunk_ascii && self.line_ascii {
+                self.line_ascii = frag.is_ascii();
             }
         }
+    }
+
+    /// Processes an incoming chunk of bytes from the pipe.
+    ///
+    /// Acquires `OwnRunLockGuard` + `Writer::mu` ONCE per read chunk (releasing
+    /// cleanly only if `frame_sync` or `sync_max_dirty` requires a mid-chunk
+    /// `w.sync()`), scans `\n` with SIMD `memchr`, skips `from_utf8` on ASCII
+    /// inputs, and captures Unix epoch microseconds once per batch.
+    pub fn feed(&mut self, w: &Writer, data: &[u8]) -> Result<(), LogStoreError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let chunk_ascii = data.is_ascii();
+        let Some(mut next_nl) = memchr::memchr(b'\n', data) else {
+            // No complete line in this chunk: buffer without locking `w`.
+            self.buffer_fragment(data, chunk_ascii);
+            return Ok(());
+        };
+
+        let max_dirty = w.store.sync_max_dirty().max(1) as usize;
+        let batch_limit = PIPE_READ_BUFFER.min(max_dirty);
+        let ts_us = now_unix_us();
+        let frame_sync = w.frame_sync;
+        let mut rem = data;
+
+        loop {
+            let (out, err, resume_nl) = {
+                let _run_guard = w.lock_run_timed();
+                let mut inner = w.lock_mu_timed();
+                let mut out = FlushOutcome::default();
+                let mut err: Option<LogStoreError> = None;
+                let mut resume_nl: Option<usize> = None;
+
+                loop {
+                    let frag = &rem[..next_nl];
+                    rem = &rem[next_nl + 1..];
+                    let after_nl = memchr::memchr(b'\n', rem);
+                    let more_lines_in_chunk = after_nl.is_some();
+
+                    let capture_res = if self.line.is_empty()
+                        && !self.truncated
+                        && frag.len() <= self.limit
+                    {
+                        // Fast path: whole line is inside `data` without copying.
+                        let payload = frag.strip_suffix(b"\r").unwrap_or(frag);
+                        let mut flags: Flags = 0;
+                        if !chunk_ascii
+                            && !payload.is_ascii()
+                            && std::str::from_utf8(payload).is_err()
+                        {
+                            flags |= FLAG_INVALID_UTF8;
+                        }
+                        self.batched += payload.len() + 24;
+                        let flush =
+                            frame_sync || !more_lines_in_chunk || self.batched >= batch_limit;
+                        if flush {
+                            self.batched = 0;
+                        }
+                        w.capture_locked(&mut inner, self.stream, payload, flags, flush, ts_us)
+                    } else {
+                        self.buffer_fragment(frag, chunk_ascii);
+                        if self.line.last() == Some(&b'\r') {
+                            self.line.pop();
+                        }
+                        let mut flags: Flags = 0;
+                        if self.truncated {
+                            flags |= FLAG_TRUNCATED;
+                        }
+                        if !self.line_ascii && std::str::from_utf8(&self.line).is_err() {
+                            flags |= FLAG_INVALID_UTF8;
+                        }
+                        self.batched += self.line.len() + 24;
+                        let flush =
+                            frame_sync || !more_lines_in_chunk || self.batched >= batch_limit;
+                        if flush {
+                            self.batched = 0;
+                        }
+                        let r = w.capture_locked(
+                            &mut inner,
+                            self.stream,
+                            &self.line,
+                            flags,
+                            flush,
+                            ts_us,
+                        );
+                        self.line.clear();
+                        if self.line.capacity() > PIPE_READ_BUFFER {
+                            self.line = Vec::new();
+                        }
+                        self.truncated = false;
+                        self.line_ascii = true;
+                        r
+                    };
+
+                    match capture_res {
+                        Ok(o) => {
+                            out.merge(o);
+                            if let Some(pos) = after_nl {
+                                if out.need_sync {
+                                    // Release locks before running `w.sync()`, then resume `rem`.
+                                    resume_nl = Some(pos);
+                                    break;
+                                }
+                                next_nl = pos;
+                            } else {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+
+                (out, err, resume_nl)
+            };
+
+            if out.need_sync {
+                let _ = w.sync();
+            } else if out.mark_dirty {
+                w.register_dirty();
+            }
+            if let Some(e) = err {
+                return Err(e);
+            }
+            if let Some(pos) = resume_nl {
+                next_nl = pos;
+                continue;
+            }
+            break;
+        }
+
+        // Trailing fragment without newline: buffer up to `limit` for next read or EOF.
+        self.buffer_fragment(rem, chunk_ascii);
         Ok(())
     }
 
@@ -5506,7 +6404,7 @@ impl PipeParser {
             if self.truncated {
                 flags |= FLAG_TRUNCATED;
             }
-            if std::str::from_utf8(&self.line).is_err() {
+            if !self.line_ascii && std::str::from_utf8(&self.line).is_err() {
                 flags |= FLAG_INVALID_UTF8;
             }
             self.batched = 0;
@@ -5516,6 +6414,7 @@ impl PipeParser {
                 self.line = Vec::new();
             }
             self.truncated = false;
+            self.line_ascii = true;
             return res;
         }
         if self.batched > 0 {
@@ -5535,8 +6434,328 @@ impl PipeParser {
 }
 
 // ============================================================================
-// Helpers
+// Helpers & Lazy Idle-Reaping SyncPool
 // ============================================================================
+
+enum SyncWork {
+    Writers {
+        items: Vec<Arc<Writer>>,
+    },
+    SealedFiles {
+        store: Arc<Store>,
+        items: Vec<SealedFileItem>,
+        root_dirty: AtomicBool,
+        extra_dirs: Mutex<HashSet<PathBuf>>,
+        first_err: Mutex<Option<String>>,
+    },
+    Dirs {
+        store: Arc<Store>,
+        items: Vec<SyncDirTarget>,
+        first_err: Mutex<Option<String>>,
+    },
+    ForeignMoves {
+        store: Arc<Store>,
+        items: Vec<PathBuf>,
+        first_err: Mutex<Option<io::Error>>,
+    },
+}
+
+impl SyncWork {
+    fn len(&self) -> usize {
+        match self {
+            SyncWork::Writers { items } => items.len(),
+            SyncWork::SealedFiles { items, .. } => items.len(),
+            SyncWork::Dirs { items, .. } => items.len(),
+            SyncWork::ForeignMoves { items, .. } => items.len(),
+        }
+    }
+
+    fn execute(&self, idx: usize) {
+        match self {
+            SyncWork::Writers { items } => {
+                let _ = items[idx].sync();
+            }
+            SyncWork::SealedFiles {
+                store,
+                items,
+                root_dirty,
+                extra_dirs,
+                first_err,
+            } => {
+                let item = &items[idx];
+                let ok = match store.open_sealed_file(item) {
+                    Ok(f) => {
+                        if let Err(err) = store.fsync_file(&f) {
+                            store.record_seal_sync_fail(first_err, err);
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => false,
+                    Err(err) => {
+                        store.record_seal_sync_fail(first_err, err);
+                        false
+                    }
+                };
+                match item {
+                    SealedFileItem::BufferChunk { run_id, number } => {
+                        store
+                            .sync_mu
+                            .lock()
+                            .unsynced_seals
+                            .remove(&SealKey::BufferChunk(run_id.clone(), *number));
+                        if ok {
+                            root_dirty.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    SealedFileItem::BufferIndex(_) => {
+                        if ok {
+                            root_dirty.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    SealedFileItem::ArchiveFile(path) => {
+                        store
+                            .sync_mu
+                            .lock()
+                            .unsynced_seals
+                            .remove(&SealKey::ArchiveFile(path.clone()));
+                        if ok {
+                            if let Some(parent) = path.parent() {
+                                extra_dirs.lock().insert(parent.to_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+            SyncWork::Dirs {
+                store,
+                items,
+                first_err,
+            } => {
+                let res = match &items[idx] {
+                    SyncDirTarget::Root => store.sync_root_dir(),
+                    SyncDirTarget::Dir(dir) => sync_dir(dir),
+                };
+                if let Err(err) = res {
+                    if err.kind() != ErrorKind::NotFound {
+                        store.record_seal_sync_fail(first_err, err);
+                    }
+                }
+            }
+            SyncWork::ForeignMoves {
+                store,
+                items,
+                first_err,
+            } => {
+                let res = File::open(&items[idx]).and_then(|f| store.fsync_file(&f));
+                if let Err(e) = res {
+                    let mut g = first_err.lock();
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct SyncJob {
+    work: SyncWork,
+    next: AtomicUsize,
+    remaining: AtomicUsize,
+    done_mu: Mutex<bool>,
+    done_cond: Condvar,
+}
+
+impl SyncJob {
+    fn new(work: SyncWork) -> Arc<Self> {
+        let len = work.len();
+        Arc::new(Self {
+            work,
+            next: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(len),
+            done_mu: Mutex::new(len == 0),
+            done_cond: Condvar::new(),
+        })
+    }
+
+    /// Steals and executes items until none remain. An RAII guard decrements
+    /// `remaining` per item so an unwinding panic can never hang `wait_done()`.
+    fn drain(&self) {
+        let len = self.work.len();
+        loop {
+            let idx = self.next.fetch_add(1, Ordering::Relaxed);
+            if idx >= len {
+                return;
+            }
+            struct ItemGuard<'a>(&'a SyncJob);
+            impl Drop for ItemGuard<'_> {
+                fn drop(&mut self) {
+                    if self.0.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        let mut done = self.0.done_mu.lock();
+                        *done = true;
+                        self.0.done_cond.notify_all();
+                    }
+                }
+            }
+            let _guard = ItemGuard(self);
+            self.work.execute(idx);
+        }
+    }
+
+    fn wait_done(&self) {
+        let mut done = self.done_mu.lock();
+        while !*done {
+            self.done_cond.wait(&mut done);
+        }
+    }
+}
+
+struct SyncPoolState {
+    jobs: VecDeque<Arc<SyncJob>>,
+    live_helpers: usize,
+    idle_helpers: usize,
+    stopped: bool,
+    handles: Vec<JoinHandle<()>>,
+}
+
+struct SyncPoolInner {
+    mu: Mutex<SyncPoolState>,
+    cond: Condvar,
+}
+
+/// 100%-safe, lazy, idle-reaping thread pool for parallel group-sync fsyncs.
+///
+/// Replaces per-pass `std::thread::scope` thread creation:
+/// - Caller thread always acts as worker #0, so `items.len() <= 1` executes
+///   inline with zero mutex locks and zero helper wakeups.
+/// - Up to `SYNC_POOL_HELPERS` (3) helper threads spawn lazily on multi-item
+///   passes and automatically exit after `SYNC_POOL_IDLE_TIMEOUT` (15 s) idle,
+///   preserving zero idle threads and 0 ctxsw/s on idle daemons.
+struct SyncPool {
+    inner: Arc<SyncPoolInner>,
+}
+
+impl SyncPool {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(SyncPoolInner {
+                mu: Mutex::new(SyncPoolState {
+                    jobs: VecDeque::new(),
+                    live_helpers: 0,
+                    idle_helpers: 0,
+                    stopped: false,
+                    handles: Vec::new(),
+                }),
+                cond: Condvar::new(),
+            }),
+        }
+    }
+
+    fn run(&self, work: SyncWork) -> Arc<SyncJob> {
+        let len = work.len();
+        let job = SyncJob::new(work);
+        if len <= 1 {
+            if len == 1 {
+                job.drain();
+            }
+            return job;
+        }
+
+        let helpers_wanted = (len - 1).min(SYNC_POOL_HELPERS);
+        let mut submitted = false;
+        {
+            let mut st = self.inner.mu.lock();
+            if !st.stopped {
+                st.handles.retain(|h| !h.is_finished());
+                st.jobs.push_back(Arc::clone(&job));
+                submitted = true;
+                let need_spawn = helpers_wanted
+                    .saturating_sub(st.idle_helpers)
+                    .min(SYNC_POOL_HELPERS.saturating_sub(st.live_helpers));
+                for _ in 0..need_spawn {
+                    let inner = Arc::clone(&self.inner);
+                    if let Ok(handle) = thread::Builder::new()
+                        .name("minicrond-log-fsync".to_string())
+                        .spawn(move || sync_pool_worker(inner))
+                    {
+                        st.live_helpers += 1;
+                        st.handles.push(handle);
+                    } else {
+                        break;
+                    }
+                }
+                if helpers_wanted == 1 {
+                    self.inner.cond.notify_one();
+                } else {
+                    self.inner.cond.notify_all();
+                }
+            }
+        }
+
+        // Caller always participates as worker #0.
+        job.drain();
+        job.wait_done();
+
+        if submitted {
+            let mut st = self.inner.mu.lock();
+            st.jobs.retain(|j| !Arc::ptr_eq(j, &job));
+        }
+        job
+    }
+
+    fn shutdown(&self) {
+        let handles = {
+            let mut st = self.inner.mu.lock();
+            st.stopped = true;
+            self.inner.cond.notify_all();
+            std::mem::take(&mut st.handles)
+        };
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+}
+
+fn sync_pool_worker(inner: Arc<SyncPoolInner>) {
+    struct HelperGuard<'a>(&'a SyncPoolInner);
+    impl Drop for HelperGuard<'_> {
+        fn drop(&mut self) {
+            let mut st = self.0.mu.lock();
+            st.live_helpers = st.live_helpers.saturating_sub(1);
+        }
+    }
+    let _guard = HelperGuard(&inner);
+
+    loop {
+        let job = {
+            let mut st = inner.mu.lock();
+            loop {
+                while let Some(front) = st.jobs.front() {
+                    if front.next.load(Ordering::Relaxed) >= front.work.len() {
+                        st.jobs.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(front) = st.jobs.front() {
+                    break Arc::clone(front);
+                }
+                if st.stopped {
+                    return;
+                }
+                st.idle_helpers += 1;
+                let wait_res = inner.cond.wait_for(&mut st, SYNC_POOL_IDLE_TIMEOUT);
+                st.idle_helpers = st.idle_helpers.saturating_sub(1);
+                if wait_res.timed_out() && st.jobs.is_empty() {
+                    return;
+                }
+            }
+        };
+        job.drain();
+    }
+}
 
 fn sync_timer_loop(weak: Weak<Store>) {
     loop {
@@ -5609,28 +6828,6 @@ fn join_workers_with_cancel(
     timed_out
 }
 
-fn parallel_do<T: Sync>(items: &[T], f: impl Fn(&T) + Sync) {
-    if items.len() <= 1 {
-        for item in items {
-            f(item);
-        }
-        return;
-    }
-    let next = AtomicUsize::new(0);
-    let n_workers = SEAL_SYNC_WORKERS.min(items.len());
-    thread::scope(|s| {
-        for _ in 0..n_workers {
-            s.spawn(|| loop {
-                let idx = next.fetch_add(1, Ordering::Relaxed);
-                if idx >= items.len() {
-                    break;
-                }
-                f(&items[idx]);
-            });
-        }
-    });
-}
-
 fn read_orphan_index(base: &Path) -> Result<(Index, HashMap<i32, ChunkMeta>), LogStoreError> {
     let mut sealed = HashMap::new();
     let b = match fs::read(index_path(base)) {
@@ -5678,13 +6875,6 @@ fn write_stub_index(base: &Path, orig: &Index, open: i32) -> io::Result<()> {
         f.write_all(&b)?;
     }
     fs::rename(&tmp, index_path(base))
-}
-
-fn remove_short_buffer(base: &Path, r: &RunBatch) -> io::Result<()> {
-    for c in &r.chunks {
-        remove_file_if_exists(&chunk_path(base, c.number))?;
-    }
-    remove_file_if_exists(&index_path(base))
 }
 
 fn join_errs(errs: Vec<String>) -> Option<String> {
@@ -5847,7 +7037,7 @@ mod tests {
         assert!(decode_frame(&mut cur).unwrap().is_none());
         assert_eq!(f1.payload, b"line 1");
         assert_eq!(f2.payload, b"line 2");
-        assert_eq!(plain_records(&plain_bytes).unwrap(), decoded_stream);
+        assert_eq!(plain_records(&plain_bytes).unwrap().as_ref(), decoded_stream.as_slice());
 
         // Index JSON matches Go schema.
         let idx_raw: serde_json::Value =
@@ -6758,6 +7948,125 @@ mod tests {
 
         *store.sync_file_hook.write() = None;
         store.close("sf1").unwrap();
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn stream_cctx_large_frames_rotation_and_sync_pool_multi_writer() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+        store.plain_limit.store(256, Ordering::Relaxed);
+        store.set_group_sync(Duration::from_millis(50), 1 << 20);
+
+        // Multi-writer batch exercising SyncPool (parallel writer syncs + sealed
+        // file syncs + root_fd dir fsync) and StreamCCtx large-frame (>64 KiB)
+        // streaming + saved_enc reuse across chunk rotations.
+        let mut writers = Vec::new();
+        for i in 0..6 {
+            let id = format!("pool{i}");
+            let w = store
+                .open(&id, "j", KIND_JOB, WriterOptions::default())
+                .unwrap();
+            assert!(!w.is_frame_sync());
+            writers.push((id, w));
+        }
+
+        // Write large compressible + incompressible payloads (>64 KiB) to pool0
+        // so StreamCCtx loops over multiple 32 KiB scratch chunks and reuses saved_enc.
+        let big_ascii = payload_bytes(96 << 10);
+        let big_rand = random_incompressible(96 << 10, 4242);
+        writers[0].1.write(STDOUT, &big_ascii, 0).unwrap();
+        writers[0].1.write(STDOUT, &big_rand, 0).unwrap();
+        for (id, w) in &writers[1..] {
+            w.write(STDOUT, format!("msg-{id}").as_bytes(), 0).unwrap();
+        }
+        store.sync_all();
+
+        for (id, _) in &writers {
+            store.close(id).unwrap();
+        }
+        store.sync_all();
+
+        let frames0 = store.read("pool0", 0, 10, None).unwrap();
+        assert_eq!(frames0.len(), 2);
+        assert_eq!(frames0[0].payload, big_ascii);
+        assert_eq!(frames0[1].payload, big_rand);
+
+        for (id, _) in &writers[1..] {
+            let fs = store.read(id, 0, 10, None).unwrap();
+            assert_eq!(fs.len(), 1);
+            assert_eq!(fs[0].payload, format!("msg-{id}").as_bytes());
+        }
+
+        // Direct first-create index EEXIST fallback: pre-create <run>.json before
+        // closing a fresh writer and confirm tmp+rename overwrites it cleanly.
+        let w_ex = store
+            .open("eexist1", "j", KIND_JOB, WriterOptions::default())
+            .unwrap();
+        fs::write(index_path(&store.base("eexist1")), b"stale").unwrap();
+        w_ex.write(STDOUT, b"fresh", 0).unwrap();
+        store.close("eexist1").unwrap();
+        let idx_raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(index_path(&store.base("eexist1"))).unwrap()).unwrap();
+        assert_eq!(idx_raw["final"], true);
+        assert_eq!(store.read("eexist1", 0, 10, None).unwrap()[0].payload, b"fresh");
+
+        store.stop_archiver(None).unwrap();
+    }
+
+    #[test]
+    fn pipe_parser_batch_locked_mid_chunk_sync_and_utf8_edge_cases() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+        // Tiny sync_max_dirty forces mid-chunk lock release + sync + resume inside PipeParser::feed.
+        store.set_group_sync(Duration::from_secs(60), 64);
+        let syncs = Arc::new(AtomicI64::new(0));
+        let s2 = Arc::clone(&syncs);
+        *store.sync_file_hook.write() = Some(Arc::new(move |f: &File| {
+            s2.fetch_add(1, Ordering::Relaxed);
+            f.sync_all()
+        }));
+
+        let w = store
+            .open("mid1", "j", KIND_JOB, WriterOptions::default())
+            .unwrap();
+        let mut p = w.new_pipe_parser(STDOUT);
+        // Mix of valid ASCII, valid multibyte UTF-8, invalid UTF-8, split CRLF, and trailing partial.
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(b"ascii-line-1-padding-padding\n");
+        chunk.extend_from_slice("café-valid-utf8-line-2\n".as_bytes());
+        chunk.extend_from_slice(&[b'b', b'a', b'd', 0xff, b'\n']);
+        chunk.extend_from_slice(b"split-cr\r");
+        w.write_pipe_chunk(&mut p, &chunk, false).unwrap();
+        w.write_pipe_chunk(&mut p, b"\nlast-part", true).unwrap();
+
+        assert!(syncs.load(Ordering::Relaxed) >= 2);
+        let frames = store.read("mid1", 0, 20, None).unwrap();
+        assert_eq!(frames.len(), 5);
+        assert_eq!(frames[0].payload, b"ascii-line-1-padding-padding");
+        assert_eq!(frames[0].flags, 0);
+        assert_eq!(frames[1].payload, "café-valid-utf8-line-2".as_bytes());
+        assert_eq!(frames[1].flags, 0);
+        assert_eq!(frames[2].payload, &[b'b', b'a', b'd', 0xff]);
+        assert_eq!(frames[2].flags, FLAG_INVALID_UTF8);
+        assert_eq!(frames[3].payload, b"split-cr");
+        assert_eq!(frames[3].flags, 0);
+        assert_eq!(frames[4].payload, b"last-part");
+        assert_eq!(frames[4].flags, FLAG_PARTIAL);
+
+        // Also check frame_sync mode returns `is_frame_sync() == true` and fsyncs every line in a multi-line feed.
+        store.set_frame_sync(true);
+        let wf = store
+            .open("fs_pipe", "j", KIND_JOB, WriterOptions::default())
+            .unwrap();
+        assert!(wf.is_frame_sync());
+        let before = syncs.load(Ordering::Relaxed);
+        let mut pf = wf.new_pipe_parser(STDOUT);
+        wf.write_pipe_chunk(&mut pf, b"a\nb\nc\n", true).unwrap();
+        assert_eq!(syncs.load(Ordering::Relaxed) - before, 3);
+
+        store.close("mid1").unwrap();
+        store.close("fs_pipe").unwrap();
         store.stop_archiver(None).unwrap();
     }
 }

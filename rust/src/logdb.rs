@@ -333,6 +333,9 @@ impl LogDb {
     }
 
     /// Archives several runs in one transaction with an explicit archive timestamp (ADR-20).
+    ///
+    /// Hoists the cached `PUT_RUN_SQL` and `PUT_CHUNK_SQL` statements outside the
+    /// batch loop so a 32-run batch avoids 62 redundant statement-cache lookups.
     pub fn put_runs_at(
         &self,
         at: DateTime<Utc>,
@@ -344,18 +347,31 @@ impl LogDb {
         }
         let now_us = at.timestamp_micros();
         self.write_tx(cancel, |tx| {
+            let mut run_stmt = tx.prepare_cached(PUT_RUN_SQL)?;
+            let mut chunk_stmt = tx.prepare_cached(PUT_CHUNK_SQL)?;
             for batch in batches {
                 if batch.chunks.is_empty() {
                     continue;
                 }
-                put_chunks_in_tx(
-                    tx,
+                run_stmt.execute(params![
                     &batch.run_id,
                     &batch.job,
                     &batch.kind,
                     now_us,
-                    &batch.chunks,
-                )?;
+                    now_us
+                ])?;
+                for c in &batch.chunks {
+                    chunk_stmt.execute(params![
+                        &batch.run_id,
+                        c.number,
+                        c.first as i64,
+                        c.last as i64,
+                        c.raw_bytes,
+                        now_us,
+                        c.blob.as_slice(),
+                        c.file_bytes,
+                    ])?;
+                }
             }
             Ok(())
         })
@@ -882,10 +898,11 @@ impl LogDb {
         })
     }
 
-    /// Runs `f` on the writer connection with `PRAGMA busy_timeout=100`,
-    /// retrying while SQLite reports busy and elapsed < 5s and not canceled,
-    /// then restoring `PRAGMA busy_timeout=5000` (discarding the connection if
-    /// restore fails).
+    /// Runs `f` on the writer connection with a 100ms busy timeout via the
+    /// direct `sqlite3_busy_timeout` C API (avoiding SQL PRAGMA parsing on
+    /// every write transaction), retrying while SQLite reports busy and
+    /// elapsed < 5s and not canceled, then restoring the 5000ms busy timeout
+    /// (discarding the connection if restore fails).
     fn write_conn<T>(
         &self,
         cancel: Option<&CancellationToken>,
@@ -898,7 +915,7 @@ impl LogDb {
             if is_canceled(cancel) {
                 return Err(LogDbError::Canceled);
             }
-            conn.execute_batch(&format!("PRAGMA busy_timeout = {};", BUSY_SLICE.as_millis()))?;
+            conn.busy_timeout(BUSY_SLICE)?;
 
             let start = Instant::now();
             let result = loop {
@@ -946,7 +963,7 @@ impl LogDb {
         {
             return Err(LogDbError::Other("injected restore failure".to_string()));
         }
-        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        conn.busy_timeout(BUSY_TOTAL)?;
         Ok(())
     }
 }

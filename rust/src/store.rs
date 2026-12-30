@@ -9,7 +9,7 @@
 //! fallback & constraint/storage error separation, ADR-18 relaxed commits,
 //! and ADR-23 deferred history sync.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,16 +18,17 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use parking_lot::{Condvar, Mutex};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Statement, Transaction};
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 
 use crate::model::{
     canonical_definition, to_go_json_string, AlertChannel, Definition, InvalidAlertChannelError,
     ResourceUsage, Run, WorkerExhaustion, MAX_ALERT_CHANNELS, SOURCE_CONFIG,
 };
 use crate::sqlite::{
-    self, begin_immediate, PoolStats, ReaderPool, SqliteError, WriterPool, METADATA_APP_ID,
-    SCHEMA_VERSION as SQLITE_SCHEMA_VERSION,
+    self, begin_immediate, PoolStats, ReaderPool, SqliteError, SyncMode, WriterPool,
+    METADATA_APP_ID, SCHEMA_VERSION as SQLITE_SCHEMA_VERSION,
 };
 use crate::{log_error, log_info, log_warn};
 
@@ -40,6 +41,20 @@ pub const SCHEMA_VERSION: i32 = SQLITE_SCHEMA_VERSION;
 /// How long a relaxed history commit may stay unsynced before a single
 /// `synchronous=FULL` commit makes all prior WAL frames durable (ADR-23).
 const HISTORY_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long an idle `"minicrond-meta-writer"` thread waits after draining all
+/// queued writes and flushing deferred history before returning its connection
+/// to [`WriterPool`] and exiting (zero idle CPU, wakeups, and threads).
+const META_WRITER_IDLE_EXIT: Duration = Duration::from_secs(5);
+
+/// Maximum number of pending async commands queued for `"minicrond-meta-writer"`
+/// before rejecting new submissions as storage-unavailable (ADR-16 bounded
+/// memory).
+const MAX_META_QUEUE: usize = 4096;
+
+/// Maximum number of contiguous ready relaxed writes combined into one
+/// opportunistic `BEGIN IMMEDIATE ... COMMIT` group commit.
+const MAX_META_BATCH: usize = 64;
 
 /// Environment variable selecting the history durability mode at store open.
 /// Only `"commit"` is recognized (disables deferred sync for `create_run` and
@@ -394,8 +409,9 @@ pub fn queue_payload_bytes(r: &Run, idem: Option<&Idempotency>) -> i64 {
 
 enum Backend {
     ReadWrite {
-        writer: WriterPool,
+        writer: Arc<WriterPool>,
         reader: ReaderPool,
+        meta: Arc<MetaWriter>,
     },
     ReadOnly {
         reader: ReaderPool,
@@ -408,10 +424,24 @@ impl Backend {
         f: impl FnOnce(&mut Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         match self {
-            Backend::ReadWrite { writer, .. } => writer.with_conn(f),
+            Backend::ReadWrite { meta, .. } => meta.with_writer(f),
             Backend::ReadOnly { reader } => {
                 let mut guard = reader.get()?;
                 f(&mut guard)
+            }
+        }
+    }
+
+    fn with_writer_discard_on_bad<T>(
+        &self,
+        f: impl FnOnce(&mut Connection, &mut bool) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        match self {
+            Backend::ReadWrite { meta, .. } => meta.with_writer_discard_on_bad(f),
+            Backend::ReadOnly { reader } => {
+                let mut guard = reader.get()?;
+                let mut discard = false;
+                f(&mut guard, &mut discard)
             }
         }
     }
@@ -428,49 +458,212 @@ impl Backend {
 
     fn pool_stats(&self) -> (PoolStats, PoolStats) {
         match self {
-            Backend::ReadWrite { writer, reader } => (writer.stats(), reader.stats()),
+            Backend::ReadWrite { writer, reader, .. } => (writer.stats(), reader.stats()),
             Backend::ReadOnly { reader } => (reader.stats(), reader.stats()),
         }
     }
 
-    fn close(&self) {
+    fn history_sync_stats(&self) -> HistorySyncStats {
         match self {
-            Backend::ReadWrite { writer, reader } => {
+            Backend::ReadWrite { meta, .. } => meta.history_stats(),
+            Backend::ReadOnly { .. } => HistorySyncStats::default(),
+        }
+    }
+
+    fn is_deferred(&self) -> bool {
+        match self {
+            Backend::ReadWrite { meta, .. } => meta.deferred,
+            Backend::ReadOnly { .. } => false,
+        }
+    }
+
+    fn mark_history_dirty(&self) {
+        if let Backend::ReadWrite { meta, .. } = self {
+            meta.mark_dirty();
+        }
+    }
+
+    fn record_relaxed_history_write(&self) {
+        if let Backend::ReadWrite { meta, .. } = self {
+            meta.mu.lock().relaxed_writes += 1;
+        }
+    }
+
+    fn submit(&self, kind: MetaCmdKind) -> oneshot::Receiver<Result<(), StoreError>> {
+        match self {
+            Backend::ReadWrite { meta, .. } => meta.submit(kind),
+            Backend::ReadOnly { .. } => {
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(Err(readonly_storage_error()));
+                rx
+            }
+        }
+    }
+
+    fn close(&self) -> Result<(), StoreError> {
+        match self {
+            Backend::ReadWrite {
+                writer,
+                reader,
+                meta,
+            } => {
+                let sync_res = meta.close();
                 reader.close();
                 writer.close();
+                sync_res
             }
             Backend::ReadOnly { reader } => {
                 reader.close();
+                Ok(())
             }
         }
     }
 }
 
-struct HistorySyncState {
-    dirty: bool,
-    deadline: Option<Instant>,
-    closed: bool,
-    failing: bool,
-    thread_spawned: bool,
+/// Returns the storage-unavailable error used when an async write targets a
+/// read-only metadata database (`Backend::ReadOnly`, ADR-16). Distinct from
+/// [`StoreError::ReadOnly`], which denotes a config-owned definition refusal.
+fn readonly_storage_error() -> StoreError {
+    StoreError::Sqlite(SqliteError::Other(
+        "attempt to write a readonly database".to_string(),
+    ))
+}
+
+/// Duplicates a batch-aborting [`StoreError`] for sibling commands in a rolled-
+/// back group commit while preserving `is_storage_unavailable()` semantics.
+fn duplicate_batch_error(err: &StoreError) -> StoreError {
+    match err {
+        StoreError::Sqlite(SqliteError::Closed) => StoreError::Sqlite(SqliteError::Closed),
+        StoreError::Sqlite(SqliteError::UnsupportedSchema(m)) => {
+            StoreError::UnsupportedSchema(m.clone())
+        }
+        StoreError::InvalidTransition => StoreError::InvalidTransition,
+        StoreError::ReadOnly => StoreError::ReadOnly,
+        StoreError::NotFound => StoreError::NotFound,
+        other => StoreError::Sqlite(SqliteError::Other(other.to_string())),
+    }
+}
+
+enum MetaCmdKind {
+    CreateRun {
+        run: Arc<Run>,
+        synced: bool,
+    },
+    StartRun {
+        id: String,
+        pid: i32,
+        pgid: i32,
+        start_id: String,
+        at_us: i64,
+    },
+    FinishRun {
+        id: String,
+        status: String,
+        reason: String,
+        code: Option<i32>,
+        signal: String,
+        at_us: i64,
+        bytes: i64,
+        truncated: bool,
+        usage: Option<ResourceUsage>,
+        synced: bool,
+    },
+    SetScheduleState {
+        definition_id: i64,
+        hash: String,
+        anchor_us: i64,
+        last_us: Option<i64>,
+        next_us: Option<i64>,
+    },
+}
+
+impl MetaCmdKind {
+    fn is_relaxed(&self, deferred: bool, sync_full: bool) -> bool {
+        match self {
+            MetaCmdKind::StartRun { .. } | MetaCmdKind::SetScheduleState { .. } => true,
+            MetaCmdKind::CreateRun { synced, .. } | MetaCmdKind::FinishRun { synced, .. } => {
+                !synced && (deferred || !sync_full)
+            }
+        }
+    }
+
+    fn is_history_write(&self) -> bool {
+        matches!(
+            self,
+            MetaCmdKind::CreateRun { .. } | MetaCmdKind::FinishRun { .. }
+        )
+    }
+}
+
+struct MetaCmd {
+    kind: MetaCmdKind,
+    reply: oneshot::Sender<Result<(), StoreError>>,
+}
+
+/// Coordinates exclusive handoff of the single writer `Connection` between the
+/// lazy `"minicrond-meta-writer"` actor and cold synchronous `with_writer`
+/// callers.
+enum BorrowHandoff {
+    /// Normal running state: the actor owns the connection on its stack.
+    ActorOwned,
+    /// The actor has dropped its stack statements, restored `SyncMode::Full`
+    /// (when configured), and yielded ownership for waiting borrowers.
+    Available(Option<Connection>),
+    /// A cold caller currently owns the borrowed connection outside `mu`.
+    BorrowerActive,
+}
+
+struct MetaWriterState {
+    queue: VecDeque<MetaCmd>,
+    thread_running: bool,
     join_handle: Option<JoinHandle<()>>,
+    closing: bool,
+    closed: bool,
+    /// Number of cold `with_writer` callers currently using `WriterPool`
+    /// directly while `thread_running == false`. A freshly spawned actor waits
+    /// until this reaches 0 before checking out the connection.
+    direct_users: usize,
+    /// Number of cold `with_writer` callers waiting for or holding the
+    /// borrowed connection while `thread_running == true`.
+    borrow_waiters: usize,
+    handoff: BorrowHandoff,
+    close_sync_result: Option<Result<(), StoreError>>,
+
+    // ADR-23 deferred history sync state.
+    dirty: bool,
+    sync_deadline: Option<Instant>,
+    failing: bool,
     interval: Duration,
+    idle_timeout: Duration,
     relaxed_writes: u64,
     syncs: u64,
     failures: u64,
 }
 
-struct HistorySync {
+/// Unified lazy, idle-exiting metadata writer actor (`"minicrond-meta-writer"`)
+/// combining hot-path async run/schedule writes (zero-delay opportunistic group
+/// commit, connection-level `PRAGMA synchronous` tracking, stack-owned prepared
+/// statements) with ADR-23 deferred history sync in at most one background
+/// thread (zero threads when idle).
+///
+/// Lock hierarchy (strictly acyclic): `close_mu -> mu -> writer.mu`.
+struct MetaWriter {
+    writer: Arc<WriterPool>,
+    sync_full: bool,
     deferred: bool,
-    /// Serializes sync writes with `close()` so a background sync never writes
-    /// to a closed database.
-    sync_mu: Mutex<()>,
-    mu: Mutex<HistorySyncState>,
+    /// Serializes concurrent `close()` calls so only one caller joins the actor
+    /// and executes any fallback final sync.
+    close_mu: Mutex<()>,
+    mu: Mutex<MetaWriterState>,
+    /// Wakes the actor thread (new work, borrow return, direct user exit, close).
     cond: Condvar,
+    /// Wakes cold `with_writer` callers waiting for connection handoff.
+    borrow_cond: Condvar,
 }
 
-impl HistorySync {
-    fn new(sync_full: bool, read_only: bool, env_override: Option<&str>) -> Self {
-        let mut deferred = sync_full && !read_only;
+impl MetaWriter {
+    fn new(writer: Arc<WriterPool>, sync_full: bool, env_override: Option<&str>) -> Self {
+        let mut deferred = sync_full;
         if let Some(v) = env_override {
             if !v.is_empty() {
                 if v == "commit" {
@@ -484,145 +677,1169 @@ impl HistorySync {
             }
         }
         Self {
+            writer,
+            sync_full,
             deferred,
-            sync_mu: Mutex::new(()),
-            mu: Mutex::new(HistorySyncState {
-                dirty: false,
-                deadline: None,
-                closed: false,
-                failing: false,
-                thread_spawned: false,
+            close_mu: Mutex::new(()),
+            mu: Mutex::new(MetaWriterState {
+                queue: VecDeque::new(),
+                thread_running: false,
                 join_handle: None,
+                closing: false,
+                closed: false,
+                direct_users: 0,
+                borrow_waiters: 0,
+                handoff: BorrowHandoff::ActorOwned,
+                close_sync_result: None,
+                dirty: false,
+                sync_deadline: None,
+                failing: false,
                 interval: HISTORY_SYNC_INTERVAL,
+                idle_timeout: META_WRITER_IDLE_EXIT,
                 relaxed_writes: 0,
                 syncs: 0,
                 failures: 0,
             }),
             cond: Condvar::new(),
+            borrow_cond: Condvar::new(),
         }
     }
 
-    fn mark_dirty(self: &Arc<Self>, backend: &Arc<Backend>) {
+    fn spawn_actor_locked(self: &Arc<Self>, st: &mut MetaWriterState) -> io::Result<()> {
+        let prev_handle = st.join_handle.take();
+        st.thread_running = true;
+        let bg_meta = Arc::clone(self);
+        match thread::Builder::new()
+            .name("minicrond-meta-writer".to_string())
+            .spawn(move || meta_writer_loop(bg_meta, prev_handle))
+        {
+            Ok(handle) => {
+                st.join_handle = Some(handle);
+                Ok(())
+            }
+            Err(err) => {
+                st.thread_running = false;
+                Err(err)
+            }
+        }
+    }
+
+    fn submit(self: &Arc<Self>, kind: MetaCmdKind) -> oneshot::Receiver<Result<(), StoreError>> {
+        let (tx, rx) = oneshot::channel();
+        let mut st = self.mu.lock();
+        if st.closing || st.closed {
+            drop(st);
+            let _ = tx.send(Err(StoreError::Sqlite(SqliteError::Closed)));
+            return rx;
+        }
+        if st.queue.len() >= MAX_META_QUEUE {
+            // Reap timed-out/cancelled callers before rejecting on queue full.
+            st.queue.retain(|c| !c.reply.is_closed());
+            if st.queue.len() >= MAX_META_QUEUE {
+                drop(st);
+                let _ = tx.send(Err(StoreError::Sqlite(SqliteError::Other(
+                    "metadata writer queue full".to_string(),
+                ))));
+                return rx;
+            }
+        }
+        if !st.thread_running {
+            if let Err(err) = self.spawn_actor_locked(&mut st) {
+                drop(st);
+                let _ = tx.send(Err(StoreError::Io(err)));
+                return rx;
+            }
+        }
+        st.queue.push_back(MetaCmd { kind, reply: tx });
+        self.cond.notify_one();
+        rx
+    }
+
+    fn mark_dirty(self: &Arc<Self>) {
         if !self.deferred {
             return;
         }
-        let mut state = self.mu.lock();
-        state.dirty = true;
-        if state.deadline.is_none() && !state.closed {
-            state.deadline = Some(Instant::now() + state.interval);
-            if !state.thread_spawned {
-                state.thread_spawned = true;
-                let bg_backend = Arc::clone(backend);
-                let bg_history = Arc::clone(self);
-                match thread::Builder::new()
-                    .name("minicrond-history-sync".to_string())
-                    .spawn(move || history_sync_loop(bg_backend, bg_history))
-                {
-                    Ok(handle) => {
-                        state.join_handle = Some(handle);
-                    }
-                    Err(err) => {
-                        state.thread_spawned = false;
-                        state.deadline = None;
-                        log_error!(
-                            "spawning deferred history sync thread failed",
-                            "error" => err,
-                        );
-                    }
+        let mut st = self.mu.lock();
+        st.dirty = true;
+        if st.sync_deadline.is_none() && !st.closing && !st.closed {
+            st.sync_deadline = Some(Instant::now() + st.interval);
+            if !st.thread_running {
+                if let Err(err) = self.spawn_actor_locked(&mut st) {
+                    st.sync_deadline = None;
+                    log_error!(
+                        "spawning metadata writer thread for deferred history sync failed",
+                        "error" => err,
+                    );
+                    return;
                 }
             }
             self.cond.notify_one();
         }
     }
 
-    fn stats(&self) -> HistorySyncStats {
-        let state = self.mu.lock();
+    fn history_stats(&self) -> HistorySyncStats {
+        let st = self.mu.lock();
         HistorySyncStats {
             deferred: self.deferred,
-            dirty: state.dirty,
-            armed: state.deadline.is_some(),
-            relaxed_writes: state.relaxed_writes,
-            syncs: state.syncs,
-            failures: state.failures,
+            dirty: st.dirty,
+            armed: st.sync_deadline.is_some(),
+            relaxed_writes: st.relaxed_writes,
+            syncs: st.syncs,
+            failures: st.failures,
         }
     }
-}
 
-fn history_sync_loop(backend: Arc<Backend>, history: Arc<HistorySync>) {
-    loop {
-        {
-            let mut state = history.mu.lock();
-            loop {
-                if state.closed {
-                    return;
-                }
-                match state.deadline {
-                    None => {
-                        // Clean and disarmed: zero CPU and zero wakeups while idle.
-                        history.cond.wait(&mut state);
+    fn with_writer<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.with_writer_inner(false, |conn, _discard| f(conn))
+    }
+
+    fn with_writer_discard_on_bad<T>(
+        &self,
+        f: impl FnOnce(&mut Connection, &mut bool) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.with_writer_inner(true, f)
+    }
+
+    fn with_writer_inner<T, F>(&self, default_discard: bool, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut Connection, &mut bool) -> Result<T, StoreError>,
+    {
+        let mut st = self.mu.lock();
+        loop {
+            if st.closing || st.closed {
+                return Err(StoreError::Sqlite(SqliteError::Closed));
+            }
+            if !st.thread_running {
+                // Fast path: actor is idle/unspawned. Pin `direct_users` so a
+                // concurrently spawned actor waits for us before checking out
+                // the connection from `WriterPool`.
+                st.direct_users += 1;
+                drop(st);
+
+                struct DirectUserGuard<'a>(&'a MetaWriter);
+                impl Drop for DirectUserGuard<'_> {
+                    fn drop(&mut self) {
+                        let mut st = self.0.mu.lock();
+                        st.direct_users -= 1;
+                        if st.direct_users == 0 {
+                            self.0.cond.notify_all();
+                        }
                     }
-                    Some(deadline) => {
-                        if Instant::now() >= deadline {
-                            state.deadline = None;
+                }
+                let _direct = DirectUserGuard(self);
+
+                return if default_discard {
+                    self.writer.with_conn_discard_on_bad(f)
+                } else {
+                    self.writer.with_conn(|conn| {
+                        let mut discard = false;
+                        f(conn, &mut discard)
+                    })
+                };
+            }
+
+            // Actor is running: request a clean `SyncMode::Full` handoff.
+            st.borrow_waiters += 1;
+            self.cond.notify_one();
+
+            let wait_start = Instant::now();
+            let mut waited = false;
+            loop {
+                match std::mem::replace(&mut st.handoff, BorrowHandoff::ActorOwned) {
+                    BorrowHandoff::Available(conn_opt) => {
+                        st.handoff = BorrowHandoff::BorrowerActive;
+                        drop(st);
+                        if waited {
+                            let ns = wait_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                            self.writer.record_wait(ns);
+                        }
+                        return self.run_borrowed(conn_opt, default_discard, f);
+                    }
+                    other => {
+                        st.handoff = other;
+                        if !st.thread_running {
+                            // Actor exited before handing off; release our
+                            // reservation and re-evaluate in the outer loop.
+                            st.borrow_waiters -= 1;
+                            if st.borrow_waiters == 0 {
+                                self.cond.notify_all();
+                            }
                             break;
                         }
-                        history.cond.wait_until(&mut state, deadline);
+                        waited = true;
+                        self.borrow_cond.wait(&mut st);
                     }
                 }
             }
         }
-        let _ = sync_history(&backend, &history, false);
+    }
+
+    fn run_borrowed<T, F>(
+        &self,
+        conn_opt: Option<Connection>,
+        default_discard: bool,
+        f: F,
+    ) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut Connection, &mut bool) -> Result<T, StoreError>,
+    {
+        /// RAII guard guaranteeing the borrowed connection (or `None` on
+        /// discard/panic unwind) is always returned to the handoff slot and the
+        /// next borrower or actor is woken.
+        struct BorrowReturnGuard<'a> {
+            meta: &'a MetaWriter,
+            conn: Option<Connection>,
+            discard: bool,
+        }
+        impl Drop for BorrowReturnGuard<'_> {
+            fn drop(&mut self) {
+                let default_sync = SyncMode::from_sync_full(self.meta.sync_full);
+                let conn_to_return = if self.discard {
+                    drop(self.conn.take());
+                    self.meta.writer.return_conn(None, default_sync);
+                    None
+                } else if let Some(c) = self.conn.take() {
+                    if !c.is_autocommit() {
+                        drop(c);
+                        self.meta.writer.return_conn(None, default_sync);
+                        None
+                    } else {
+                        self.meta.writer.set_in_use(false);
+                        Some(c)
+                    }
+                } else {
+                    self.meta.writer.set_in_use(false);
+                    None
+                };
+
+                let mut st = self.meta.mu.lock();
+                st.handoff = BorrowHandoff::Available(conn_to_return);
+                st.borrow_waiters -= 1;
+                if st.borrow_waiters > 0 {
+                    self.meta.borrow_cond.notify_one();
+                } else {
+                    self.meta.cond.notify_one();
+                }
+            }
+        }
+
+        let mut guard = BorrowReturnGuard {
+            meta: self,
+            conn: conn_opt,
+            discard: default_discard,
+        };
+
+        if guard.conn.is_none() {
+            let (conn, mode) = self.writer.take_conn().map_err(StoreError::from)?;
+            if self.sync_full && mode != SyncMode::Full {
+                let mut m = mode;
+                let mut discard = false;
+                if let Err(err) = ensure_sync(&conn, &mut m, SyncMode::Full, true, &mut discard) {
+                    drop(conn);
+                    self.writer.return_conn(None, SyncMode::Full);
+                    return Err(err);
+                }
+            }
+            guard.conn = Some(conn);
+        } else {
+            self.writer.set_in_use(true);
+        }
+
+        let conn = guard.conn.as_mut().expect("connection opened above");
+        let mut discard = false;
+        let res = f(conn, &mut discard);
+        guard.discard = discard;
+        res
+    }
+
+    fn close(&self) -> Result<(), StoreError> {
+        let _close_guard = self.close_mu.lock();
+        let handle = {
+            let mut st = self.mu.lock();
+            if st.closed {
+                return Ok(());
+            }
+            st.closing = true;
+            st.sync_deadline = None;
+            self.cond.notify_all();
+            self.borrow_cond.notify_all();
+            st.join_handle.take()
+        };
+
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+
+        let fallback_dirty = {
+            let mut st = self.mu.lock();
+            while st.thread_running || st.direct_users > 0 {
+                self.cond.wait(&mut st);
+            }
+            if st.closed {
+                return Ok(());
+            }
+            if let Some(res) = st.close_sync_result.take() {
+                st.closed = true;
+                st.sync_deadline = None;
+                return res;
+            }
+            let dirty = self.deferred && st.dirty;
+            if dirty {
+                st.dirty = false;
+                st.sync_deadline = None;
+            } else {
+                st.closed = true;
+                st.sync_deadline = None;
+            }
+            dirty
+        };
+
+        if !fallback_dirty {
+            return Ok(());
+        }
+
+        // Fallback final sync when `dirty` was marked while no actor thread was
+        // running (e.g. thread spawn failed earlier).
+        let ts = now_us().to_string();
+        let res = self.writer.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(HISTORY_SYNC_SQL)?;
+            stmt.execute(params![ts])?;
+            Ok(())
+        });
+
+        let mut st = self.mu.lock();
+        match &res {
+            Ok(()) => {
+                st.syncs += 1;
+                if st.failing {
+                    st.failing = false;
+                    log_info!("syncing deferred run history recovered");
+                }
+            }
+            Err(err) => {
+                st.failures += 1;
+                st.dirty = true;
+                if !st.failing {
+                    st.failing = true;
+                    log_error!(
+                        "syncing deferred run history failed; recent run rows and terminal states survive a daemon crash but not yet a power loss; retrying",
+                        "error" => err,
+                        "retry_in" => format!("{}ms", st.interval.as_millis()),
+                    );
+                }
+            }
+        }
+        st.closed = true;
+        st.sync_deadline = None;
+        res
     }
 }
 
-fn sync_history(backend: &Backend, history: &HistorySync, final_sync: bool) -> Result<(), StoreError> {
-    let _sync_guard = history.sync_mu.lock();
-    {
-        let mut state = history.mu.lock();
-        if !final_sync {
-            state.deadline = None;
+/// Switches `PRAGMA synchronous` only when `sync_full` is enabled and the
+/// tracked connection mode differs from `want`. Marks `*discard = true` if the
+/// pragma fails so the connection is closed and reopened cleanly.
+fn ensure_sync(
+    conn: &Connection,
+    current_sync: &mut SyncMode,
+    want: SyncMode,
+    sync_full: bool,
+    discard: &mut bool,
+) -> Result<(), StoreError> {
+    if !sync_full || *current_sync == want {
+        return Ok(());
+    }
+    let sql = match want {
+        SyncMode::Normal => "PRAGMA synchronous=NORMAL",
+        SyncMode::Full => "PRAGMA synchronous=FULL",
+    };
+    if let Err(err) = conn.execute_batch(sql) {
+        *discard = true;
+        return Err(StoreError::from(err));
+    }
+    *current_sync = want;
+    Ok(())
+}
+
+/// Lazily prepared stack-owned SQLite statements bound to the actor's active
+/// connection borrow. Dropped immediately before connection handoff or discard
+/// (100% safe Rust, zero statement-cache hash lookups on the hot path).
+struct PreparedStmts<'conn> {
+    conn: &'conn Connection,
+    create_run: Option<Statement<'conn>>,
+    start_run: Option<Statement<'conn>>,
+    finish_run: Option<Statement<'conn>>,
+    set_schedule_state: Option<Statement<'conn>>,
+    history_sync: Option<Statement<'conn>>,
+    begin_immediate: Option<Statement<'conn>>,
+    commit: Option<Statement<'conn>>,
+    rollback: Option<Statement<'conn>>,
+}
+
+fn get_or_prepare<'a, 'conn>(
+    slot: &'a mut Option<Statement<'conn>>,
+    conn: &'conn Connection,
+    sql: &str,
+) -> rusqlite::Result<&'a mut Statement<'conn>> {
+    if slot.is_none() {
+        *slot = Some(conn.prepare(sql)?);
+    }
+    Ok(slot.as_mut().expect("prepared above"))
+}
+
+impl<'conn> PreparedStmts<'conn> {
+    fn new(conn: &'conn Connection) -> Self {
+        Self {
+            conn,
+            create_run: None,
+            start_run: None,
+            finish_run: None,
+            set_schedule_state: None,
+            history_sync: None,
+            begin_immediate: None,
+            commit: None,
+            rollback: None,
         }
-        if !state.dirty || (state.closed && !final_sync) {
-            return Ok(());
-        }
-        // Cleared before the write: a relaxed commit landing concurrently marks
-        // dirty again and arms the next sync.
-        state.dirty = false;
     }
 
-    let ts = now_us().to_string();
-    let res = backend.with_writer(|conn| {
-        let mut stmt = conn.prepare_cached(HISTORY_SYNC_SQL)?;
+    fn begin_immediate(&mut self) -> Result<(), StoreError> {
+        let stmt = get_or_prepare(&mut self.begin_immediate, self.conn, "BEGIN IMMEDIATE")?;
+        stmt.execute([])?;
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<(), StoreError> {
+        let stmt = get_or_prepare(&mut self.commit, self.conn, "COMMIT")?;
+        stmt.execute([])?;
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<(), StoreError> {
+        let stmt = get_or_prepare(&mut self.rollback, self.conn, "ROLLBACK")?;
+        stmt.execute([])?;
+        Ok(())
+    }
+
+    fn exec_history_sync(&mut self, ts: &str) -> Result<(), StoreError> {
+        let stmt = get_or_prepare(&mut self.history_sync, self.conn, HISTORY_SYNC_SQL)?;
         stmt.execute(params![ts])?;
         Ok(())
-    });
+    }
 
-    let mut state = history.mu.lock();
+    fn exec_cmd(&mut self, kind: &MetaCmdKind) -> Result<(), StoreError> {
+        match kind {
+            MetaCmdKind::CreateRun { run, .. } => {
+                let stmt = get_or_prepare(&mut self.create_run, self.conn, CREATE_RUN_SQL)?;
+                exec_create_run_stmt(stmt, run)?;
+                Ok(())
+            }
+            MetaCmdKind::StartRun {
+                id,
+                pid,
+                pgid,
+                start_id,
+                at_us,
+            } => {
+                let stmt = get_or_prepare(&mut self.start_run, self.conn, START_RUN_SQL)?;
+                let n = stmt.execute(params![pid, pgid, start_id, at_us, id])?;
+                if n != 1 {
+                    return Err(StoreError::InvalidTransition);
+                }
+                Ok(())
+            }
+            MetaCmdKind::FinishRun {
+                id,
+                status,
+                reason,
+                code,
+                signal,
+                at_us,
+                bytes,
+                truncated,
+                usage,
+                ..
+            } => {
+                let stmt = get_or_prepare(&mut self.finish_run, self.conn, FINISH_RUN_SQL)?;
+                let (user, system, rss) = match usage {
+                    Some(u) => (
+                        Some(u.user_cpu_us),
+                        Some(u.system_cpu_us),
+                        Some(u.peak_rss_bytes),
+                    ),
+                    None => (None, None, None),
+                };
+                let n = stmt.execute(params![
+                    status,
+                    reason,
+                    code,
+                    null_str(signal),
+                    at_us,
+                    bytes,
+                    truncated,
+                    user,
+                    system,
+                    rss,
+                    id,
+                    status,
+                ])?;
+                if n != 1 {
+                    return Err(StoreError::InvalidTransition);
+                }
+                Ok(())
+            }
+            MetaCmdKind::SetScheduleState {
+                definition_id,
+                hash,
+                anchor_us,
+                last_us,
+                next_us,
+            } => {
+                let stmt = get_or_prepare(
+                    &mut self.set_schedule_state,
+                    self.conn,
+                    SET_SCHEDULE_STATE_SQL,
+                )?;
+                stmt.execute(params![definition_id, hash, anchor_us, last_us, next_us])?;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NextWork {
+    Borrow,
+    RunBatch,
+    RunSynced,
+    DeferredSync { final_sync: bool },
+    IdleExit,
+    CloseExit,
+}
+
+#[derive(Clone, Copy)]
+enum SessionExit {
+    BorrowRequested,
+    DiscardConn,
+    IdleTimeout,
+    Closing,
+    ClosingDiscard,
+}
+
+fn fail_all_cmds(batch: &mut Vec<MetaCmd>, err: StoreError) {
+    let mut primary = Some(err);
+    for cmd in batch.drain(..) {
+        let e = primary
+            .take()
+            .expect("primary error replenished with duplicate");
+        primary = Some(duplicate_batch_error(&e));
+        let _ = cmd.reply.send(Err(e));
+    }
+}
+
+fn run_deferred_sync(
+    meta: &MetaWriter,
+    conn: &Connection,
+    stmts: &mut PreparedStmts<'_>,
+    current_sync: &mut SyncMode,
+    final_sync: bool,
+) -> (Result<(), StoreError>, bool) {
+    {
+        let mut st = meta.mu.lock();
+        if !final_sync {
+            st.sync_deadline = None;
+        }
+        if !st.dirty || (st.closing && !final_sync) {
+            return (Ok(()), false);
+        }
+        // Cleared before writing so any concurrent write marks dirty again.
+        st.dirty = false;
+    }
+
+    let mut discard = false;
+    let res = match ensure_sync(conn, current_sync, SyncMode::Full, meta.sync_full, &mut discard) {
+        Ok(()) => {
+            let ts = now_us().to_string();
+            stmts.exec_history_sync(&ts)
+        }
+        Err(err) => Err(err),
+    };
+
+    let mut st = meta.mu.lock();
     match res {
         Err(err) => {
-            state.failures += 1;
-            state.dirty = true;
-            if !final_sync && !state.closed && state.deadline.is_none() {
-                state.deadline = Some(Instant::now() + state.interval);
-                history.cond.notify_one();
+            st.failures += 1;
+            st.dirty = true;
+            if !final_sync && !st.closing && st.sync_deadline.is_none() {
+                st.sync_deadline = Some(Instant::now() + st.interval);
             }
-            if !state.failing {
-                state.failing = true;
+            if !st.failing {
+                st.failing = true;
                 log_error!(
                     "syncing deferred run history failed; recent run rows and terminal states survive a daemon crash but not yet a power loss; retrying",
                     "error" => err,
-                    "retry_in" => format!("{}ms", state.interval.as_millis()),
+                    "retry_in" => format!("{}ms", st.interval.as_millis()),
                 );
             }
-            Err(err)
+            (Err(err), discard)
         }
         Ok(()) => {
-            state.syncs += 1;
-            if state.failing {
-                state.failing = false;
+            st.syncs += 1;
+            if st.failing {
+                st.failing = false;
                 log_info!("syncing deferred run history recovered");
             }
-            Ok(())
+            (Ok(()), discard)
+        }
+    }
+}
+
+/// Executes 2..=MAX_META_BATCH relaxed commands in one `BEGIN IMMEDIATE ...
+/// COMMIT` group commit. Returns `true` if the connection remains healthy in
+/// autocommit mode, or `false` if it must be discarded.
+fn exec_relaxed_batch(
+    meta: &MetaWriter,
+    conn: &Connection,
+    stmts: &mut PreparedStmts<'_>,
+    batch: &mut Vec<MetaCmd>,
+) -> bool {
+    if let Err(err) = stmts.begin_immediate() {
+        let healthy = conn.is_autocommit();
+        fail_all_cmds(batch, err);
+        return healthy;
+    }
+
+    let mut results: Vec<Result<(), StoreError>> = Vec::with_capacity(batch.len());
+    let mut abort_err: Option<StoreError> = None;
+
+    for cmd in batch.iter() {
+        match stmts.exec_cmd(&cmd.kind) {
+            Ok(()) => results.push(Ok(())),
+            Err(err) => {
+                // Statement-local constraint / InvalidTransition errors leave
+                // the enclosing transaction open so sibling commands commit.
+                let statement_local = (err.is_constraint_error()
+                    || matches!(err, StoreError::InvalidTransition))
+                    && !conn.is_autocommit();
+                if statement_local {
+                    results.push(Err(err));
+                } else {
+                    abort_err = Some(err);
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut healthy = true;
+
+    if abort_err.is_none() {
+        if let Err(commit_err) = stmts.commit() {
+            abort_err = Some(commit_err);
+        }
+    }
+
+    if let Some(err) = abort_err {
+        if !conn.is_autocommit() && (stmts.rollback().is_err() || !conn.is_autocommit()) {
+            healthy = false;
+        }
+        // Never send Ok(()) to any item when the batch transaction rolled back.
+        let mut primary_err = Some(err);
+        let mut next_err = || -> StoreError {
+            let e = primary_err
+                .take()
+                .expect("primary error replenished with duplicate");
+            primary_err = Some(duplicate_batch_error(&e));
+            e
+        };
+        let mut res_iter = results.into_iter();
+        for cmd in batch.drain(..) {
+            let reply_res = match res_iter.next() {
+                Some(Err(local_err)) => Err(local_err),
+                Some(Ok(())) | None => Err(next_err()),
+            };
+            let _ = cmd.reply.send(reply_res);
+        }
+        return healthy;
+    }
+
+    // COMMIT succeeded: update deferred history sync stats in one lock BEFORE
+    // sending replies so awaiting callers observe updated stats immediately.
+    if meta.deferred {
+        let mut any_ok = false;
+        let mut history_ok_count = 0u64;
+        for (cmd, res) in batch.iter().zip(results.iter()) {
+            if res.is_ok() {
+                any_ok = true;
+                if cmd.kind.is_history_write() {
+                    history_ok_count += 1;
+                }
+            }
+        }
+        if any_ok {
+            let mut st = meta.mu.lock();
+            st.dirty = true;
+            if st.sync_deadline.is_none() && !st.closing {
+                st.sync_deadline = Some(Instant::now() + st.interval);
+            }
+            st.relaxed_writes += history_ok_count;
+        }
+    }
+
+    for (cmd, res) in batch.drain(..).zip(results) {
+        let _ = cmd.reply.send(res);
+    }
+
+    conn.is_autocommit()
+}
+
+fn run_conn_session(
+    meta: &MetaWriter,
+    conn: &Connection,
+    current_sync: &mut SyncMode,
+) -> SessionExit {
+    let mut stmts = PreparedStmts::new(conn);
+    let mut batch: Vec<MetaCmd> = Vec::with_capacity(MAX_META_BATCH);
+
+    loop {
+        batch.clear();
+        let work = {
+            let mut st = meta.mu.lock();
+            let mut idle_deadline: Option<Instant> = None;
+            loop {
+                if st.borrow_waiters > 0 {
+                    break NextWork::Borrow;
+                }
+
+                // Keep ADR-23 ~2 s sync bounded even under continuous writes.
+                if !st.closing
+                    && st.dirty
+                    && meta.deferred
+                    && st.sync_deadline.is_some_and(|d| Instant::now() >= d)
+                {
+                    break NextWork::DeferredSync { final_sync: false };
+                }
+
+                let first = loop {
+                    match st.queue.pop_front() {
+                        Some(cmd) if cmd.reply.is_closed() => continue,
+                        other => break other,
+                    }
+                };
+
+                if let Some(first) = first {
+                    let relaxed = first.kind.is_relaxed(meta.deferred, meta.sync_full);
+                    batch.push(first);
+                    if relaxed {
+                        while batch.len() < MAX_META_BATCH {
+                            match st.queue.front() {
+                                None => break,
+                                Some(front) if front.reply.is_closed() => {
+                                    let _ = st.queue.pop_front();
+                                }
+                                Some(front)
+                                    if !front.kind.is_relaxed(meta.deferred, meta.sync_full) =>
+                                {
+                                    break;
+                                }
+                                Some(_) => {
+                                    batch.push(st.queue.pop_front().expect("checked front"));
+                                }
+                            }
+                        }
+                        break NextWork::RunBatch;
+                    }
+                    break NextWork::RunSynced;
+                }
+
+                if st.closing {
+                    if st.dirty && meta.deferred && st.close_sync_result.is_none() {
+                        break NextWork::DeferredSync { final_sync: true };
+                    }
+                    break NextWork::CloseExit;
+                }
+
+                if st.dirty && meta.deferred {
+                    idle_deadline = None;
+                    let interval = st.interval;
+                    let deadline = *st
+                        .sync_deadline
+                        .get_or_insert_with(|| Instant::now() + interval);
+                    if Instant::now() >= deadline {
+                        break NextWork::DeferredSync { final_sync: false };
+                    }
+                    meta.writer.set_in_use(false);
+                    meta.cond.wait_until(&mut st, deadline);
+                    continue;
+                }
+
+                let deadline =
+                    *idle_deadline.get_or_insert_with(|| Instant::now() + st.idle_timeout);
+                if Instant::now() >= deadline {
+                    break NextWork::IdleExit;
+                }
+                meta.writer.set_in_use(false);
+                let res = meta.cond.wait_until(&mut st, deadline);
+                if res.timed_out()
+                    && st.queue.is_empty()
+                    && !(st.dirty && meta.deferred)
+                    && st.borrow_waiters == 0
+                    && !st.closing
+                {
+                    break NextWork::IdleExit;
+                }
+            }
+        };
+
+        match work {
+            NextWork::Borrow => return SessionExit::BorrowRequested,
+            NextWork::IdleExit => return SessionExit::IdleTimeout,
+            NextWork::CloseExit => return SessionExit::Closing,
+
+            NextWork::DeferredSync { final_sync } => {
+                meta.writer.set_in_use(true);
+                let (res, discard) =
+                    run_deferred_sync(meta, conn, &mut stmts, current_sync, final_sync);
+                if final_sync {
+                    meta.mu.lock().close_sync_result = Some(res);
+                    return if discard {
+                        SessionExit::ClosingDiscard
+                    } else {
+                        SessionExit::Closing
+                    };
+                }
+                if discard {
+                    return SessionExit::DiscardConn;
+                }
+            }
+
+            NextWork::RunSynced => {
+                meta.writer.set_in_use(true);
+                let cmd = batch.pop().expect("RunSynced has one command");
+                let mut discard = false;
+                let res = match ensure_sync(
+                    conn,
+                    current_sync,
+                    SyncMode::Full,
+                    meta.sync_full,
+                    &mut discard,
+                ) {
+                    Ok(()) => stmts.exec_cmd(&cmd.kind),
+                    Err(err) => Err(err),
+                };
+                let _ = cmd.reply.send(res);
+                if discard || !conn.is_autocommit() {
+                    return SessionExit::DiscardConn;
+                }
+            }
+
+            NextWork::RunBatch => {
+                meta.writer.set_in_use(true);
+                let mut discard = false;
+                if let Err(err) = ensure_sync(
+                    conn,
+                    current_sync,
+                    SyncMode::Normal,
+                    meta.sync_full,
+                    &mut discard,
+                ) {
+                    fail_all_cmds(&mut batch, err);
+                    return SessionExit::DiscardConn;
+                }
+
+                if batch.len() == 1 {
+                    // Single relaxed write: zero-delay autocommit with no extra
+                    // BEGIN/COMMIT overhead.
+                    let cmd = batch.pop().expect("len == 1");
+                    let is_hist = cmd.kind.is_history_write();
+                    let res = stmts.exec_cmd(&cmd.kind);
+                    if meta.deferred && res.is_ok() {
+                        let mut st = meta.mu.lock();
+                        st.dirty = true;
+                        if st.sync_deadline.is_none() && !st.closing {
+                            st.sync_deadline = Some(Instant::now() + st.interval);
+                        }
+                        if is_hist {
+                            st.relaxed_writes += 1;
+                        }
+                    }
+                    let _ = cmd.reply.send(res);
+                    if !conn.is_autocommit() {
+                        return SessionExit::DiscardConn;
+                    }
+                } else if !exec_relaxed_batch(meta, conn, &mut stmts, &mut batch) {
+                    return SessionExit::DiscardConn;
+                }
+            }
+        }
+    }
+}
+
+fn meta_writer_loop(meta: Arc<MetaWriter>, prev_handle: Option<JoinHandle<()>>) {
+    // Reap any previously idle-exited actor thread handle without delaying the
+    // caller that triggered respawn.
+    if let Some(prev) = prev_handle {
+        let _ = prev.join();
+    }
+
+    /// Panic-unwind safety guard: declared before `conn_opt` so `conn_opt`
+    /// closes first on unwind, then `cleanup` discards the pool slot, clears
+    /// `thread_running`, fails stranded commands, and wakes all waiters.
+    struct ActorCleanupGuard {
+        meta: Arc<MetaWriter>,
+        armed: bool,
+    }
+    impl Drop for ActorCleanupGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            let default_sync = SyncMode::from_sync_full(self.meta.sync_full);
+            let mut st = self.meta.mu.lock();
+            self.meta.writer.return_conn(None, default_sync);
+            st.thread_running = false;
+            st.handoff = BorrowHandoff::ActorOwned;
+            while let Some(cmd) = st.queue.pop_front() {
+                let _ = cmd.reply.send(Err(StoreError::Sqlite(SqliteError::Other(
+                    "metadata writer stopped unexpectedly".to_string(),
+                ))));
+            }
+            self.meta.borrow_cond.notify_all();
+            self.meta.cond.notify_all();
+        }
+    }
+
+    let mut cleanup = ActorCleanupGuard {
+        meta: Arc::clone(&meta),
+        armed: true,
+    };
+
+    // Wait for any in-flight direct `with_writer` caller that began before
+    // `thread_running` became `true` before checking out the writer connection.
+    {
+        let mut st = meta.mu.lock();
+        while st.direct_users > 0 {
+            meta.cond.wait(&mut st);
+        }
+    }
+
+    let default_sync = SyncMode::from_sync_full(meta.sync_full);
+    let mut conn_opt: Option<Connection> = None;
+    let mut current_sync = default_sync;
+
+    loop {
+        let need_borrow = meta.mu.lock().borrow_waiters > 0;
+        if need_borrow {
+            if let Some(ref conn) = conn_opt {
+                let mut discard = false;
+                if ensure_sync(
+                    conn,
+                    &mut current_sync,
+                    SyncMode::Full,
+                    meta.sync_full,
+                    &mut discard,
+                )
+                .is_err()
+                    || discard
+                {
+                    drop(conn_opt.take());
+                    meta.writer.return_conn(None, default_sync);
+                    current_sync = default_sync;
+                }
+            }
+            meta.writer.set_in_use(false);
+
+            let mut st = meta.mu.lock();
+            st.handoff = BorrowHandoff::Available(conn_opt.take());
+            meta.borrow_cond.notify_one();
+            loop {
+                if st.borrow_waiters == 0 && matches!(st.handoff, BorrowHandoff::Available(_)) {
+                    if let BorrowHandoff::Available(returned) =
+                        std::mem::replace(&mut st.handoff, BorrowHandoff::ActorOwned)
+                    {
+                        conn_opt = returned;
+                        current_sync = default_sync;
+                    }
+                    break;
+                }
+                meta.cond.wait(&mut st);
+            }
+            continue;
+        }
+
+        if conn_opt.is_none() {
+            match meta.writer.take_conn() {
+                Ok((conn, mode)) => {
+                    conn_opt = Some(conn);
+                    current_sync = mode;
+                }
+                Err(err) => {
+                    let open_err = StoreError::from(err);
+                    let fallback_msg = open_err.to_string();
+                    let mut first_err = Some(open_err);
+                    let mut st = meta.mu.lock();
+                    while let Some(cmd) = st.queue.pop_front() {
+                        if cmd.reply.is_closed() {
+                            continue;
+                        }
+                        let reply_err = first_err.take().unwrap_or_else(|| {
+                            StoreError::Sqlite(SqliteError::Other(fallback_msg.clone()))
+                        });
+                        let _ = cmd.reply.send(Err(reply_err));
+                    }
+                    let err_for_sync = first_err
+                        .unwrap_or_else(|| StoreError::Sqlite(SqliteError::Other(fallback_msg)));
+
+                    if st.closing {
+                        if st.dirty && meta.deferred && st.close_sync_result.is_none() {
+                            st.failures += 1;
+                            if !st.failing {
+                                st.failing = true;
+                                log_error!(
+                                    "syncing deferred run history failed; recent run rows and terminal states survive a daemon crash but not yet a power loss; retrying",
+                                    "error" => err_for_sync,
+                                    "retry_in" => format!("{}ms", st.interval.as_millis()),
+                                );
+                            }
+                            st.close_sync_result = Some(Err(err_for_sync));
+                        }
+                        if st.borrow_waiters > 0 {
+                            continue;
+                        }
+                        meta.writer.return_conn(None, default_sync);
+                        st.thread_running = false;
+                        meta.borrow_cond.notify_all();
+                        meta.cond.notify_all();
+                        cleanup.armed = false;
+                        return;
+                    }
+
+                    if st.dirty && meta.deferred {
+                        let due = st.sync_deadline.is_none_or(|d| Instant::now() >= d);
+                        if due {
+                            st.failures += 1;
+                            st.sync_deadline = Some(Instant::now() + st.interval);
+                            if !st.failing {
+                                st.failing = true;
+                                log_error!(
+                                    "syncing deferred run history failed; recent run rows and terminal states survive a daemon crash but not yet a power loss; retrying",
+                                    "error" => err_for_sync,
+                                    "retry_in" => format!("{}ms", st.interval.as_millis()),
+                                );
+                            }
+                        }
+                        if let Some(deadline) = st.sync_deadline {
+                            meta.cond.wait_until(&mut st, deadline);
+                        }
+                    } else if st.queue.is_empty() && st.borrow_waiters == 0 {
+                        meta.writer.return_conn(None, default_sync);
+                        st.thread_running = false;
+                        meta.borrow_cond.notify_all();
+                        meta.cond.notify_all();
+                        cleanup.armed = false;
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let exit = {
+            let conn = conn_opt.as_ref().expect("connection opened above");
+            run_conn_session(&meta, conn, &mut current_sync)
+        };
+
+        match exit {
+            SessionExit::BorrowRequested => continue,
+            SessionExit::DiscardConn => {
+                drop(conn_opt.take());
+                meta.writer.return_conn(None, default_sync);
+                current_sync = default_sync;
+                continue;
+            }
+            SessionExit::IdleTimeout => {
+                if let Some(ref conn) = conn_opt {
+                    let mut discard = false;
+                    if ensure_sync(
+                        conn,
+                        &mut current_sync,
+                        SyncMode::Full,
+                        meta.sync_full,
+                        &mut discard,
+                    )
+                    .is_err()
+                        || discard
+                    {
+                        drop(conn_opt.take());
+                        meta.writer.return_conn(None, default_sync);
+                        current_sync = default_sync;
+                    }
+                }
+                let mut st = meta.mu.lock();
+                if st.queue.is_empty()
+                    && !(st.dirty && meta.deferred)
+                    && st.borrow_waiters == 0
+                    && !st.closing
+                {
+                    meta.writer.return_conn(conn_opt.take(), current_sync);
+                    st.thread_running = false;
+                    meta.borrow_cond.notify_all();
+                    meta.cond.notify_all();
+                    cleanup.armed = false;
+                    return;
+                }
+                continue;
+            }
+            SessionExit::ClosingDiscard => {
+                drop(conn_opt.take());
+                let mut st = meta.mu.lock();
+                if st.borrow_waiters > 0 {
+                    meta.writer.return_conn(None, default_sync);
+                    current_sync = default_sync;
+                    continue;
+                }
+                meta.writer.return_conn(None, default_sync);
+                st.thread_running = false;
+                meta.borrow_cond.notify_all();
+                meta.cond.notify_all();
+                cleanup.armed = false;
+                return;
+            }
+            SessionExit::Closing => {
+                if let Some(ref conn) = conn_opt {
+                    let mut discard = false;
+                    if ensure_sync(
+                        conn,
+                        &mut current_sync,
+                        SyncMode::Full,
+                        meta.sync_full,
+                        &mut discard,
+                    )
+                    .is_err()
+                        || discard
+                    {
+                        drop(conn_opt.take());
+                        meta.writer.return_conn(None, default_sync);
+                        current_sync = default_sync;
+                    }
+                }
+                let mut st = meta.mu.lock();
+                if st.borrow_waiters > 0 {
+                    continue;
+                }
+                if st.close_sync_result.is_none()
+                    && (!st.queue.is_empty() || (st.dirty && meta.deferred))
+                {
+                    continue;
+                }
+                meta.writer.return_conn(conn_opt.take(), current_sync);
+                st.thread_running = false;
+                meta.borrow_cond.notify_all();
+                meta.cond.notify_all();
+                cleanup.armed = false;
+                return;
+            }
         }
     }
 }
@@ -635,7 +1852,6 @@ pub struct Store {
     backend: Arc<Backend>,
     read_only: bool,
     sync_full: bool,
-    history: Arc<HistorySync>,
 }
 
 impl Drop for Store {
@@ -689,11 +1905,16 @@ impl Store {
             }
         };
 
+        let writer = Arc::new(writer);
+        let meta = Arc::new(MetaWriter::new(Arc::clone(&writer), sync_full, history_env));
         let store = Arc::new(Self {
-            backend: Arc::new(Backend::ReadWrite { writer, reader }),
+            backend: Arc::new(Backend::ReadWrite {
+                writer,
+                reader,
+                meta,
+            }),
             read_only: false,
             sync_full,
-            history: Arc::new(HistorySync::new(sync_full, false, history_env)),
         });
 
         for suffix in ["", "-wal", "-shm"] {
@@ -744,35 +1965,24 @@ impl Store {
 
     /// Returns a snapshot of deferred history sync counters (ADR-23).
     pub fn history_sync_stats(&self) -> HistorySyncStats {
-        self.history.stats()
+        self.backend.history_sync_stats()
     }
 
-    /// Stops the deferred history sync thread, flushes any dirty history with a
-    /// final `FULL` commit, and closes both connection pools. Idempotent.
+    /// Stops the metadata writer actor, drains queued writes, flushes any dirty
+    /// history with a final `FULL` commit, and closes both connection pools.
+    /// Idempotent.
     pub fn close(&self) -> Result<(), StoreError> {
-        let sync_res = self.close_history();
-        self.backend.close();
-        sync_res
+        self.backend.close()
     }
 
-    fn close_history(&self) -> Result<(), StoreError> {
-        if !self.history.deferred {
-            return Ok(());
+    async fn submit_await(&self, kind: MetaCmdKind) -> Result<(), StoreError> {
+        if self.read_only {
+            return Err(readonly_storage_error());
         }
-        let handle = {
-            let mut state = self.history.mu.lock();
-            if state.closed {
-                return Ok(());
-            }
-            state.closed = true;
-            state.deadline = None;
-            self.history.cond.notify_all();
-            state.join_handle.take()
-        };
-        if let Some(h) = handle {
-            let _ = h.join();
-        }
-        sync_history(&self.backend, &self.history, true)
+        self.backend
+            .submit(kind)
+            .await
+            .unwrap_or_else(|_| Err(StoreError::Sqlite(SqliteError::Closed)))
     }
 
     /// Runs `f` on the writer connection with `PRAGMA synchronous=NORMAL` and
@@ -785,12 +1995,8 @@ impl Store {
         if !self.sync_full || self.read_only {
             return self.backend.with_writer(f);
         }
-        let writer = match self.backend.as_ref() {
-            Backend::ReadWrite { writer, .. } => writer,
-            Backend::ReadOnly { .. } => return self.backend.with_writer(f),
-        };
         let mut ran = false;
-        let res = writer.with_conn_discard_on_bad(|conn, discard| {
+        let res = self.backend.with_writer_discard_on_bad(|conn, discard| {
             if let Err(err) = conn.execute_batch("PRAGMA synchronous=NORMAL") {
                 *discard = true;
                 return Err(StoreError::from(err));
@@ -809,7 +2015,7 @@ impl Store {
         if ran {
             // Marked even when f failed: a partially committed write may have
             // reached the WAL, and one extra sync costs one fsync.
-            self.history.mark_dirty(&self.backend);
+            self.backend.mark_history_dirty();
         }
         res
     }
@@ -820,7 +2026,7 @@ impl Store {
         sql: &str,
         exec: impl FnOnce(&mut rusqlite::CachedStatement<'_>) -> rusqlite::Result<usize>,
     ) -> Result<usize, StoreError> {
-        if synced || !self.history.deferred {
+        if synced || !self.backend.is_deferred() {
             return self.backend.with_writer(|conn| {
                 let mut stmt = conn.prepare_cached(sql)?;
                 Ok(exec(&mut stmt)?)
@@ -830,7 +2036,7 @@ impl Store {
             let mut stmt = conn.prepare_cached(sql)?;
             Ok(exec(&mut stmt)?)
         });
-        self.history.mu.lock().relaxed_writes += 1;
+        self.backend.record_relaxed_history_write();
         res
     }
 
@@ -1302,10 +2508,32 @@ impl Store {
         self.create_run_inner(r, false)
     }
 
+    /// Async hot-path version of [`Store::create_run`]. Routes through the lazy
+    /// `"minicrond-meta-writer"` actor for zero-delay opportunistic group
+    /// commit under ADR-23 deferred history sync.
+    pub async fn create_run_async(&self, r: Arc<Run>) -> Result<(), StoreError> {
+        self.submit_await(MetaCmdKind::CreateRun {
+            run: r,
+            synced: false,
+        })
+        .await
+    }
+
     /// Stores a new run row with the configured `FULL` durability (ADR-19
     /// `on_history_unavailable = "skip"` jobs).
     pub fn create_run_synced(&self, r: &Run) -> Result<(), StoreError> {
         self.create_run_inner(r, true)
+    }
+
+    /// Async hot-path version of [`Store::create_run_synced`] (ADR-19
+    /// `on_history_unavailable = "skip"`). Always commits individually under
+    /// configured `FULL` durability.
+    pub async fn create_run_synced_async(&self, r: Arc<Run>) -> Result<(), StoreError> {
+        self.submit_await(MetaCmdKind::CreateRun {
+            run: r,
+            synced: true,
+        })
+        .await
     }
 
     fn create_run_inner(&self, r: &Run, synced: bool) -> Result<(), StoreError> {
@@ -1363,6 +2591,40 @@ impl Store {
         Ok(())
     }
 
+    /// Submits a relaxed `pending -> running` transition (ADR-18) to the lazy
+    /// `"minicrond-meta-writer"` actor and returns a receiver for its outcome.
+    pub fn submit_start_run(
+        &self,
+        id: String,
+        pid: i32,
+        pgid: i32,
+        start_id: String,
+        at: DateTime<Utc>,
+    ) -> oneshot::Receiver<Result<(), StoreError>> {
+        self.backend.submit(MetaCmdKind::StartRun {
+            id,
+            pid,
+            pgid,
+            start_id,
+            at_us: at.timestamp_micros(),
+        })
+    }
+
+    /// Async hot-path version of [`Store::start_run`] (awaits
+    /// [`Store::submit_start_run`]).
+    pub async fn start_run_async(
+        &self,
+        id: String,
+        pid: i32,
+        pgid: i32,
+        start_id: String,
+        at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.submit_start_run(id, pid, pgid, start_id, at)
+            .await
+            .unwrap_or_else(|_| Err(StoreError::Sqlite(SqliteError::Closed)))
+    }
+
     /// Transitions a run to a terminal state without resource usage.
     #[allow(clippy::too_many_arguments)]
     pub fn finish_run(
@@ -1417,6 +2679,68 @@ impl Store {
         self.finish_run_inner(
             true, id, status, reason, code, signal, at, bytes, truncated, usage,
         )
+    }
+
+    /// Async hot-path version of [`Store::finish_run_with_usage`]. Routes
+    /// through the lazy `"minicrond-meta-writer"` actor for zero-delay
+    /// opportunistic group commit under ADR-23 deferred history sync.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_run_with_usage_async(
+        &self,
+        id: String,
+        status: String,
+        reason: String,
+        code: Option<i32>,
+        signal: String,
+        at: DateTime<Utc>,
+        bytes: i64,
+        truncated: bool,
+        usage: Option<ResourceUsage>,
+    ) -> Result<(), StoreError> {
+        self.submit_await(MetaCmdKind::FinishRun {
+            id,
+            status,
+            reason,
+            code,
+            signal,
+            at_us: at.timestamp_micros(),
+            bytes,
+            truncated,
+            usage,
+            synced: false,
+        })
+        .await
+    }
+
+    /// Async hot-path version of [`Store::finish_run_synced`] (ADR-19
+    /// `on_history_unavailable = "skip"`). Always commits individually under
+    /// configured `FULL` durability.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_run_synced_async(
+        &self,
+        id: String,
+        status: String,
+        reason: String,
+        code: Option<i32>,
+        signal: String,
+        at: DateTime<Utc>,
+        bytes: i64,
+        truncated: bool,
+        usage: Option<ResourceUsage>,
+    ) -> Result<(), StoreError> {
+        self.submit_await(MetaCmdKind::FinishRun {
+            id,
+            status,
+            reason,
+            code,
+            signal,
+            at_us: at.timestamp_micros(),
+            bytes,
+            truncated,
+            usage,
+            synced: true,
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1689,6 +3013,26 @@ impl Store {
             ])?;
             Ok(())
         })
+    }
+
+    /// Async hot-path version of [`Store::set_schedule_state`] (ADR-18 relaxed
+    /// commit via the lazy `"minicrond-meta-writer"` actor).
+    pub async fn set_schedule_state_async(
+        &self,
+        definition_id: i64,
+        hash: String,
+        anchor: DateTime<Utc>,
+        last: Option<DateTime<Utc>>,
+        next: Option<DateTime<Utc>>,
+    ) -> Result<(), StoreError> {
+        self.submit_await(MetaCmdKind::SetScheduleState {
+            definition_id,
+            hash,
+            anchor_us: anchor.timestamp_micros(),
+            last_us: last.map(|t| t.timestamp_micros()),
+            next_us: next.map(|t| t.timestamp_micros()),
+        })
+        .await
     }
 
     /// Returns `next_fire_at` for one definition, or `Ok(None)` when NULL.
@@ -2688,7 +4032,24 @@ ORDER BY sort_us DESC,r.run_id DESC LIMIT ?",
 
     #[cfg(test)]
     pub(crate) fn set_history_sync_interval(&self, interval: Duration) {
-        self.history.mu.lock().interval = interval;
+        if let Backend::ReadWrite { meta, .. } = self.backend.as_ref() {
+            meta.mu.lock().interval = interval;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_meta_idle_timeout(&self, timeout: Duration) {
+        if let Backend::ReadWrite { meta, .. } = self.backend.as_ref() {
+            meta.mu.lock().idle_timeout = timeout;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn meta_writer_running(&self) -> bool {
+        match self.backend.as_ref() {
+            Backend::ReadWrite { meta, .. } => meta.mu.lock().thread_running,
+            Backend::ReadOnly { .. } => false,
+        }
     }
 }
 
@@ -2723,7 +4084,6 @@ fn open_read_only(path: &Path, cause: StoreError) -> Result<Arc<Store>, StoreErr
         backend: Arc::new(Backend::ReadOnly { reader }),
         read_only: true,
         sync_full: false,
-        history: Arc::new(HistorySync::new(false, true, None)),
     }))
 }
 
@@ -2838,10 +4198,7 @@ fn query_run(conn: &Connection, id: &str) -> Result<Run, StoreError> {
     Ok(run)
 }
 
-fn exec_create_run_stmt(
-    stmt: &mut rusqlite::CachedStatement<'_>,
-    r: &Run,
-) -> rusqlite::Result<usize> {
+fn exec_create_run_stmt(stmt: &mut Statement<'_>, r: &Run) -> rusqlite::Result<usize> {
     stmt.execute(params![
         &r.id,
         r.definition_id,
@@ -3881,7 +5238,10 @@ mod tests {
         s.set_schedule_state(d.id, "h1", anchor, Some(anchor), Some(next))
             .unwrap();
         assert_eq!(writer_synchronous(&s), 2);
-        assert_eq!(s.schedule_next(d.id).unwrap(), Some(next));
+        assert_eq!(
+            s.schedule_next(d.id).unwrap().map(|t| t.timestamp_micros()),
+            Some(next.timestamp_micros())
+        );
         assert_eq!(s.schedule_next_batch().unwrap().get(&d.id), Some(&next));
         let st = s.schedule_state(d.id).unwrap();
         assert_eq!(st.schedule_hash, "h1");
@@ -4266,5 +5626,364 @@ mod tests {
             .unwrap_err();
         assert!(err.is_storage_unavailable());
         assert_eq!(writer_synchronous(&s), 2);
+    }
+
+    #[tokio::test]
+    async fn meta_writer_lazy_spawn_idle_exit_respawn_and_async_lifecycle() {
+        let dir = TempDir::new().unwrap();
+        let s = open_test_store(dir.path());
+        s.set_history_sync_interval(Duration::from_millis(60));
+        s.set_meta_idle_timeout(Duration::from_millis(80));
+
+        // Zero background threads at open and after cold sync operations.
+        assert!(!s.meta_writer_running());
+        let d = s.put_definition(job_def("async-life"), 0, "test").unwrap();
+        s.ping().unwrap();
+        assert!(!s.meta_writer_running());
+
+        let now = Utc::now();
+        let r = Arc::new(make_run(&d, "ar-1", "pending", now));
+        s.create_run_async(Arc::clone(&r)).await.unwrap();
+        assert!(s.meta_writer_running());
+
+        let st_after_create = s.history_sync_stats();
+        assert!(st_after_create.dirty && st_after_create.armed);
+        assert_eq!(st_after_create.relaxed_writes, 1);
+
+        // submit_start_run + start_run_async + finish_run_with_usage_async + set_schedule_state_async
+        s.start_run_async("ar-1".into(), 4321, 4321, "boot:9".into(), now)
+            .await
+            .unwrap();
+        let usage = ResourceUsage {
+            user_cpu_us: 1000,
+            system_cpu_us: 250,
+            peak_rss_bytes: 2 << 20,
+        };
+        s.finish_run_with_usage_async(
+            "ar-1".into(),
+            "succeeded".into(),
+            "exit".into(),
+            Some(0),
+            String::new(),
+            now + chrono::Duration::seconds(1),
+            128,
+            false,
+            Some(usage),
+        )
+        .await
+        .unwrap();
+        let next = now + chrono::Duration::minutes(5);
+        s.set_schedule_state_async(d.id, "sh1".into(), now, Some(now), Some(next))
+            .await
+            .unwrap();
+
+        // relaxed_writes counts only create_run + finish_run (2), not start_run / set_schedule_state.
+        assert_eq!(s.history_sync_stats().relaxed_writes, 2);
+
+        let got = s.read_run("ar-1").unwrap();
+        assert_eq!(got.status, "succeeded");
+        assert_eq!(got.pid, 4321);
+        assert_eq!(got.log_bytes, 128);
+        assert_eq!(got.resource_usage, Some(usage));
+        assert_eq!(
+            s.schedule_next(d.id).unwrap().map(|t| t.timestamp_micros()),
+            Some(next.timestamp_micros())
+        );
+
+        // Wait for deferred sync and then idle thread exit.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.meta_writer_running() {
+            assert!(Instant::now() < deadline, "meta writer did not exit idle");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let clean = s.history_sync_stats();
+        assert_eq!(clean.syncs, 1);
+        assert!(!clean.dirty && !clean.armed && clean.failures == 0);
+        let (ws, _) = s.pool_stats();
+        assert_eq!(ws.open, 1);
+        assert_eq!(ws.in_use, 0);
+        assert_eq!(writer_synchronous(&s), 2);
+
+        // Respawn after idle exit works cleanly and reaps old thread handle.
+        let r2 = Arc::new(make_run(&d, "ar-2", "pending", now));
+        s.create_run_async(r2).await.unwrap();
+        assert!(s.meta_writer_running());
+        assert_eq!(s.read_run("ar-2").unwrap().status, "pending");
+        s.close().unwrap();
+        assert!(!s.meta_writer_running());
+    }
+
+    #[tokio::test]
+    async fn meta_writer_opportunistic_batch_and_statement_local_error_isolation() {
+        let dir = TempDir::new().unwrap();
+        let s = open_test_store(dir.path());
+        s.set_history_sync_interval(Duration::from_secs(3600));
+        let d = s.put_definition(job_def("batch"), 0, "test").unwrap();
+
+        let now = Utc::now();
+        // Seed one scheduled occurrence first so the duplicate inside the batch
+        // deterministically hits SQLITE_CONSTRAINT regardless of poll order.
+        let mut r_sched1 = make_run(&d, "b-sched-1", "pending", now);
+        r_sched1.trigger = "schedule".into();
+        r_sched1.scheduled_for = Some(now);
+        s.create_run_async(Arc::new(r_sched1)).await.unwrap();
+
+        // Hold the writer connection briefly from another thread so all queued
+        // async commands accumulate in `MetaWriter`'s queue and drain together
+        // in one opportunistic `BEGIN IMMEDIATE ... COMMIT` group commit.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let st_hold = Arc::clone(&s);
+        let holder = thread::spawn(move || {
+            st_hold
+                .backend
+                .with_writer(|_conn| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        entered_rx.recv().unwrap();
+
+        let mut r_sched_dup = make_run(&d, "b-sched-dup", "pending", now);
+        r_sched_dup.trigger = "schedule".into();
+        r_sched_dup.scheduled_for = Some(now);
+        let rx_dup = s.backend.submit(MetaCmdKind::CreateRun {
+            run: Arc::new(r_sched_dup),
+            synced: false,
+        });
+        let rx_ok1 = s.backend.submit(MetaCmdKind::CreateRun {
+            run: Arc::new(make_run(&d, "b-ok-1", "pending", now)),
+            synced: false,
+        });
+        let rx_ok2 = s.backend.submit(MetaCmdKind::CreateRun {
+            run: Arc::new(make_run(&d, "b-ok-2", "pending", now)),
+            synced: false,
+        });
+        let rx_start_ok1 = s.submit_start_run("b-ok-1".into(), 11, 11, "b:11".into(), now);
+        let rx_bad_start = s.submit_start_run("no-such-run".into(), 1, 1, "b:1".into(), now);
+        let rx_sched_state = s.backend.submit(MetaCmdKind::SetScheduleState {
+            definition_id: d.id,
+            hash: "bh".into(),
+            anchor_us: now.timestamp_micros(),
+            last_us: Some(now.timestamp_micros()),
+            next_us: None,
+        });
+
+        // Release borrow so the actor drains all 6 commands in one group commit.
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        let (res_dup, res_ok1, res_ok2, res_start_ok1, res_bad_start, res_ss) = tokio::join!(
+            rx_dup,
+            rx_ok1,
+            rx_ok2,
+            rx_start_ok1,
+            rx_bad_start,
+            rx_sched_state
+        );
+
+        let dup_err = res_dup.unwrap().unwrap_err();
+        assert!(dup_err.is_constraint_error());
+        assert!(!dup_err.is_storage_unavailable());
+        res_ok1.unwrap().unwrap();
+        res_ok2.unwrap().unwrap();
+        res_start_ok1.unwrap().unwrap();
+        assert!(matches!(
+            res_bad_start.unwrap(),
+            Err(StoreError::InvalidTransition)
+        ));
+        res_ss.unwrap().unwrap();
+
+        assert_eq!(s.read_run("b-sched-1").unwrap().status, "pending");
+        assert_eq!(s.read_run("b-ok-1").unwrap().status, "running");
+        assert_eq!(s.read_run("b-ok-1").unwrap().pid, 11);
+        assert_eq!(s.read_run("b-ok-2").unwrap().status, "pending");
+        assert!(matches!(s.read_run("b-sched-dup"), Err(StoreError::NotFound)));
+
+        // Synced async writes do not increment relaxed_writes.
+        let before_synced = s.history_sync_stats().relaxed_writes;
+        assert_eq!(before_synced, 3);
+        s.create_run_synced_async(Arc::new(make_run(&d, "b-sync", "pending", now)))
+            .await
+            .unwrap();
+        s.finish_run_synced_async(
+            "b-sync".into(),
+            "succeeded".into(),
+            "exit".into(),
+            Some(0),
+            String::new(),
+            now,
+            0,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.history_sync_stats().relaxed_writes, before_synced);
+        assert_eq!(s.read_run("b-sync").unwrap().status, "succeeded");
+
+        s.close().unwrap();
+        assert_eq!(s.history_sync_stats().syncs, 1);
+    }
+
+    #[tokio::test]
+    async fn meta_writer_borrow_handoff_restores_full_and_survives_panic() {
+        let dir = TempDir::new().unwrap();
+        let s = open_test_store(dir.path());
+        s.set_history_sync_interval(Duration::from_secs(3600));
+        let d = s.put_definition(job_def("borrow"), 0, "test").unwrap();
+
+        // Relaxed async write leaves actor's connection in SyncMode::Normal.
+        let now = Utc::now();
+        s.create_run_async(Arc::new(make_run(&d, "bw-1", "pending", now)))
+            .await
+            .unwrap();
+        assert!(s.meta_writer_running());
+
+        // Cold with_writer borrow MUST receive PRAGMA synchronous = 2 (FULL).
+        assert_eq!(writer_synchronous(&s), 2);
+
+        // Panic inside a borrowed discard-on-bad closure must discard the
+        // tainted connection and wake the actor without deadlocking.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<(), StoreError> = s.backend.with_writer_discard_on_bad(|conn, _| {
+                conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+                panic!("simulated borrow panic");
+            });
+        }));
+        assert!(panicked.is_err());
+
+        // Actor lazily reopens clean FULL connection and continues serving.
+        assert_eq!(writer_synchronous(&s), 2);
+        s.create_run_async(Arc::new(make_run(&d, "bw-2", "pending", now)))
+            .await
+            .unwrap();
+        assert_eq!(s.read_run("bw-2").unwrap().status, "pending");
+
+        // Concurrent cold borrowers from multiple threads while async writes run.
+        let mut threads = Vec::new();
+        for i in 0..4 {
+            let st = Arc::clone(&s);
+            threads.push(thread::spawn(move || {
+                st.set_meta(&format!("k-{i}"), "ok").unwrap();
+                assert_eq!(writer_synchronous(&st), 2);
+            }));
+        }
+        for i in 0..4 {
+            s.create_run_async(Arc::new(make_run(&d, &format!("bw-c-{i}"), "pending", now)))
+                .await
+                .unwrap();
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        s.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn meta_writer_commit_env_and_readonly_semantics() {
+        // MINICROND_HISTORY_SYNC=commit keeps async create/finish synced.
+        let dir1 = TempDir::new().unwrap();
+        let s1 = Store::open_with_history_env(
+            dir1.path(),
+            sqlite::Options::default(),
+            Some("commit"),
+        )
+        .unwrap();
+        let d1 = s1.put_definition(job_def("cm"), 0, "test").unwrap();
+        let now = Utc::now();
+        s1.create_run_async(Arc::new(make_run(&d1, "cm-1", "pending", now)))
+            .await
+            .unwrap();
+        s1.start_run_async("cm-1".into(), 10, 10, "b:1".into(), now)
+            .await
+            .unwrap();
+        s1.finish_run_with_usage_async(
+            "cm-1".into(),
+            "succeeded".into(),
+            "exit".into(),
+            Some(0),
+            String::new(),
+            now,
+            0,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let st1 = s1.history_sync_stats();
+        assert!(!st1.deferred && !st1.dirty && !st1.armed && st1.relaxed_writes == 0);
+        s1.close().unwrap();
+        assert_eq!(s1.history_sync_stats().syncs, 0);
+
+        // Backend::ReadOnly async methods immediately fail as storage-unavailable
+        // without spawning any background thread (ADR-16).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if unsafe { libc::geteuid() } != 0 {
+                let dir2 = TempDir::new().unwrap();
+                let rw = open_test_store(dir2.path());
+                let d2 = rw.put_definition(job_def("ro-async"), 0, "test").unwrap();
+                rw.close().unwrap();
+
+                std::fs::set_permissions(dir2.path(), std::fs::Permissions::from_mode(0o500))
+                    .unwrap();
+                let ro = Store::open_with_history_env(
+                    dir2.path(),
+                    sqlite::Options::default(),
+                    None,
+                )
+                .unwrap();
+                assert!(ro.read_only());
+
+                let r = Arc::new(make_run(&d2, "ro-1", "pending", now));
+                for err in [
+                    ro.create_run_async(Arc::clone(&r)).await.unwrap_err(),
+                    ro.create_run_synced_async(r).await.unwrap_err(),
+                    ro.start_run_async("ro-1".into(), 1, 1, "x".into(), now)
+                        .await
+                        .unwrap_err(),
+                    ro.finish_run_with_usage_async(
+                        "ro-1".into(),
+                        "succeeded".into(),
+                        "exit".into(),
+                        Some(0),
+                        String::new(),
+                        now,
+                        0,
+                        false,
+                        None,
+                    )
+                    .await
+                    .unwrap_err(),
+                    ro.finish_run_synced_async(
+                        "ro-1".into(),
+                        "succeeded".into(),
+                        "exit".into(),
+                        Some(0),
+                        String::new(),
+                        now,
+                        0,
+                        false,
+                        None,
+                    )
+                    .await
+                    .unwrap_err(),
+                    ro.set_schedule_state_async(d2.id, "h".into(), now, None, None)
+                        .await
+                        .unwrap_err(),
+                ] {
+                    assert!(err.is_storage_unavailable(), "expected storage unavailable: {err}");
+                    assert!(!err.is_constraint_error());
+                }
+                assert!(!ro.meta_writer_running());
+                ro.close().unwrap();
+                std::fs::set_permissions(dir2.path(), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+        }
     }
 }

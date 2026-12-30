@@ -62,7 +62,9 @@ mod rfc3339_nano_utc {
 /// `expected_start_id`.
 #[cfg(target_os = "linux")]
 pub fn read(pid: i32, expected_start_id: &str) -> Result<Sample, String> {
-    let stat = read_stat_file(pid)?;
+    let mut buf = [0u8; MAX_STAT_BYTES + 1];
+    let n = read_stat_bytes(pid, &mut buf)?;
+    let stat = String::from_utf8_lossy(&buf[..n]);
     let mut sample = parse_stat(&stat, page_size())?;
     if !expected_start_id.is_empty() && sample.start_id != expected_start_id {
         return Err("process identity changed".to_string());
@@ -81,8 +83,9 @@ pub fn read(_pid: i32, _expected_start_id: &str) -> Result<Sample, String> {
 /// callers can capture the identity of a fast-exiting child before it is reaped.
 #[cfg(target_os = "linux")]
 pub fn read_start_id(pid: i32) -> Result<String, String> {
-    let stat = read_stat_file(pid)?;
-    parse_start_id(&stat)
+    let mut buf = [0u8; MAX_STAT_BYTES + 1];
+    let n = read_stat_bytes(pid, &mut buf)?;
+    parse_start_id_bytes(&buf[..n])
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -90,24 +93,87 @@ pub fn read_start_id(_pid: i32) -> Result<String, String> {
     Err("live process stats require Linux procfs".to_string())
 }
 
+/// Reads `/proc/<pid>/stat` into a caller-supplied stack buffer without heap
+/// allocations. Fast-paths single-`read(2)` completion when the first read ends
+/// with `\n` within `MAX_STAT_BYTES` (avoiding the second EOF `read(2)` syscall
+/// on procfs `seq_file` records).
 #[cfg(target_os = "linux")]
-fn read_stat_file(pid: i32) -> Result<String, String> {
-    use std::fs::File;
-    use std::io::Read;
+fn read_stat_bytes(pid: i32, buf: &mut [u8; MAX_STAT_BYTES + 1]) -> Result<usize, String> {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     if pid <= 0 {
         return Err("process not started".to_string());
     }
-    let file =
-        File::open(format!("/proc/{pid}/stat")).map_err(|err| format!("open process stats: {err}"))?;
-    let mut buf = Vec::with_capacity(512);
-    file.take((MAX_STAT_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|err| format!("read process stats: {err}"))?;
-    if buf.len() > MAX_STAT_BYTES {
-        return Err("process stats exceed limit".to_string());
+
+    // Format `/proc/<pid>/stat\0` directly on the stack (max 22 bytes for i32).
+    let mut path_buf = [0u8; 32];
+    let prefix = b"/proc/";
+    let mut len = prefix.len();
+    path_buf[..len].copy_from_slice(prefix);
+
+    let mut digits = [0u8; 16];
+    let mut d = 0usize;
+    let mut v = pid as u32;
+    while v > 0 {
+        digits[d] = b'0' + (v % 10) as u8;
+        v /= 10;
+        d += 1;
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    for i in (0..d).rev() {
+        path_buf[len] = digits[i];
+        len += 1;
+    }
+    let suffix = b"/stat\0";
+    path_buf[len..len + suffix.len()].copy_from_slice(suffix);
+
+    // SAFETY: `path_buf` is NUL-terminated and `O_CLOEXEC` prevents leaking the
+    // descriptor into concurrently spawned children.
+    let raw_fd = unsafe {
+        libc::open(
+            path_buf.as_ptr() as *const libc::c_char,
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(format!("open process stats: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: `raw_fd` is a newly opened, valid file descriptor owned by us.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut total = 0usize;
+    loop {
+        // SAFETY: `&mut buf[total..]` is valid writable memory of length
+        // `buf.len() - total`.
+        let n = unsafe {
+            libc::read(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr().add(total) as *mut libc::c_void,
+                buf.len() - total,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(format!("read process stats: {err}"));
+        }
+        let n = n as usize;
+        if n == 0 {
+            return Ok(total);
+        }
+        total += n;
+        if total > MAX_STAT_BYTES {
+            return Err("process stats exceed limit".to_string());
+        }
+        // Single-read fast path: Linux `/proc/<pid>/stat` is emitted as one
+        // `\n`-terminated record, so seeing `\n` at the end of the first read
+        // avoids a second `read(2)` just to observe EOF.
+        if total == n && buf[total - 1] == b'\n' {
+            return Ok(total);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -163,19 +229,29 @@ fn parse_stat(stat: &str, page_bytes: i64) -> Result<Sample, String> {
     })
 }
 
+/// Parses field 22 (`starttime`, 0-indexed field 19 after the final `')'`) from
+/// raw `/proc/<pid>/stat` bytes without allocating a `Vec` or scanning the
+/// whole buffer for UTF-8 validity.
 #[cfg(target_os = "linux")]
-fn parse_start_id(stat: &str) -> Result<String, String> {
-    let (_, rest) = stat
-        .rsplit_once(')')
+fn parse_start_id_bytes(buf: &[u8]) -> Result<String, String> {
+    let pos = buf
+        .iter()
+        .rposition(|&b| b == b')')
         .ok_or_else(|| "invalid process stats".to_string())?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    if fields.len() <= 19 {
-        return Err("invalid process stats".to_string());
-    }
-    fields[19]
-        .parse::<u64>()
+    let tok = buf[pos + 1..]
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .nth(19)
+        .ok_or_else(|| "invalid process stats".to_string())?;
+    let s = std::str::from_utf8(tok).map_err(|err| format!("parse process identity: {err}"))?;
+    s.parse::<u64>()
         .map_err(|err| format!("parse process identity: {err}"))?;
-    Ok(fields[19].to_string())
+    Ok(s.to_string())
+}
+
+#[cfg(all(target_os = "linux", test))]
+fn parse_start_id(stat: &str) -> Result<String, String> {
+    parse_start_id_bytes(stat.as_bytes())
 }
 
 #[cfg(test)]
@@ -329,6 +405,17 @@ mod tests {
         fields[19] = "987654".to_string();
         let line = format!("123 (name ) with ( spaces)) {}", fields.join(" "));
         assert_eq!(parse_start_id(&line).unwrap(), "987654");
+
+        // Non-UTF-8 bytes inside `comm` (before the final `)`) must not fail parsing.
+        let mut raw = b"123 (bad\xff\xfe)comm) ".to_vec();
+        raw.extend_from_slice(fields.join(" ").as_bytes());
+        raw.push(b'\n');
+        assert_eq!(parse_start_id_bytes(&raw).unwrap(), "987654");
+
+        // Non-numeric / negative starttime rejected.
+        fields[19] = "-7".to_string();
+        let bad_neg = format!("123 (ok) {}", fields.join(" "));
+        assert!(parse_start_id_bytes(bad_neg.as_bytes()).is_err());
 
         for bad in ["", "123 (x) S 1", "123 x S"] {
             assert!(parse_start_id(bad).is_err(), "accepted {bad:?}");

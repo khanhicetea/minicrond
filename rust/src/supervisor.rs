@@ -105,8 +105,8 @@ trait WorkerExecutor: Send + Sync {
     fn trigger<'a>(
         &'a self,
         cancel: CancellationToken,
-        d: Definition,
-        hash: String,
+        d: Arc<Definition>,
+        hash: Arc<str>,
         trigger: &'a str,
         scheduled: Option<DateTime<Utc>>,
     ) -> BoxFuture<'a, Result<Run, ExecutorError>>;
@@ -130,12 +130,12 @@ impl WorkerExecutor for executor::Service {
     fn trigger<'a>(
         &'a self,
         _cancel: CancellationToken,
-        d: Definition,
-        hash: String,
+        d: Arc<Definition>,
+        hash: Arc<str>,
         trigger: &'a str,
         scheduled: Option<DateTime<Utc>>,
     ) -> BoxFuture<'a, Result<Run, ExecutorError>> {
-        Box::pin(async move { self.trigger(d, hash, trigger, scheduled).await })
+        Box::pin(async move { self.trigger_arc(d, hash, trigger, scheduled).await })
     }
 
     fn wait(&self, run_id: &str) -> Option<watch::Receiver<bool>> {
@@ -198,7 +198,7 @@ impl<F: Future> Future for CatchUnwindFuture<F> {
 
 struct WorkerLoop {
     cancel: CancellationToken,
-    def: Definition,
+    def: Arc<Definition>,
     done_tx: watch::Sender<bool>,
 }
 
@@ -210,16 +210,16 @@ struct Inner {
     active: HashMap<String, String>,
     worker_cancels: HashMap<String, CancellationToken>,
     worker_done: HashMap<String, watch::Receiver<bool>>,
-    worker_defs: HashMap<String, Definition>,
+    worker_defs: HashMap<String, Arc<Definition>>,
     /// Workers committed to leaving the loop (e.g. after exhaustion); `reload`
     /// must replace them instead of retaining them.
     retiring: HashMap<String, bool>,
     /// Definition of each worker whose loop ended on its own (operator stop,
     /// restart policy, exhaustion). `reconcile` leaves such a worker down until
     /// its definition changes; `reload` and `start_definition` clear it.
-    settled: HashMap<String, Definition>,
+    settled: HashMap<String, Arc<Definition>>,
     restart_seq: HashMap<String, u64>,
-    restart_defs: HashMap<String, Definition>,
+    restart_defs: HashMap<String, Arc<Definition>>,
     restart_gen: u64,
     epochs: HashMap<String, u64>,
     /// Default epoch for names without an explicit reset.
@@ -285,7 +285,7 @@ impl Inner {
         id
     }
 
-    fn start_locked(&mut self, d: Definition) -> WorkerLoop {
+    fn start_locked(&mut self, d: Arc<Definition>) -> WorkerLoop {
         let name = d.name.clone();
         self.bump_restart(&name);
         self.restart_defs.remove(&name);
@@ -299,7 +299,7 @@ impl Inner {
         self.worker_cancels
             .insert(name.clone(), worker_cancel.clone());
         self.worker_done.insert(name.clone(), done_rx);
-        self.worker_defs.insert(name.clone(), d.clone());
+        self.worker_defs.insert(name.clone(), Arc::clone(&d));
         self.retiring.remove(&name);
         self.settled.remove(&name);
         WorkerLoop {
@@ -447,10 +447,10 @@ impl Supervisor {
     pub async fn reload(&self, defs: Vec<Definition>) -> Result<(), ExecutorError> {
         let _lc = self.lifecycle.lock().await;
 
-        let mut desired: HashMap<String, Definition> = HashMap::new();
+        let mut desired: HashMap<String, Arc<Definition>> = HashMap::new();
         for d in defs {
             if d.kind == model::KIND_WORKER && d.is_enabled() && d.does_autostart() {
-                desired.insert(d.name.clone(), d);
+                desired.insert(d.name.clone(), Arc::new(d));
             }
         }
 
@@ -553,12 +553,13 @@ impl Supervisor {
     pub async fn reconcile(&self, defs: Vec<Definition>) -> Result<(), ExecutorError> {
         let _lc = self.lifecycle.lock().await;
 
-        let mut enabled: HashMap<String, Definition> = HashMap::new();
-        let mut desired: HashMap<String, Definition> = HashMap::new();
+        let mut enabled: HashMap<String, Arc<Definition>> = HashMap::new();
+        let mut desired: HashMap<String, Arc<Definition>> = HashMap::new();
         for d in defs {
             if d.kind == model::KIND_WORKER && d.is_enabled() {
+                let d = Arc::new(d);
                 if d.does_autostart() {
-                    desired.insert(d.name.clone(), d.clone());
+                    desired.insert(d.name.clone(), Arc::clone(&d));
                 }
                 enabled.insert(d.name.clone(), d);
             }
@@ -630,7 +631,7 @@ impl Supervisor {
             }
         }
 
-        let start: Vec<Definition> = {
+        let start: Vec<Arc<Definition>> = {
             let mut inner = self.mu.lock();
             let stale_settled: Vec<String> = inner
                 .settled
@@ -714,13 +715,13 @@ impl Supervisor {
             inner.bump_restart(&d.name);
             inner.restart_defs.remove(&d.name);
         }
-        self.start_definition_locked(d).await
+        self.start_definition_locked(Arc::new(d)).await
     }
 
     /// Starts after the caller has durably reset exhaustion and holds
     /// `self.lifecycle`. Async `restart` completions call this directly without
     /// requiring a second metadata clear.
-    async fn start_definition_locked(&self, d: Definition) -> Result<(), ExecutorError> {
+    async fn start_definition_locked(&self, d: Arc<Definition>) -> Result<(), ExecutorError> {
         let wait_done = {
             let mut inner = self.mu.lock();
             inner.holds.remove(&d.name);
@@ -799,13 +800,14 @@ impl Supervisor {
             cancel.cancel();
         }
 
+        let d = Arc::new(d);
         let mut inner = self.mu.lock();
         if inner.closing {
             return Err(ExecutorError::Shutdown);
         }
         let epoch = inner.epoch(&d.name);
         let seq = inner.bump_restart(&d.name);
-        inner.restart_defs.insert(d.name.clone(), d.clone());
+        inner.restart_defs.insert(d.name.clone(), Arc::clone(&d));
 
         let sup = self.arc_self();
         let handle_id = inner.register_loop();
@@ -836,10 +838,11 @@ impl Supervisor {
                 // A newer stop/start/reconcile/reload owns this worker now.
                 return;
             }
-            if let Err(err) = sup.start_definition_locked(d.clone()).await {
+            let worker_name = d.name.clone();
+            if let Err(err) = sup.start_definition_locked(d).await {
                 log_error!(
                     "starting replacement worker failed",
-                    "worker" => &d.name,
+                    "worker" => &worker_name,
                     "error" => &err
                 );
             }
@@ -927,7 +930,7 @@ impl Supervisor {
     async fn run_worker_loop(
         self: Arc<Self>,
         worker_cancel: CancellationToken,
-        d: Definition,
+        d: Arc<Definition>,
         done_tx: watch::Sender<bool>,
     ) {
         let res =
@@ -957,7 +960,7 @@ impl Supervisor {
             if !worker_cancel.is_cancelled() {
                 // Ended on its own (operator stop, restart policy, exhaustion),
                 // not replaced by reload/reconcile or shut down.
-                inner.settled.insert(d.name.clone(), d.clone());
+                inner.settled.insert(d.name.clone(), Arc::clone(&d));
             }
             inner.active.remove(&d.name);
             inner.worker_cancels.remove(&d.name);
@@ -968,8 +971,8 @@ impl Supervisor {
         done_tx.send_replace(true);
     }
 
-    async fn loop_body(&self, worker_cancel: &CancellationToken, d: &Definition) {
-        let (_, hash) = match model::canonical_definition(d) {
+    async fn loop_body(&self, worker_cancel: &CancellationToken, d: &Arc<Definition>) {
+        let (_, hash_str) = match model::canonical_definition(d) {
             Ok(v) => v,
             Err(err) => {
                 log_error!(
@@ -980,6 +983,7 @@ impl Supervisor {
                 return;
             }
         };
+        let hash: Arc<str> = Arc::from(hash_str);
 
         let mut last_run_id = String::new();
         loop {
@@ -990,8 +994,8 @@ impl Supervisor {
                 .exec
                 .trigger(
                     worker_cancel.clone(),
-                    d.clone(),
-                    hash.clone(),
+                    Arc::clone(d),
+                    Arc::clone(&hash),
                     "startup",
                     None,
                 )
@@ -1221,7 +1225,7 @@ impl Supervisor {
     async fn restart_after(
         &self,
         worker_cancel: &CancellationToken,
-        d: &Definition,
+        d: &Arc<Definition>,
         healthy: bool,
         last_run_id: &str,
         reason: &str,
@@ -1384,7 +1388,7 @@ impl Supervisor {
     async fn persist_exhaustion(
         &self,
         worker_cancel: &CancellationToken,
-        d: &Definition,
+        d: &Arc<Definition>,
         epoch: u64,
         attempts: i64,
         last_run_id: &str,
@@ -1415,7 +1419,7 @@ impl Supervisor {
             }
 
             let st = Arc::clone(&self.store);
-            let d_write = d.clone();
+            let d_write = Arc::clone(d);
             let outcome_write = outcome.clone();
             let write_fut = tokio::task::spawn_blocking(move || {
                 st.save_worker_exhaustion(&d_write, &outcome_write)
@@ -1463,7 +1467,7 @@ impl Supervisor {
                     );
                     let on_exhausted = self.mu.lock().on_exhausted.clone();
                     if let Some(cb) = on_exhausted {
-                        let d_cb = d.clone();
+                        let d_cb = (**d).clone();
                         let outcome_cb = outcome.clone();
                         let worker_name = d.name.clone();
                         let _ = tokio::task::spawn_blocking(move || {
@@ -1653,8 +1657,8 @@ mod tests {
         fn trigger<'a>(
             &'a self,
             _cancel: CancellationToken,
-            d: Definition,
-            hash: String,
+            d: Arc<Definition>,
+            hash: Arc<str>,
             trigger: &'a str,
             _scheduled: Option<DateTime<Utc>>,
         ) -> BoxFuture<'a, Result<Run, ExecutorError>> {
@@ -1671,7 +1675,7 @@ mod tests {
                     queued_at: now,
                     ended_at: Some(now),
                     trigger: trigger.to_string(),
-                    definition_hash: hash,
+                    definition_hash: hash.to_string(),
                     ..Default::default()
                 };
                 let st = Arc::clone(&self.store);
@@ -1725,13 +1729,13 @@ mod tests {
         fn trigger<'a>(
             &'a self,
             cancel: CancellationToken,
-            d: Definition,
-            _hash: String,
+            d: Arc<Definition>,
+            _hash: Arc<str>,
             _trigger: &'a str,
             _scheduled: Option<DateTime<Utc>>,
         ) -> BoxFuture<'a, Result<Run, ExecutorError>> {
             Box::pin(async move {
-                let _ = self.started_tx.send(d);
+                let _ = self.started_tx.send((*d).clone());
                 cancel.cancelled().await;
                 Err(ExecutorError::Other("cancelled".to_string()))
             })
@@ -1784,14 +1788,14 @@ mod tests {
         fn trigger<'a>(
             &'a self,
             cancel: CancellationToken,
-            d: Definition,
-            _hash: String,
+            d: Arc<Definition>,
+            _hash: Arc<str>,
             _trigger: &'a str,
             _scheduled: Option<DateTime<Utc>>,
         ) -> BoxFuture<'a, Result<Run, ExecutorError>> {
             Box::pin(async move {
                 let is_first = !self.first.swap(true, Ordering::SeqCst);
-                let _ = self.started_tx.send(d);
+                let _ = self.started_tx.send((*d).clone());
                 cancel.cancelled().await;
                 if is_first {
                     self.release.cancelled().await;
@@ -1864,8 +1868,8 @@ mod tests {
         fn trigger<'a>(
             &'a self,
             _cancel: CancellationToken,
-            d: Definition,
-            hash: String,
+            d: Arc<Definition>,
+            hash: Arc<str>,
             trigger: &'a str,
             _scheduled: Option<DateTime<Utc>>,
         ) -> BoxFuture<'a, Result<Run, ExecutorError>> {
@@ -1882,11 +1886,11 @@ mod tests {
                 Ok(Run {
                     id,
                     definition_id: d.id,
-                    job: d.name,
-                    kind: d.kind,
+                    job: d.name.clone(),
+                    kind: d.kind.clone(),
                     status: "running".to_string(),
                     trigger: trigger.to_string(),
-                    definition_hash: hash,
+                    definition_hash: hash.to_string(),
                     ..Default::default()
                 })
             })
@@ -1966,8 +1970,8 @@ mod tests {
         fn trigger<'a>(
             &'a self,
             _cancel: CancellationToken,
-            d: Definition,
-            _hash: String,
+            d: Arc<Definition>,
+            _hash: Arc<str>,
             _trigger: &'a str,
             _scheduled: Option<DateTime<Utc>>,
         ) -> BoxFuture<'a, Result<Run, ExecutorError>> {
@@ -1975,7 +1979,7 @@ mod tests {
             Box::pin(async move {
                 Ok(Run {
                     id: "run-1".to_string(),
-                    job: d.name,
+                    job: d.name.clone(),
                     status: "running".to_string(),
                     ..Default::default()
                 })
@@ -2031,8 +2035,8 @@ mod tests {
         fn trigger<'a>(
             &'a self,
             _cancel: CancellationToken,
-            d: Definition,
-            _hash: String,
+            d: Arc<Definition>,
+            _hash: Arc<str>,
             _trigger: &'a str,
             _scheduled: Option<DateTime<Utc>>,
         ) -> BoxFuture<'a, Result<Run, ExecutorError>> {
@@ -2045,8 +2049,8 @@ mod tests {
                 }
                 Ok(Run {
                     id: format!("scripted-{n}"),
-                    job: d.name,
-                    kind: d.kind,
+                    job: d.name.clone(),
+                    kind: d.kind.clone(),
                     status: "running".to_string(),
                     ..Default::default()
                 })
@@ -2214,7 +2218,7 @@ mod tests {
         );
         let sup = Supervisor::new_inner(Arc::clone(&st), fake.clone(), None);
         let cancel = CancellationToken::new();
-        sup.loop_body(&cancel, &d).await;
+        sup.loop_body(&cancel, &Arc::new(d.clone())).await;
 
         assert_eq!(
             fake.start_count(),
@@ -2237,7 +2241,7 @@ mod tests {
             let fake = InstantExecutor::new(Arc::clone(&st), "failed", 0, None);
             let sup = Supervisor::new_inner(Arc::clone(&st), fake.clone(), None);
             let cancel = CancellationToken::new();
-            sup.loop_body(&cancel, &d).await;
+            sup.loop_body(&cancel, &Arc::new(d.clone())).await;
             assert_eq!(fake.start_count(), 1);
             assert_eq!(sup.state(&d.name).failures, 0);
         }
@@ -2264,7 +2268,7 @@ mod tests {
             );
             let sup = Supervisor::new_inner(Arc::clone(&st), fake.clone(), None);
             let cancel = CancellationToken::new();
-            sup.loop_body(&cancel, &d).await;
+            sup.loop_body(&cancel, &Arc::new(d.clone())).await;
             assert_eq!(fake.start_count(), 2);
         }
 
@@ -2277,7 +2281,7 @@ mod tests {
             let mut d = worker_def("instant", &["/bin/true"], 30, 3);
             d.restart_delay = 0;
             let d = st.put_definition(d, 0, "test").unwrap();
-            sup.loop_body(&cancel, &d).await;
+            sup.loop_body(&cancel, &Arc::new(d.clone())).await;
             let want = if status == "succeeded" { 8 } else { 3 };
             assert_eq!(fake.start_count(), want, "status={status}");
             if status == "succeeded" {
@@ -2375,7 +2379,7 @@ mod tests {
 
         let sup = Supervisor::new_inner(Arc::clone(&st), fake.clone(), Some(cb));
         let cancel = CancellationToken::new();
-        sup.loop_body(&cancel, &d).await;
+        sup.loop_body(&cancel, &Arc::new(d.clone())).await;
 
         assert_eq!(events.load(Ordering::SeqCst), 1);
         assert_eq!(fake.start_count(), 3);
@@ -2403,8 +2407,9 @@ mod tests {
         let d = st.put_definition(d, 0, "test").unwrap();
 
         let cancel = CancellationToken::new();
+        let d_arc = Arc::new(d.clone());
         assert!(
-            sup.persist_exhaustion(&cancel, &d, 0, 3, "", "start_error")
+            sup.persist_exhaustion(&cancel, &d_arc, 0, 3, "", "start_error")
                 .await
         );
         st.close().unwrap();
@@ -2424,7 +2429,7 @@ mod tests {
     async fn test_old_exhaustion_cannot_undo_reset() {
         let (_dir, st, _ex, sup) = setup();
         let d = worker_def("fatal", &["/bin/false"], 30, 3);
-        let d = st.put_definition(d, 0, "test").unwrap();
+        let d = Arc::new(st.put_definition(d, 0, "test").unwrap());
 
         let old_epoch = sup.mu.lock().epoch(&d.name);
         sup.reset_exhaustion(&d.name).await.unwrap();
@@ -2455,7 +2460,7 @@ mod tests {
 
         let cancel = CancellationToken::new();
         assert!(
-            sup.persist_exhaustion(&cancel, &d, 0, 3, "", "start_error")
+            sup.persist_exhaustion(&cancel, &Arc::new(d.clone()), 0, 3, "", "start_error")
                 .await
         );
         sup.reload(vec![d]).await.unwrap();
@@ -2575,7 +2580,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let sup_loop = Arc::clone(&sup);
         let cancel_loop = cancel.clone();
-        let d_loop = d.clone();
+        let d_loop = Arc::new(d.clone());
         let handle = tokio::spawn(async move {
             sup_loop.loop_body(&cancel_loop, &d_loop).await;
         });
@@ -3050,8 +3055,15 @@ mod tests {
 
         let cancel = CancellationToken::new();
         assert!(
-            sup.persist_exhaustion(&cancel, &stale_def, 0, 1, "r-1", "exit_nonzero")
-                .await
+            sup.persist_exhaustion(
+                &cancel,
+                &Arc::new(stale_def.clone()),
+                0,
+                1,
+                "r-1",
+                "exit_nonzero"
+            )
+            .await
         );
         // Stale revision conflict clears in-memory exhaustion & pending cleanly.
         assert!(sup.state(&stale_def.name).exhaustion.is_none());
@@ -3064,7 +3076,7 @@ mod tests {
         let (_dir, st, _ex, _) = setup();
         let mut d = worker_def("panic-cb", &["/bin/false"], 30, 1);
         d.restart_delay = 0;
-        let d = st.put_definition(d, 0, "test").unwrap();
+        let d = Arc::new(st.put_definition(d, 0, "test").unwrap());
 
         let fake = InstantExecutor::new(Arc::clone(&st), "failed", 0, None);
         let cb: OnExhaustedCallback = Arc::new(|_def, _outcome| {

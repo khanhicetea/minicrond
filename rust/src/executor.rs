@@ -7,19 +7,23 @@
 //!
 //! Architecture invariants:
 //! - Zero per-child OS threads and zero polling: child stdout/stderr pipes use
-//!   `pipe2(O_CLOEXEC)` + `O_NONBLOCK` + Tokio `AsyncFd` feeding
-//!   `logstore::PipeParser`; child exit uses Linux `pidfd_open(PIDFD_NONBLOCK)`
-//!   + `AsyncFd` + `waitid(P_PIDFD, WEXITED|WNOHANG|WNOWAIT)` + `wait4(rusage)`.
-//! - Blocking SQLite calls run via `tokio::task::spawn_blocking` (with timeouts
-//!   where required) so a stalled disk/DB never stalls Tokio's reactor.
+//!   `pipe2(O_CLOEXEC)` + `O_NONBLOCK` + a single combined `pump_pipes` Tokio
+//!   task with stack-allocated `MaybeUninit` read buffers and coalesced
+//!   non-blocking `read(2)` calls; child exit uses Linux `pidfd_open(PIDFD_NONBLOCK)`
+//!   + `AsyncFd` + direct `wait4(WNOHANG, rusage)` reaping inline in `execute_run`.
+//! - Hot metadata writes (`create_run`, `start_run`, `finish_run`) route through
+//!   `Store`'s lazy `"minicrond-meta-writer"` async actor with timeouts; cold
+//!   blocking calls and `seal_logs` stay in `spawn_blocking` (bounded by
+//!   timeouts) so a stalled disk/DB never stalls Tokio's reactor.
 //! - Background tasks (`finalize_loop`, `queue_loop`, `retry_loop`) start lazily
 //!   only when first needed (zero idle tasks/threads/wakeups).
 //! - Execution first (ADR-16), `on_history_unavailable = "skip"` (ADR-19),
 //!   deferred history sync (ADR-23), queue liveness & quiet edits (ADR-25).
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
-use std::ffi::{CStr, CString, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::future::Future;
 use std::io::{self, Read};
@@ -40,7 +44,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
-use tokio::sync::{watch, Notify, Semaphore};
+use tokio::sync::{oneshot, watch, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::fault;
@@ -66,6 +70,10 @@ const CREATE_RUN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Bounds the running-state write that follows a spawn.
 const START_PERSIST_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Bounds sealing a run's log writer in `spawn_blocking` so a stalled log disk
+/// never stalls run completion (ADR-16).
+const SEAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bounds how long shutdown waits for runs to finish cleanup after its deadline
 /// has forced them to stop.
@@ -279,30 +287,38 @@ enum StopCause {
 }
 
 struct ActiveRun {
+    run_id: String,
+    def: Arc<Definition>,
     stop_tx: watch::Sender<Option<StopCause>>,
     force: CancellationToken,
-    done_tx: watch::Sender<bool>,
+    /// Set to `true` before notifying any lazily-created `done_tx` waiter.
+    done: AtomicBool,
+    /// Lazily initialized only when `wait()` or `shutdown()` subscribes, so
+    /// 99.999% of unattended runs allocate no `watch::channel` and perform no
+    /// `notify_waiters()` on completion.
+    done_tx: Mutex<Option<watch::Sender<bool>>>,
     pgid: AtomicI32,
-    monitor: Mutex<ProcessTarget>,
+    /// Set once the direct child process has been reaped (or handed to a
+    /// blocking fallback reaper) so panic cleanup never double-reaps or leaves
+    /// a zombie.
+    reaped: AtomicBool,
+    monitor: Mutex<(i32, String)>,
     unrecorded: bool,
 }
 
 impl ActiveRun {
-    fn new(r: &Run, unrecorded: bool) -> Arc<Self> {
+    fn new(run_id: String, def: Arc<Definition>, unrecorded: bool) -> Arc<Self> {
         let (stop_tx, _) = watch::channel(None);
-        let (done_tx, _) = watch::channel(false);
         Arc::new(Self {
+            run_id,
+            def,
             stop_tx,
             force: CancellationToken::new(),
-            done_tx,
+            done: AtomicBool::new(false),
+            done_tx: Mutex::new(None),
             pgid: AtomicI32::new(0),
-            monitor: Mutex::new(ProcessTarget {
-                run_id: r.id.clone(),
-                job: r.job.clone(),
-                kind: r.kind.clone(),
-                pid: 0,
-                start_id: String::new(),
-            }),
+            reaped: AtomicBool::new(false),
+            monitor: Mutex::new((0, String::new())),
             unrecorded,
         })
     }
@@ -316,6 +332,32 @@ impl ActiveRun {
                 false
             }
         });
+    }
+
+    #[inline]
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    fn subscribe_done(&self) -> watch::Receiver<bool> {
+        let mut guard = self.done_tx.lock();
+        let tx = guard.get_or_insert_with(|| {
+            let (tx, _) = watch::channel(self.done.load(Ordering::Acquire));
+            tx
+        });
+        tx.subscribe()
+    }
+
+    fn mark_done(&self) {
+        // Store `done = true` before locking `done_tx`: any concurrent
+        // `subscribe_done()` acquiring `done_tx` after us observes `true`, and
+        // any caller that acquired `done_tx` before us installed `Some(tx)`
+        // which we notify here.
+        self.done.store(true, Ordering::Release);
+        let guard = self.done_tx.lock();
+        if let Some(tx) = guard.as_ref() {
+            tx.send_replace(true);
+        }
     }
 }
 
@@ -344,7 +386,7 @@ struct Terminal {
 struct FinalItem {
     generation: u64,
     r: Run,
-    d: Definition,
+    d: Arc<Definition>,
     create: bool,
     start: bool,
     started: Option<StartInfo>,
@@ -557,7 +599,7 @@ impl RetryState {
     }
 }
 
-type OnFinishedCb = Arc<dyn Fn(Run, Definition) + Send + Sync>;
+type OnFinishedCb = Arc<dyn Fn(&Run, &Definition) + Send + Sync>;
 type OnRunStoredCb = Arc<dyn Fn(String) + Send + Sync>;
 
 #[cfg(test)]
@@ -601,6 +643,15 @@ pub struct Service {
     capacity: Semaphore,
     max_line: usize,
     trusted_path: Option<Vec<String>>,
+    /// Cached daemon effective UID, `(home_dir, username)`, startup system log
+    /// message, default clean `PATH`, and `/dev/null` descriptor so default-user
+    /// spawns avoid per-run `geteuid`/`getpwuid_r`/`open("/dev/null")` syscalls
+    /// and string allocations.
+    euid: u32,
+    default_identity: (String, String),
+    default_start_msg: String,
+    default_path: String,
+    dev_null: Option<OwnedFd>,
     /// Shutdown grace cap in nanoseconds (`0` = no cap).
     shutdown_grace_ns: AtomicI64,
     /// Serializes overlap/capacity decisions between triggers and queue drains.
@@ -640,9 +691,9 @@ impl Drop for AdmissionGuard {
     fn drop(&mut self) {
         let mut st = self.svc.mu.lock();
         st.in_flight_admissions -= 1;
-        let zero = st.in_flight_admissions == 0;
+        let notify = st.closing && st.in_flight_admissions == 0;
         drop(st);
-        if zero {
+        if notify {
             self.svc.admissions_zero.notify_waiters();
         }
     }
@@ -689,12 +740,10 @@ impl Drop for BgTaskGuard {
     }
 }
 
-/// RAII guard guaranteeing `active`, `by_job`, capacity slot, and `done_tx` are
-/// always released when a run task exits (even on panic).
+/// RAII guard guaranteeing `active`, `by_job`, capacity slot, and completion
+/// notification are always released when a run task exits (even on panic).
 struct ActiveCleanupGuard {
     svc: Arc<Service>,
-    run_id: String,
-    job: String,
     is_job: bool,
     active: Arc<ActiveRun>,
 }
@@ -703,10 +752,10 @@ impl Drop for ActiveCleanupGuard {
     fn drop(&mut self) {
         {
             let mut st = self.svc.mu.lock();
-            st.active.remove(&self.run_id);
-            if let Some(cnt) = st.by_job.get_mut(&self.job) {
+            st.active.remove(&self.active.run_id);
+            if let Some(cnt) = st.by_job.get_mut(&self.active.def.name) {
                 if *cnt <= 1 {
-                    st.by_job.remove(&self.job);
+                    st.by_job.remove(&self.active.def.name);
                 } else {
                     *cnt -= 1;
                 }
@@ -715,7 +764,7 @@ impl Drop for ActiveCleanupGuard {
         if self.is_job {
             self.svc.release_slot();
         }
-        self.active.done_tx.send_replace(true);
+        self.active.mark_done();
     }
 }
 
@@ -772,6 +821,17 @@ impl Service {
                 id
             }
         };
+        let euid = unsafe { libc::geteuid() };
+        let default_identity = match lookup_passwd_by_uid(euid) {
+            Ok(pw) => (pw.home_dir, pw.username),
+            Err(_) => (String::new(), euid.to_string()),
+        };
+        let default_start_msg = format!("process started as {}", default_identity.1);
+        let default_path = trusted_path
+            .as_deref()
+            .map(|tp| tp.join(":"))
+            .unwrap_or_else(|| "/usr/bin:/bin".to_string());
+        let dev_null = open_dev_null();
         let (bg_done_tx, _) = watch::channel(false);
         Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
@@ -781,6 +841,11 @@ impl Service {
             capacity: Semaphore::new(max_concurrent),
             max_line,
             trusted_path,
+            euid,
+            default_identity,
+            default_start_msg,
+            default_path,
+            dev_null,
             shutdown_grace_ns: AtomicI64::new(0),
             admission: Semaphore::new(1),
             stopping: CancellationToken::new(),
@@ -830,7 +895,8 @@ impl Service {
 
     /// Sets the callback invoked after a run completes (whether or not terminal
     /// persistence succeeded inline).
-    pub fn set_on_finished(&self, cb: Arc<dyn Fn(Run, Definition) + Send + Sync>) {
+    #[allow(clippy::type_complexity)]
+    pub fn set_on_finished(&self, cb: Arc<dyn Fn(&Run, &Definition) + Send + Sync>) {
         self.mu.lock().on_finished = Some(cb);
     }
 
@@ -912,11 +978,8 @@ impl Service {
     /// has finished cleanup, log sealing, and terminal-state persistence attempt.
     /// Returns `None` for unknown or already-finished runs.
     pub fn wait(&self, run_id: &str) -> Option<watch::Receiver<bool>> {
-        self.mu
-            .lock()
-            .active
-            .get(run_id)
-            .map(|a| a.done_tx.subscribe())
+        let active = self.mu.lock().active.get(run_id).cloned()?;
+        Some(active.subscribe_done())
     }
 
     /// Convenience helper awaiting completion of `run_id` if currently active.
@@ -944,7 +1007,17 @@ impl Service {
             if targets.len() >= limit {
                 break;
             }
-            targets.push(a.monitor.lock().clone());
+            let (pid, start_id) = {
+                let mon = a.monitor.lock();
+                (mon.0, mon.1.clone())
+            };
+            targets.push(ProcessTarget {
+                run_id: a.run_id.clone(),
+                job: a.def.name.clone(),
+                kind: a.def.kind.clone(),
+                pid,
+                start_id,
+            });
         }
         (targets, total)
     }
@@ -1184,9 +1257,18 @@ impl Service {
         scheduled: Option<DateTime<Utc>>,
     ) -> Result<Run, ExecutorError> {
         let (r, _) = self
-            .trigger_inner(d, def_hash, trigger, scheduled, None, 1, String::new())
+            .trigger_inner_opt(
+                Arc::new(d),
+                HashInput::Owned(def_hash),
+                trigger,
+                scheduled,
+                None,
+                1,
+                String::new(),
+                true,
+            )
             .await?;
-        Ok(r)
+        Ok(r.expect("trigger_inner_opt(return_run=true) must return Run"))
     }
 
     /// Triggers a job or worker run with optional idempotency key, returning
@@ -1199,28 +1281,99 @@ impl Service {
         scheduled: Option<DateTime<Utc>>,
         idem: Option<Idempotency>,
     ) -> Result<(Run, bool), ExecutorError> {
-        self.trigger_inner(d, def_hash, trigger, scheduled, idem, 1, String::new())
-            .await
+        let (r, replayed) = self
+            .trigger_inner_opt(
+                Arc::new(d),
+                HashInput::Owned(def_hash),
+                trigger,
+                scheduled,
+                idem,
+                1,
+                String::new(),
+                true,
+            )
+            .await?;
+        Ok((
+            r.expect("trigger_inner_opt(return_run=true) must return Run"),
+            replayed,
+        ))
+    }
+
+    /// Zero-clone scheduled trigger hot path used by [`crate::scheduler::Scheduler`]:
+    /// shares `Arc<Definition>` and `Arc<str>` hash and skips constructing a
+    /// discarded `Run` return copy.
+    pub(crate) async fn trigger_scheduled(
+        &self,
+        d: Arc<Definition>,
+        hash: Arc<str>,
+        scheduled: DateTime<Utc>,
+    ) -> Result<(), ExecutorError> {
+        self.trigger_inner_opt(
+            d,
+            HashInput::Arc(hash),
+            "schedule",
+            Some(scheduled),
+            None,
+            1,
+            String::new(),
+            false,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Shared-definition trigger used by [`crate::supervisor::Supervisor`] so
+    /// worker starts and restarts avoid cloning [`Definition`].
+    pub(crate) async fn trigger_arc(
+        &self,
+        d: Arc<Definition>,
+        hash: Arc<str>,
+        trigger: &str,
+        scheduled: Option<DateTime<Utc>>,
+    ) -> Result<Run, ExecutorError> {
+        let (r, _) = self
+            .trigger_inner_opt(
+                d,
+                HashInput::Arc(hash),
+                trigger,
+                scheduled,
+                None,
+                1,
+                String::new(),
+                true,
+            )
+            .await?;
+        Ok(r.expect("trigger_inner_opt(return_run=true) must return Run"))
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn trigger_inner(
+    async fn trigger_inner_opt(
         &self,
-        d: Definition,
-        hash: String,
+        d: Arc<Definition>,
+        hash: HashInput,
         trigger: &str,
         scheduled: Option<DateTime<Utc>>,
         idem: Option<Idempotency>,
         attempt: i64,
         parent: String,
-    ) -> Result<(Run, bool), ExecutorError> {
+        return_run: bool,
+    ) -> Result<(Option<Run>, bool), ExecutorError> {
         let Some(_admit_guard) = self.begin_admission() else {
             return Err(ExecutorError::Shutdown);
         };
         let admission_permit = self.acquire_admission().await?;
 
         let result = self
-            .trigger_under_admission(d, hash, trigger, scheduled, idem, attempt, parent)
+            .trigger_under_admission(
+                d,
+                hash,
+                trigger,
+                scheduled,
+                idem,
+                attempt,
+                parent,
+                return_run,
+            )
             .await;
 
         drop(admission_permit);
@@ -1230,34 +1383,43 @@ impl Service {
     #[allow(clippy::too_many_arguments)]
     async fn trigger_under_admission(
         &self,
-        d: Definition,
-        hash: String,
+        d: Arc<Definition>,
+        hash: HashInput,
         trigger: &str,
         scheduled: Option<DateTime<Utc>>,
         idem: Option<Idempotency>,
         attempt: i64,
         parent: String,
-    ) -> Result<(Run, bool), ExecutorError> {
-        if self.is_closing() {
+        return_run: bool,
+    ) -> Result<(Option<Run>, bool), ExecutorError> {
+        let check_overlap = d.kind == model::KIND_JOB && d.on_overlap == "skip";
+        let (closing, overlap) = {
+            let st = self.mu.lock();
+            (
+                st.closing,
+                !st.closing
+                    && check_overlap
+                    && st.by_job.get(&d.name).copied().unwrap_or(0) > 0,
+            )
+        };
+        if closing {
             return Err(ExecutorError::Shutdown);
         }
         if !d.is_enabled() {
             return Err(ExecutorError::Disabled);
         }
-        if d.kind == model::KIND_JOB
-            && d.on_overlap == "skip"
-            && self.active_count(&d.name) > 0
-        {
+        if overlap {
             return self
                 .record_skipped(
                     d,
-                    hash,
+                    hash.into_string(),
                     trigger,
                     scheduled,
                     idem,
                     attempt,
                     parent,
                     "overlap_skip",
+                    return_run,
                 )
                 .await;
         }
@@ -1275,7 +1437,16 @@ impl Service {
                 && !degraded
             {
                 return self
-                    .enqueue(d, hash, trigger, scheduled, idem, attempt, parent)
+                    .enqueue(
+                        d,
+                        hash.into_string(),
+                        trigger,
+                        scheduled,
+                        idem,
+                        attempt,
+                        parent,
+                        return_run,
+                    )
                     .await;
             }
             match self.capacity.try_acquire() {
@@ -1293,7 +1464,16 @@ impl Service {
                     }
                     if self.queueable(trigger) {
                         return self
-                            .enqueue(d, hash, trigger, scheduled, idem, attempt, parent)
+                            .enqueue(
+                                d,
+                                hash.into_string(),
+                                trigger,
+                                scheduled,
+                                idem,
+                                attempt,
+                                parent,
+                                return_run,
+                            )
                             .await;
                     }
                     if trigger == "retry" {
@@ -1302,13 +1482,14 @@ impl Service {
                     return self
                         .record_skipped(
                             d,
-                            hash,
+                            hash.into_string(),
                             trigger,
                             scheduled,
                             idem,
                             attempt,
                             parent,
                             "queue_full",
+                            return_run,
                         )
                         .await;
                 }
@@ -1322,7 +1503,7 @@ impl Service {
             job: d.name.clone(),
             kind: d.kind.clone(),
             revision: d.revision,
-            definition_hash: hash,
+            definition_hash: hash.into_string(),
             status: "pending".to_string(),
             trigger: trigger.to_string(),
             attempt,
@@ -1356,23 +1537,27 @@ impl Service {
                 }
                 Ok(Some(existing_id)) => {
                     drop(slot);
+                    if !return_run {
+                        return Ok((None, true));
+                    }
                     let st = Arc::clone(&self.store);
                     let existing = tokio::task::spawn_blocking(move || st.run(&existing_id))
                         .await
                         .map_err(|e| ExecutorError::Other(format!("read run join: {e}")))??;
-                    return Ok((existing, true));
+                    return Ok((Some(existing), true));
                 }
                 Ok(None) => {
                     if let Some(ref mut sg) = slot {
                         sg.disarm();
                     }
-                    self.launch(r.clone(), d, true).await?;
-                    return Ok((r, false));
+                    let ret = if return_run { Some(r.clone()) } else { None };
+                    self.launch(r, d, true).await?;
+                    return Ok((ret, false));
                 }
             }
         }
 
-        match self.admit_row(&r, history_synced(&d)).await {
+        let r = match self.admit_row(r, history_synced(&d)).await {
             Err(err) => {
                 drop(slot);
                 if trigger == "schedule" {
@@ -1383,17 +1568,18 @@ impl Service {
                             tokio::task::spawn_blocking(move || st.scheduled_run(def_id, sched))
                                 .await
                         {
-                            return Ok((existing, true));
+                            return Ok((if return_run { Some(existing) } else { None }, true));
                         }
                     }
                 }
                 return Err(err);
             }
-            Ok(false) => {
+            Ok((r, false)) => {
                 if d.kind == model::KIND_JOB && d.on_history_unavailable == "skip" {
                     // ADR-19: job opted out of running without a stored row.
                     drop(slot);
-                    return Ok((self.skip_unrecorded(r, d), false));
+                    let skipped = self.skip_unrecorded(r, &d);
+                    return Ok((if return_run { Some(skipped) } else { None }, false));
                 }
                 // ADR-16: execute anyway and let the background writer insert later.
                 self.health.deferred.fetch_add(1, Ordering::Relaxed);
@@ -1402,55 +1588,61 @@ impl Service {
                     if let Some(ref mut sg) = slot {
                         sg.disarm();
                     }
-                    self.launch(r.clone(), d, false).await?;
-                    return Ok((r, false));
+                    let ret = if return_run { Some(r.clone()) } else { None };
+                    self.launch(r, d, false).await?;
+                    return Ok((ret, false));
                 }
+                r
             }
-            Ok(true) => {}
-        }
+            Ok((r, true)) => r,
+        };
 
         if let Some(ref mut sg) = slot {
             sg.disarm();
         }
-        self.launch(r.clone(), d, true).await?;
-        Ok((r, false))
+        let ret = if return_run { Some(r.clone()) } else { None };
+        self.launch(r, d, true).await?;
+        Ok((ret, false))
     }
 
-    /// Stores a new run row before execution. Returns `Ok(false)` when metadata
-    /// storage is unavailable (ADR-16).
-    async fn admit_row(&self, r: &Run, synced: bool) -> Result<bool, ExecutorError> {
+    /// Stores a new run row before execution via `Store`'s async `MetaWriter`
+    /// (zero `spawn_blocking`, zero `Run` clone on happy path via `Arc::try_unwrap`).
+    /// Returns `Ok((r, false))` when metadata storage is unavailable (ADR-16).
+    async fn admit_row(&self, r: Run, synced: bool) -> Result<(Run, bool), ExecutorError> {
         if self.health.down.load(Ordering::Acquire) && self.history_pending() {
-            return Ok(false);
+            return Ok((r, false));
         }
-        let st = Arc::clone(&self.store);
-        let r_clone = r.clone();
-        let fut = tokio::task::spawn_blocking(move || {
-            if synced {
-                st.create_run_synced(&r_clone)
-            } else {
-                st.create_run(&r_clone)
-            }
-        });
-        match tokio::time::timeout(CREATE_RUN_TIMEOUT, fut).await {
-            Ok(Ok(Ok(()))) => {
+        let r_arc = Arc::new(r);
+        let res = if synced {
+            tokio::time::timeout(
+                CREATE_RUN_TIMEOUT,
+                self.store.create_run_synced_async(Arc::clone(&r_arc)),
+            )
+            .await
+        } else {
+            tokio::time::timeout(
+                CREATE_RUN_TIMEOUT,
+                self.store.create_run_async(Arc::clone(&r_arc)),
+            )
+            .await
+        };
+        let r = Arc::try_unwrap(r_arc).unwrap_or_else(|a| (*a).clone());
+        match res {
+            Ok(Ok(())) => {
                 self.storage_recovered();
-                Ok(true)
+                Ok((r, true))
             }
-            Ok(Ok(Err(err))) => {
+            Ok(Err(err)) => {
                 if err.is_storage_unavailable() {
                     self.storage_failed(&err.to_string());
-                    Ok(false)
+                    Ok((r, false))
                 } else {
                     Err(ExecutorError::from(err))
                 }
             }
-            Ok(Err(join_err)) => {
-                self.storage_failed(&join_err.to_string());
-                Ok(false)
-            }
             Err(_) => {
                 self.storage_failed("create_run timed out");
-                Ok(false)
+                Ok((r, false))
             }
         }
     }
@@ -1463,6 +1655,7 @@ impl Service {
         count: i64,
         latest: DateTime<Utc>,
     ) -> Result<Run, ExecutorError> {
+        let d = Arc::new(d);
         let id = uuid::Uuid::now_v7().to_string();
         let now = Utc::now();
         let r = Run {
@@ -1483,7 +1676,7 @@ impl Service {
             ended_at: Some(now),
             ..Default::default()
         };
-        match self.admit_row(&r, history_synced(&d)).await {
+        match self.admit_row(r, history_synced(&d)).await {
             Err(err) => {
                 let st = Arc::clone(&self.store);
                 let def_id = d.id;
@@ -1494,11 +1687,11 @@ impl Service {
                 }
                 Err(err)
             }
-            Ok(recorded) => {
+            Ok((r, recorded)) => {
                 if !recorded {
                     self.defer_record(&r, &d);
                 }
-                self.notify_finished(r.clone(), d);
+                self.notify_finished(&r, &d);
                 Ok(r)
             }
         }
@@ -1507,7 +1700,7 @@ impl Service {
     #[allow(clippy::too_many_arguments)]
     async fn record_skipped(
         &self,
-        d: Definition,
+        d: Arc<Definition>,
         hash: String,
         trigger: &str,
         scheduled: Option<DateTime<Utc>>,
@@ -1515,7 +1708,8 @@ impl Service {
         attempt: i64,
         parent: String,
         reason: &str,
-    ) -> Result<(Run, bool), ExecutorError> {
+        return_run: bool,
+    ) -> Result<(Option<Run>, bool), ExecutorError> {
         let id = uuid::Uuid::now_v7().to_string();
         let now = Utc::now();
         let r = Run {
@@ -1551,17 +1745,20 @@ impl Service {
             .await
             .map_err(|e| ExecutorError::Other(format!("admit_idempotent_run join: {e}")))??;
             if let Some(existing_id) = res {
+                if !return_run {
+                    return Ok((None, true));
+                }
                 let st = Arc::clone(&self.store);
                 let existing = tokio::task::spawn_blocking(move || st.run(&existing_id))
                     .await
                     .map_err(|e| ExecutorError::Other(format!("read run join: {e}")))??;
-                return Ok((existing, true));
+                return Ok((Some(existing), true));
             }
-            self.notify_finished(r.clone(), d);
-            return Ok((r, false));
+            self.notify_finished(&r, &d);
+            return Ok((if return_run { Some(r) } else { None }, false));
         }
 
-        match self.admit_row(&r, history_synced(&d)).await {
+        match self.admit_row(r, history_synced(&d)).await {
             Err(err) => {
                 if trigger == "schedule" {
                     if let Some(sched) = scheduled {
@@ -1571,23 +1768,23 @@ impl Service {
                             tokio::task::spawn_blocking(move || st.scheduled_run(def_id, sched))
                                 .await
                         {
-                            return Ok((existing, true));
+                            return Ok((if return_run { Some(existing) } else { None }, true));
                         }
                     }
                 }
                 Err(err)
             }
-            Ok(recorded) => {
+            Ok((r, recorded)) => {
                 if !recorded {
                     self.defer_record(&r, &d);
                 }
-                self.notify_finished(r.clone(), d);
-                Ok((r, false))
+                self.notify_finished(&r, &d);
+                Ok((if return_run { Some(r) } else { None }, false))
             }
         }
     }
 
-    fn skip_unrecorded(&self, mut r: Run, d: Definition) -> Run {
+    fn skip_unrecorded(&self, mut r: Run, d: &Arc<Definition>) -> Run {
         let now = Utc::now();
         let now_mono = Instant::now();
         log_error!(
@@ -1596,7 +1793,7 @@ impl Service {
             "job" => &d.name
         );
         self.health.deferred.fetch_add(1, Ordering::Relaxed);
-        if !self.spool(&r, &d, |it| {
+        if !self.spool(&r, d, |it| {
             it.create = true;
             it.done = true;
             it.t = Some(Terminal {
@@ -1617,11 +1814,11 @@ impl Service {
         r.status = "skipped".to_string();
         r.end_reason = "history_unavailable".to_string();
         r.ended_at = Some(now);
-        self.notify_finished(r.clone(), d);
+        self.notify_finished(&r, d);
         r
     }
 
-    fn defer_record(&self, r: &Run, d: &Definition) {
+    fn defer_record(&self, r: &Run, d: &Arc<Definition>) {
         self.health.deferred.fetch_add(1, Ordering::Relaxed);
         if !self.spool(r, d, |it| it.create = true) {
             self.history_lost(r, "run row");
@@ -1634,7 +1831,7 @@ impl Service {
 
     /// Launches execution of a run. For jobs, the caller has already acquired
     /// and disarmed the capacity slot, transferring ownership to `launch`.
-    async fn launch(&self, r: Run, d: Definition, recorded: bool) -> Result<(), ExecutorError> {
+    async fn launch(&self, r: Run, d: Arc<Definition>, recorded: bool) -> Result<(), ExecutorError> {
         let mut slot = if d.kind == model::KIND_JOB {
             Some(SlotGuard::new(self.arc_self()))
         } else {
@@ -1662,7 +1859,7 @@ impl Service {
             }
         };
 
-        let active = ActiveRun::new(&r, !recorded);
+        let active = ActiveRun::new(r.id.clone(), Arc::clone(&d), !recorded);
         let refused_closing = {
             let mut st = self.mu.lock();
             if st.closing {
@@ -1674,18 +1871,13 @@ impl Service {
             }
         };
         if refused_closing {
-            let logs = Arc::clone(&self.logs);
-            let run_id = r.id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(seal_err) = logs.seal(&run_id) {
-                    log_error!(
-                        "finalizing refused-run logs failed",
-                        "run" => &run_id,
-                        "error" => &seal_err
-                    );
-                }
-            })
-            .await;
+            if let Err(seal_err) = self.seal_logs(&r.id).await {
+                log_error!(
+                    "finalizing refused-run logs failed",
+                    "run" => &r.id,
+                    "error" => &seal_err
+                );
+            }
             self.drop_finalizer(&r.id);
             if recorded {
                 if let Err(finish_err) = self
@@ -1725,47 +1917,51 @@ impl Service {
         Ok(())
     }
 
-    async fn execute(self: Arc<Self>, r: Run, d: Definition, w: Arc<Writer>, a: Arc<ActiveRun>) {
+    async fn execute(
+        self: Arc<Self>,
+        mut r: Run,
+        d: Arc<Definition>,
+        w: Arc<Writer>,
+        a: Arc<ActiveRun>,
+    ) {
         let _cleanup = ActiveCleanupGuard {
             svc: Arc::clone(&self),
-            run_id: r.id.clone(),
-            job: d.name.clone(),
             is_job: d.kind == model::KIND_JOB,
             active: Arc::clone(&a),
         };
 
-        let run_id = r.id.clone();
-        let job_name = d.name.clone();
-        let res = CatchUnwindFuture(AssertUnwindSafe(self.execute_run(
-            r.clone(),
-            d.clone(),
-            Arc::clone(&w),
-            Arc::clone(&a),
-        )))
+        let res = CatchUnwindFuture(AssertUnwindSafe(
+            self.execute_run(&mut r, &d, &w, &a),
+        ))
         .await;
 
         if let Err(panic_msg) = res {
             log_error!(
                 "run execution panicked",
-                "run" => &run_id,
-                "job" => &job_name,
+                "run" => &r.id,
+                "job" => &d.name,
                 "error" => &panic_msg
             );
             let pgid = a.pgid.load(Ordering::Acquire);
             if pgid > 0 {
                 kill_group(pgid, libc::SIGKILL);
+                if !a.reaped.load(Ordering::Acquire) {
+                    // Reap the direct child leader off the Tokio worker thread
+                    // so panics inside `execute_run` never leave zombies.
+                    let _ = tokio::task::spawn_blocking(move || reap_wait4(pgid)).await;
+                }
             }
             let (bytes, truncated) = w.stats();
-            if let Err(seal_err) = self.seal_logs(&run_id).await {
+            if let Err(seal_err) = self.seal_logs(&r.id).await {
                 log_error!(
                     "finalizing panicked-run logs failed",
-                    "run" => &run_id,
+                    "run" => &r.id,
                     "error" => &seal_err
                 );
             }
             self.complete(
-                r,
-                d,
+                &mut r,
+                &d,
                 Some(&a),
                 Terminal {
                     status: "failed".to_string(),
@@ -1786,15 +1982,15 @@ impl Service {
 
     async fn execute_run(
         &self,
-        mut r: Run,
-        d: Definition,
-        w: Arc<Writer>,
-        a: Arc<ActiveRun>,
+        r: &mut Run,
+        d: &Arc<Definition>,
+        w: &Arc<Writer>,
+        a: &Arc<ActiveRun>,
     ) {
-        let spec = match self.build_command_spec(&d, &r) {
+        let spec = match self.build_command_spec(d, r) {
             Ok(spec) => spec,
             Err(err) => {
-                self.finish_start_error(r, d, &a, &w, &err).await;
+                self.finish_start_error(r, d, a, w, &err).await;
                 return;
             }
         };
@@ -1802,16 +1998,16 @@ impl Service {
         let (stdout_r, stdout_w) = match make_pipe() {
             Ok(p) => p,
             Err(err) => {
-                self.finish_start_error(r, d, &a, &w, &err.to_string())
-                    .await;
+                drop(spec);
+                self.finish_start_error(r, d, a, w, &err.to_string()).await;
                 return;
             }
         };
         let (stderr_r, stderr_w) = match make_pipe() {
             Ok(p) => p,
             Err(err) => {
-                self.finish_start_error(r, d, &a, &w, &err.to_string())
-                    .await;
+                drop(spec);
+                self.finish_start_error(r, d, a, w, &err.to_string()).await;
                 return;
             }
         };
@@ -1820,21 +2016,23 @@ impl Service {
         // stdout/stderr are closed right away and EOF is reachable once the
         // child (and any descendants) exit.
         let spawn_res = {
-            let mut cmd = build_std_command(&spec, stdout_w, stderr_w);
+            let mut cmd = build_std_command(&spec, self.dev_null.as_ref(), stdout_w, stderr_w);
             cmd.spawn()
         };
         let child = match spawn_res {
             Ok(c) => c,
             Err(err) => {
-                self.finish_start_error(r, d, &a, &w, &err.to_string())
-                    .await;
+                drop(spec);
+                self.finish_start_error(r, d, a, w, &err.to_string()).await;
                 return;
             }
         };
 
         let pid = child.id() as i32;
         let pgid = pid;
-        drop(child); // Reaped via pidfd + wait4 below.
+        drop(child); // Reaped inline via `ChildWaiter` (pidfd + wait4(WNOHANG)).
+        // Publish `pgid` immediately so panic cleanup always kills and reaps.
+        a.pgid.store(pgid, Ordering::Release);
 
         // Absolute runtime deadline begins immediately at spawn.
         let timeout_deadline = if d.timeout > 0 {
@@ -1844,215 +2042,225 @@ impl Service {
         };
         let started = Utc::now();
 
-        // Capture start_id and pidfd BEFORE waiting so a fast-exiting child
-        // still retains its /proc/<pid>/stat entry and PID identity.
+        // Capture start_id BEFORE creating `ChildWaiter` (which may reap an
+        // already-exited child) so fast-exiting children always retain their
+        // `/proc/<pid>/stat` identity.
         let start_id = procstats::read_start_id(pid).unwrap_or_default();
-        let pidfd = open_pidfd(pid);
-
-        a.pgid.store(pgid, Ordering::Release);
         {
             let mut mon = a.monitor.lock();
-            mon.pid = pid;
-            mon.start_id = start_id.clone();
+            mon.0 = pid;
+            mon.1 = start_id.clone();
         }
 
-        // Spawn async child-exit watcher (zero OS threads via pidfd + AsyncFd).
-        let (wait_tx, mut wait_rx) = tokio::sync::oneshot::channel::<Result<ExitResult, io::Error>>();
-        tokio::spawn(async move {
-            let res = wait_child(pid, pidfd).await;
-            let _ = wait_tx.send(res);
-        });
+        // In batch durability mode (`!w.is_frame_sync()`) without a test hook,
+        // `write_system` only appends to the open chunk buffer (no fsync), so
+        // calling it directly before spawning `pump_pipes` guarantees startup
+        // line ordering with zero extra tasks, channels, or 5 s timers.
+        #[cfg(test)]
+        let has_sys_hook = self.system_log_hook.lock().is_some();
+        #[cfg(not(test))]
+        let has_sys_hook = false;
 
-        // Startup system line runs off the supervision loop and gates both pipe
-        // pumps (bounded by system_write_join) so startup line precedes output.
-        let (start_done_tx, start_done_rx) = watch::channel(false);
-        {
-            let svc = self.arc_self();
-            let w_clone = Arc::clone(&w);
-            let run_id = r.id.clone();
-            let msg = format!("process started as {}", spec.identity_label);
-            tokio::task::spawn_blocking(move || {
-                let _ = fault::call(|| -> Result<(), ()> {
-                    svc.sys_log_sync(&w_clone, &run_id, &msg);
-                    Ok(())
+        let (start_done_rx, pump_ready_rx) = if !w.is_frame_sync() && !has_sys_hook {
+            write_system(w, &r.id, spec.start_msg.as_ref());
+            drop(spec);
+            (None, None)
+        } else {
+            let (start_done_tx, start_done_rx) = watch::channel(false);
+            {
+                let svc = self.arc_self();
+                let w_clone = Arc::clone(w);
+                let run_id = r.id.clone();
+                let msg = spec.start_msg.into_owned();
+                tokio::task::spawn_blocking(move || {
+                    let _ = fault::call(|| -> Result<(), ()> {
+                        svc.sys_log_sync(&w_clone, &run_id, &msg);
+                        Ok(())
+                    });
+                    start_done_tx.send_replace(true);
                 });
-                start_done_tx.send_replace(true);
-            });
-        }
+            }
+            let (pump_ready_tx, pump_ready_rx) = watch::channel(false);
+            {
+                let svc = self.arc_self();
+                let run_id = r.id.clone();
+                let mut rx = start_done_rx.clone();
+                tokio::spawn(async move {
+                    svc.join_bounded(&mut rx, &run_id, "start-up system line before output")
+                        .await;
+                    pump_ready_tx.send_replace(true);
+                });
+            }
+            (Some(start_done_rx), Some(pump_ready_rx))
+        };
 
-        let (pump_ready_tx, pump_ready_rx) = watch::channel(false);
+        // Spawn single combined stdout+stderr pipe pump task (2-task hook path
+        // only under `#[cfg(test)]` when `pipe_hook` is installed).
+        let (pipe_cancel_tx, pipe_cancel_rx) = oneshot::channel::<()>();
+        let mut pipe_cancel_tx = Some(pipe_cancel_tx);
+        let (pump_err_tx, pump_err_rx) = oneshot::channel::<String>();
+        let mut pump_err_rx = Some(pump_err_rx);
+
+        let mut pump_handle = self.spawn_pipe_pump(
+            Arc::clone(w),
+            stdout_r,
+            stderr_r,
+            pump_ready_rx,
+            pipe_cancel_rx,
+            pump_err_tx,
+        );
+
+        // Inline child-exit watcher (zero extra task/oneshot, direct wait4(WNOHANG)).
+        let mut waiter = ChildWaiter::new(pid, &a.reaped);
+
+        // Submit `running` transition directly to `Store`'s `MetaWriter` actor
+        // (non-blocking push, zero extra task, zero `Run`/`Definition` clone).
+        let mut start_rx: Option<oneshot::Receiver<Result<(), StoreError>>> = None;
+        if a.unrecorded
+            || self.spooled(
+                &r.id,
+                Some(|it: &mut FinalItem| {
+                    it.start = true;
+                    it.started = Some(StartInfo {
+                        pid,
+                        pgid,
+                        id: start_id.clone(),
+                        at: started,
+                    });
+                }),
+            )
         {
-            let svc = self.arc_self();
-            let run_id = r.id.clone();
-            let mut rx = start_done_rx.clone();
-            tokio::spawn(async move {
-                svc.join_bounded(&mut rx, &run_id, "start-up system line before output")
-                    .await;
-                pump_ready_tx.send_replace(true);
-            });
-        }
-
-        // Spawn zero-thread async pipe pumps for stdout and stderr.
-        let pipe_cancel = CancellationToken::new();
-        let (pump_tx, mut pump_rx) = tokio::sync::mpsc::channel::<Result<(), String>>(2);
-        let mut pumps_remaining: usize = 2;
-
-        for (stream, read_fd) in [(logstore::STDOUT, stdout_r), (logstore::STDERR, stderr_r)] {
-            let svc = self.arc_self();
-            let w_clone = Arc::clone(&w);
-            let ready_rx = pump_ready_rx.clone();
-            let cancel = pipe_cancel.clone();
-            let tx = pump_tx.clone();
-            tokio::spawn(async move {
-                let res = CatchUnwindFuture(AssertUnwindSafe(
-                    svc.pump_pipe(w_clone, stream, read_fd, ready_rx, cancel),
-                ))
-                .await;
-                let out = match res {
-                    Ok(inner) => inner,
-                    Err(panic_msg) => Err(format!("panic: {panic_msg}")),
-                };
-                let _ = tx.send(out).await;
-            });
-        }
-        drop(pump_tx);
-
-        // Persist `running` transition asynchronously so a slow DB never backs
-        // up pipes or delays timeouts/stops.
-        let (persisted_tx, persisted_rx) =
-            tokio::sync::oneshot::channel::<Result<(), String>>();
-        {
-            let svc = self.arc_self();
-            let r_clone = r.clone();
-            let d_clone = d.clone();
-            let a_clone = Arc::clone(&a);
-            let info = StartInfo {
+            r.pid = pid;
+            r.pgid = pgid;
+            r.process_start_id = start_id.clone();
+            r.started_at = Some(started);
+        } else if !self.health.down.load(Ordering::Acquire) {
+            start_rx = Some(self.store.submit_start_run(
+                r.id.clone(),
                 pid,
                 pgid,
-                id: start_id.clone(),
-                at: started,
-            };
-            tokio::spawn(async move {
-                let res = CatchUnwindFuture(AssertUnwindSafe(
-                    svc.persist_start(&r_clone, &d_clone, &a_clone, info),
-                ))
-                .await;
-                let out = match res {
-                    Ok(inner) => inner,
-                    Err(panic_msg) => Err(format!("panic: {panic_msg}")),
-                };
-                let _ = persisted_tx.send(out);
-            });
+                start_id.clone(),
+                started,
+            ));
+        } else {
+            if !self.spool(r, d, |it| {
+                it.start = true;
+                it.started = Some(StartInfo {
+                    pid,
+                    pgid,
+                    id: start_id.clone(),
+                    at: started,
+                });
+            }) {
+                self.history_lost(r, "running state");
+            }
+            r.pid = pid;
+            r.pgid = pgid;
+            r.process_start_id = start_id.clone();
+            r.started_at = Some(started);
         }
 
-        let mut persisted_rx_opt = Some(persisted_rx);
+        let start_timeout = tokio::time::sleep(START_PERSIST_TIMEOUT);
+        tokio::pin!(start_timeout);
+
         let mut start_err: Option<String> = None;
         let mut stop_rx = a.stop_tx.subscribe();
         let exit_res: Result<ExitResult, io::Error>;
         let mut cause: Option<RunCause> = None;
         let mut pump_failed = false;
 
-        let timeout_sleep = tokio::time::sleep(Duration::from_secs(86_400 * 365));
-        tokio::pin!(timeout_sleep);
-        let has_timeout = if let Some(dl) = timeout_deadline {
-            timeout_sleep.as_mut().reset(tokio::time::Instant::from_std(dl));
-            true
-        } else {
-            false
+        let has_timeout = timeout_deadline.is_some();
+        let timeout_sleep = match timeout_deadline {
+            Some(dl) => OptionSleep::Some(tokio::time::sleep_until(
+                tokio::time::Instant::from_std(dl),
+            )),
+            None => OptionSleep::None,
         };
+        tokio::pin!(timeout_sleep);
 
         loop {
             tokio::select! {
-                res = &mut wait_rx => {
-                    exit_res = res.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::Other, "wait channel closed")));
+                res = waiter.wait() => {
+                    exit_res = res;
                     break;
                 }
-                res = async {
-                    match persisted_rx_opt.as_mut() {
-                        Some(rx) => rx.await,
-                        None => std::future::pending().await,
-                    }
-                }, if persisted_rx_opt.is_some() => {
-                    persisted_rx_opt = None;
-                    match res {
-                        Ok(Ok(())) => {
-                            r.pid = pid;
-                            r.pgid = pgid;
-                            r.process_start_id = start_id.clone();
-                            r.started_at = Some(started);
-                        }
-                        Ok(Err(err)) => {
-                            start_err = Some(format!("persist running state: {err}"));
-                            kill_group(pgid, libc::SIGKILL);
-                            exit_res = wait_rx.await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::Other, "wait channel closed")));
-                            break;
-                        }
-                        Err(_) => {
-                            start_err = Some("persist running state: task dropped".to_string());
-                            kill_group(pgid, libc::SIGKILL);
-                            exit_res = wait_rx.await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::Other, "wait channel closed")));
-                            break;
-                        }
+                start_res = poll_start_persist(
+                    &mut start_rx,
+                    start_timeout.as_mut(),
+                ), if start_rx.is_some() => {
+                    start_rx = None;
+                    if let Err(err) = self.handle_start_persist_result(
+                        r, d, pid, pgid, &start_id, started, start_res,
+                    ) {
+                        start_err = Some(format!("persist running state: {err}"));
+                        kill_group(pgid, libc::SIGKILL);
+                        exit_res = waiter.wait().await;
+                        break;
                     }
                 }
-                maybe_pump = pump_rx.recv(), if pumps_remaining > 0 => {
-                    if let Some(pump_res) = maybe_pump {
-                        pumps_remaining -= 1;
-                        if let Err(pump_err) = pump_res {
-                            pump_failed = true;
-                            log_error!("run log pump failed", "run" => &r.id, "error" => &pump_err);
-                            exit_res = self
-                                .stop_with_note(
-                                    &w,
-                                    &r.id,
-                                    "log pump error; stopping process",
-                                    pgid,
-                                    &d,
-                                    wait_rx,
-                                    &a.force,
-                                )
-                                .await;
-                            break;
-                        }
-                    } else {
-                        pumps_remaining = 0;
+                pump_res = poll_opt_oneshot(&mut pump_err_rx), if pump_err_rx.is_some() => {
+                    pump_err_rx = None;
+                    if let Ok(pump_err) = pump_res {
+                        pump_failed = true;
+                        log_error!("run log pump failed", "run" => &r.id, "error" => &pump_err);
+                        exit_res = self
+                            .stop_with_note(
+                                w,
+                                &r.id,
+                                "log pump error; stopping process",
+                                pgid,
+                                d.grace,
+                                &d.stop_signal,
+                                &mut waiter,
+                                &a.force,
+                            )
+                            .await;
+                        break;
                     }
+                    // `Err(RecvError)` means `pump_pipes` reached EOF cleanly.
                 }
                 _ = &mut timeout_sleep, if has_timeout => {
                     cause = Some(RunCause::Timeout);
                     exit_res = self
                         .stop_with_note(
-                            &w,
+                            w,
                             &r.id,
                             "timeout reached, stopping",
                             pgid,
-                            &d,
-                            wait_rx,
+                            d.grace,
+                            &d.stop_signal,
+                            &mut waiter,
                             &a.force,
                         )
                         .await;
                     break;
                 }
-                _ = async {
-                    let _ = stop_rx.wait_for(|v| v.is_some()).await;
+                stop_cause = async {
+                    stop_rx
+                        .wait_for(|v| v.is_some())
+                        .await
+                        .ok()
+                        .and_then(|v| *v)
+                        .unwrap_or(StopCause::Stopped)
                 } => {
-                    let stop_cause = (*stop_rx.borrow()).unwrap_or(StopCause::Stopped);
                     cause = Some(match stop_cause {
                         StopCause::Stopped => RunCause::Stopped,
                         StopCause::Shutdown => RunCause::Shutdown,
                     });
-                    let mut stop_def = d.clone();
-                    if stop_cause == StopCause::Shutdown {
-                        stop_def.grace = self.shutdown_grace_for(d.grace);
-                    }
+                    let grace = if stop_cause == StopCause::Shutdown {
+                        self.shutdown_grace_for(d.grace)
+                    } else {
+                        d.grace
+                    };
                     exit_res = self
                         .stop_with_note(
-                            &w,
+                            w,
                             &r.id,
                             "stop requested",
                             pgid,
-                            &stop_def,
-                            wait_rx,
+                            grace,
+                            &d.stop_signal,
+                            &mut waiter,
                             &a.force,
                         )
                         .await;
@@ -2062,68 +2270,56 @@ impl Service {
         }
 
         // The terminal transition must follow the running transition.
-        if let Some(rx) = persisted_rx_opt.take() {
-            match rx.await {
-                Ok(Ok(())) => {
-                    r.pid = pid;
-                    r.pgid = pgid;
-                    r.process_start_id = start_id.clone();
-                    r.started_at = Some(started);
-                }
-                Ok(Err(err)) => {
-                    start_err = Some(format!("persist running state: {err}"));
-                }
-                Err(_) => {
-                    start_err = Some("persist running state: task dropped".to_string());
-                }
+        if start_rx.is_some() {
+            let start_res = poll_start_persist(&mut start_rx, start_timeout.as_mut()).await;
+            if let Err(err) = self.handle_start_persist_result(
+                r, d, pid, pgid, &start_id, started, start_res,
+            ) {
+                start_err = Some(format!("persist running state: {err}"));
             }
         }
 
-        // Drain remaining pipe bytes up to POST_EXIT_PIPE_DRAIN (5s). If
-        // descendants hold pipes open past 5s, log a system note, SIGKILL the
-        // group, and force-close the read ends via `pipe_cancel`.
-        if pumps_remaining > 0 {
-            let drain_deadline = tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN;
-            let mut forced_close = false;
-            while pumps_remaining > 0 {
-                if !forced_close {
-                    tokio::select! {
-                        maybe_pump = pump_rx.recv() => {
-                            match maybe_pump {
-                                Some(pump_res) => {
-                                    pumps_remaining -= 1;
-                                    if let Err(pump_err) = pump_res {
-                                        pump_failed = true;
-                                        log_error!("run log pump failed", "run" => &r.id, "error" => &pump_err);
-                                        write_system(&w, &r.id, &format!("log pump error: {pump_err}"));
-                                    }
-                                }
-                                None => pumps_remaining = 0,
-                            }
-                        }
-                        _ = tokio::time::sleep_until(drain_deadline) => {
-                            write_system(&w, &r.id, "log pipes still held by descendants; closing");
-                            kill_group(pgid, libc::SIGKILL);
-                            pipe_cancel.cancel();
-                            forced_close = true;
-                        }
-                    }
-                } else {
-                    match pump_rx.recv().await {
-                        Some(pump_res) => {
-                            pumps_remaining -= 1;
-                            if let Err(pump_err) = pump_res {
-                                pump_failed = true;
-                                log_error!("run log pump failed", "run" => &r.id, "error" => &pump_err);
-                                write_system(&w, &r.id, &format!("log pump error: {pump_err}"));
-                            }
-                        }
-                        None => pumps_remaining = 0,
-                    }
-                }
+        // Drain any pump error that raced with child exit before dropping `pump_err_rx`
+        // (subsequent post-exit errors are returned directly via `pump_handle`).
+        if let Some(mut rx) = pump_err_rx.take() {
+            if let Ok(pump_err) = rx.try_recv() {
+                pump_failed = true;
+                log_error!("run log pump failed", "run" => &r.id, "error" => &pump_err);
+                write_system(w, &r.id, &format!("log pump error: {pump_err}"));
             }
         }
-        pipe_cancel.cancel();
+
+        // Drain remaining pipe bytes up to POST_EXIT_PIPE_DRAIN (5 s). Check
+        // `is_finished()` first so fast jobs whose pipes already reached EOF
+        // never arm a timer.
+        let pump_post_errs = if pump_handle.is_finished() {
+            pump_handle
+                .await
+                .unwrap_or_else(|e| vec![format!("pump task join: {e}")])
+        } else {
+            let drain_deadline = tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN;
+            match tokio::time::timeout_at(drain_deadline, &mut pump_handle).await {
+                Ok(join_res) => {
+                    join_res.unwrap_or_else(|e| vec![format!("pump task join: {e}")])
+                }
+                Err(_) => {
+                    write_system(w, &r.id, "log pipes still held by descendants; closing");
+                    kill_group(pgid, libc::SIGKILL);
+                    if let Some(tx) = pipe_cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    pump_handle
+                        .await
+                        .unwrap_or_else(|e| vec![format!("pump task join: {e}")])
+                }
+            }
+        };
+        drop(pipe_cancel_tx);
+        for pump_err in pump_post_errs {
+            pump_failed = true;
+            log_error!("run log pump failed", "run" => &r.id, "error" => &pump_err);
+            write_system(w, &r.id, &format!("log pump error: {pump_err}"));
+        }
 
         // Ensure no surviving descendants remain in the process group.
         if group_alive(pgid) {
@@ -2144,7 +2340,7 @@ impl Service {
             );
             let (noted_tx, mut noted_rx) = watch::channel(false);
             let svc = self.arc_self();
-            let w_clone = Arc::clone(&w);
+            let w_clone = Arc::clone(w);
             let run_id = r.id.clone();
             let msg = format!("start error: {err_msg}");
             tokio::task::spawn_blocking(move || {
@@ -2159,9 +2355,10 @@ impl Service {
             signal = String::new();
         }
 
-        let mut start_done_join = start_done_rx;
-        self.join_bounded(&mut start_done_join, &r.id, "start-up system line")
-            .await;
+        if let Some(mut start_done_join) = start_done_rx {
+            self.join_bounded(&mut start_done_join, &r.id, "start-up system line")
+                .await;
+        }
 
         // Close the log sink BEFORE persisting terminal state so a wait=true
         // reader never observes a finished run with an unfinalized tail.
@@ -2180,7 +2377,7 @@ impl Service {
         self.complete(
             r,
             d,
-            Some(&a),
+            Some(a),
             Terminal {
                 status,
                 reason,
@@ -2197,159 +2394,161 @@ impl Service {
         .await;
     }
 
-    async fn pump_pipe(
+    #[allow(clippy::too_many_arguments)]
+    fn handle_start_persist_result(
+        &self,
+        r: &mut Run,
+        d: &Arc<Definition>,
+        pid: i32,
+        pgid: i32,
+        start_id: &str,
+        started: DateTime<Utc>,
+        res: Option<Result<Result<(), StoreError>, oneshot::error::RecvError>>,
+    ) -> Result<(), String> {
+        match res {
+            Some(Ok(Ok(()))) => {
+                self.storage_recovered();
+            }
+            Some(Ok(Err(StoreError::InvalidTransition))) => {
+                return Err(StoreError::InvalidTransition.to_string());
+            }
+            Some(Ok(Err(err))) => {
+                self.storage_failed(&err.to_string());
+                if !self.spool(r, d, |it| {
+                    it.start = true;
+                    it.started = Some(StartInfo {
+                        pid,
+                        pgid,
+                        id: start_id.to_string(),
+                        at: started,
+                    });
+                }) {
+                    self.history_lost(r, "running state");
+                }
+            }
+            Some(Err(_)) => {
+                self.storage_failed("start_run channel closed");
+                if !self.spool(r, d, |it| {
+                    it.start = true;
+                    it.started = Some(StartInfo {
+                        pid,
+                        pgid,
+                        id: start_id.to_string(),
+                        at: started,
+                    });
+                }) {
+                    self.history_lost(r, "running state");
+                }
+            }
+            None => {
+                self.storage_failed("start_run timed out");
+                if !self.spool(r, d, |it| {
+                    it.start = true;
+                    it.started = Some(StartInfo {
+                        pid,
+                        pgid,
+                        id: start_id.to_string(),
+                        at: started,
+                    });
+                }) {
+                    self.history_lost(r, "running state");
+                }
+            }
+        }
+        r.pid = pid;
+        r.pgid = pgid;
+        r.process_start_id = start_id.to_string();
+        r.started_at = Some(started);
+        Ok(())
+    }
+
+    fn spawn_pipe_pump(
         &self,
         writer: Arc<Writer>,
-        stream: logstore::Stream,
-        read_fd: OwnedFd,
-        mut ready: watch::Receiver<bool>,
-        cancel_close: CancellationToken,
-    ) -> Result<(), String> {
-        let _ = ready.wait_for(|&r| r).await;
-
+        stdout_r: OwnedFd,
+        stderr_r: OwnedFd,
+        ready: Option<watch::Receiver<bool>>,
+        cancel_rx: oneshot::Receiver<()>,
+        err_tx: oneshot::Sender<String>,
+    ) -> tokio::task::JoinHandle<Vec<String>> {
         #[cfg(test)]
         {
             let hook = self.pipe_hook.lock().clone();
             if let Some(hook) = hook {
-                return tokio::task::spawn_blocking(move || hook(&writer, stream, read_fd))
-                    .await
-                    .map_err(|e| format!("pipe hook join: {e}"))?;
-            }
-        }
-
-        // SAFETY: `read_fd` is an owned, non-blocking pipe file descriptor
-        // valid for the entire lifetime of `AsyncFd`.
-        let async_fd = unsafe { AsyncFd::register_with_interest(read_fd, Interest::READABLE) }
-            .map_err(|e| format!("async pipe register: {e}"))?;
-        let mut parser = writer.new_pipe_parser(stream);
-        let mut buf = vec![0u8; logstore::PIPE_READ_BUFFER];
-
-        loop {
-            let mut guard = tokio::select! {
-                biased;
-                _ = cancel_close.cancelled() => {
-                    parser.flush_pending_on_err(&writer);
-                    return Ok(());
-                }
-                res = async_fd.readable() => {
-                    match res {
-                        Ok(g) => g,
-                        Err(e) => {
-                            parser.flush_pending_on_err(&writer);
-                            return Err(e.to_string());
+                return tokio::spawn(async move {
+                    if let Some(mut rdy) = ready {
+                        let _ = rdy.wait_for(|&r| r).await;
+                    }
+                    let mut err_tx = Some(err_tx);
+                    let mut post_errs = Vec::new();
+                    let w1 = Arc::clone(&writer);
+                    let h1 = Arc::clone(&hook);
+                    let t1 = tokio::spawn(async move {
+                        tokio::task::spawn_blocking(move || h1(&w1, logstore::STDOUT, stdout_r))
+                            .await
+                            .map_err(|e| format!("pipe hook join: {e}"))?
+                    });
+                    let w2 = writer;
+                    let h2 = hook;
+                    let t2 = tokio::spawn(async move {
+                        tokio::task::spawn_blocking(move || h2(&w2, logstore::STDERR, stderr_r))
+                            .await
+                            .map_err(|e| format!("pipe hook join: {e}"))?
+                    });
+                    for res in [t1.await, t2.await] {
+                        let err_msg = match res {
+                            Ok(Ok(())) => None,
+                            Ok(Err(e)) => Some(e),
+                            Err(e) => Some(format!("pipe hook task failed: {e}")),
+                        };
+                        if let Some(e) = err_msg {
+                            if let Some(tx) = err_tx.take() {
+                                if let Err(unsent) = tx.send(e) {
+                                    post_errs.push(unsent);
+                                }
+                            } else {
+                                post_errs.push(e);
+                            }
                         }
                     }
-                }
-            };
+                    drop(cancel_rx);
+                    post_errs
+                });
+            }
+        }
 
-            let mut chunks_this_turn = 0usize;
-            let mut hit_would_block = false;
-            while chunks_this_turn < MAX_PIPE_CHUNKS_PER_TURN {
-                let n = unsafe {
-                    libc::read(
-                        async_fd.get_ref().as_raw_fd(),
-                        buf.as_mut_ptr() as *mut libc::c_void,
-                        buf.len(),
-                    )
-                };
-                if n > 0 {
-                    chunks_this_turn += 1;
-                    let n = n as usize;
-                    if let Err(err) = writer.write_pipe_chunk(&mut parser, &buf[..n], false) {
-                        parser.flush_pending_on_err(&writer);
-                        return Err(err.to_string());
-                    }
-                } else if n == 0 {
-                    if let Err(err) = writer.write_pipe_chunk(&mut parser, &[], true) {
-                        return Err(err.to_string());
-                    }
-                    return Ok(());
-                } else {
-                    let err = io::Error::last_os_error();
-                    match err.kind() {
-                        io::ErrorKind::WouldBlock => {
-                            guard.clear_ready();
-                            hit_would_block = true;
-                            break;
+        tokio::spawn(async move {
+            let mut err_tx = Some(err_tx);
+            let res = CatchUnwindFuture(AssertUnwindSafe(pump_pipes(
+                writer,
+                stdout_r,
+                stderr_r,
+                ready,
+                cancel_rx,
+                &mut err_tx,
+            )))
+            .await;
+            match res {
+                Ok(post_errs) => post_errs,
+                Err(panic_msg) => {
+                    let msg = format!("panic: {panic_msg}");
+                    if let Some(tx) = err_tx.take() {
+                        match tx.send(msg) {
+                            Ok(()) => Vec::new(),
+                            Err(unsent) => vec![unsent],
                         }
-                        io::ErrorKind::Interrupted => continue,
-                        _ => {
-                            parser.flush_pending_on_err(&writer);
-                            return Err(err.to_string());
-                        }
+                    } else {
+                        vec![msg]
                     }
                 }
             }
-
-            if !hit_would_block {
-                // Pipe is saturated; yield so timeouts/signals stay responsive.
-                drop(guard);
-                tokio::task::yield_now().await;
-            }
-        }
-    }
-
-    async fn persist_start(
-        &self,
-        r: &Run,
-        d: &Definition,
-        a: &ActiveRun,
-        info: StartInfo,
-    ) -> Result<(), String> {
-        if a.unrecorded {
-            return Ok(());
-        }
-        if self.spooled(&r.id, Some(|it: &mut FinalItem| {
-            it.start = true;
-            it.started = Some(info.clone());
-        })) {
-            return Ok(());
-        }
-        if !self.health.down.load(Ordering::Acquire) {
-            let st = Arc::clone(&self.store);
-            let run_id = r.id.clone();
-            let info_clone = info.clone();
-            let fut = tokio::task::spawn_blocking(move || {
-                st.start_run(
-                    &run_id,
-                    info_clone.pid,
-                    info_clone.pgid,
-                    &info_clone.id,
-                    info_clone.at,
-                )
-            });
-            match tokio::time::timeout(START_PERSIST_TIMEOUT, fut).await {
-                Ok(Ok(Ok(()))) => {
-                    self.storage_recovered();
-                    return Ok(());
-                }
-                Ok(Ok(Err(StoreError::InvalidTransition))) => {
-                    return Err(StoreError::InvalidTransition.to_string());
-                }
-                Ok(Ok(Err(err))) => {
-                    self.storage_failed(&err.to_string());
-                }
-                Ok(Err(join_err)) => {
-                    self.storage_failed(&join_err.to_string());
-                }
-                Err(_) => {
-                    self.storage_failed("start_run timed out");
-                }
-            }
-        }
-        if !self.spool(r, d, |it| {
-            it.start = true;
-            it.started = Some(info.clone());
-        }) {
-            self.history_lost(r, "running state");
-        }
-        Ok(())
+        })
     }
 
     async fn finish_start_error(
         &self,
-        r: Run,
-        d: Definition,
+        r: &mut Run,
+        d: &Arc<Definition>,
         a: &ActiveRun,
         w: &Writer,
         err_msg: &str,
@@ -2390,21 +2589,30 @@ impl Service {
         .await;
     }
 
-    async fn complete(&self, r: Run, d: Definition, a: Option<&ActiveRun>, t: Terminal) {
-        self.record_outcome(&r, &t);
+    async fn complete(
+        &self,
+        r: &mut Run,
+        d: &Arc<Definition>,
+        a: Option<&ActiveRun>,
+        t: Terminal,
+    ) {
+        self.record_outcome(r, &t);
         let unrecorded = a.is_some_and(|active| active.unrecorded);
         if unrecorded {
             // Execute without metadata writes.
-        } else if self.spooled(&r.id, Some(|it: &mut FinalItem| {
-            it.done = true;
-            it.t = Some(t.clone());
-        })) {
+        } else if self.spooled(
+            &r.id,
+            Some(|it: &mut FinalItem| {
+                it.done = true;
+                it.t = Some(t.clone());
+            }),
+        ) {
             // Row or running state is still queued in finalizer; preserve order.
         } else if !self.health.down.load(Ordering::Acquire) {
             match self
                 .finish_run(
                     &r.id,
-                    history_synced(&d),
+                    history_synced(d),
                     &t.status,
                     &t.reason,
                     t.code,
@@ -2437,21 +2645,21 @@ impl Service {
                         "status" => &t.status,
                         "error" => &err
                     );
-                    if !self.spool(&r, &d, |it| {
+                    if !self.spool(r, d, |it| {
                         it.done = true;
                         it.t = Some(t.clone());
                     }) && !self.is_closing()
                     {
-                        self.history_lost(&r, "terminal state");
+                        self.history_lost(r, "terminal state");
                     }
                 }
             }
-        } else if !self.spool(&r, &d, |it| {
+        } else if !self.spool(r, d, |it| {
             it.done = true;
             it.t = Some(t.clone());
         }) && !self.is_closing()
         {
-            self.history_lost(&r, "terminal state");
+            self.history_lost(r, "terminal state");
         }
 
         self.finished(r, d, t);
@@ -2476,16 +2684,16 @@ impl Service {
         st.outcomes.insert(r.id.clone(), out);
     }
 
-    fn finished(&self, mut r: Run, d: Definition, t: Terminal) {
+    fn finished(&self, r: &mut Run, d: &Definition, t: Terminal) {
         r.status = t.status;
         r.end_reason = t.reason;
         r.exit_code = t.code;
         r.signal = t.signal;
         r.ended_at = Some(t.ended);
         r.resource_usage = t.usage;
-        self.notify_finished(r.clone(), d.clone());
+        self.notify_finished(r, d);
         if t.retry {
-            self.schedule_retry(&r, &d);
+            self.schedule_retry(r, d);
         }
     }
 
@@ -2523,36 +2731,45 @@ impl Service {
                     ))
                 }));
             }
-            let st = Arc::clone(&self.store);
-            let id_s = id.to_string();
-            let status_s = status.to_string();
-            let reason_s = reason.to_string();
-            let signal_s = signal.to_string();
-            let fut = tokio::task::spawn_blocking(move || {
-                if synced {
-                    st.finish_run_synced(
-                        &id_s, &status_s, &reason_s, code, &signal_s, ended, bytes, truncated,
+            let res = if synced {
+                tokio::time::timeout(
+                    remaining,
+                    self.store.finish_run_synced_async(
+                        id.to_string(),
+                        status.to_string(),
+                        reason.to_string(),
+                        code,
+                        signal.to_string(),
+                        ended,
+                        bytes,
+                        truncated,
                         usage,
-                    )
-                } else {
-                    st.finish_run_with_usage(
-                        &id_s, &status_s, &reason_s, code, &signal_s, ended, bytes, truncated,
+                    ),
+                )
+                .await
+            } else {
+                tokio::time::timeout(
+                    remaining,
+                    self.store.finish_run_with_usage_async(
+                        id.to_string(),
+                        status.to_string(),
+                        reason.to_string(),
+                        code,
+                        signal.to_string(),
+                        ended,
+                        bytes,
+                        truncated,
                         usage,
-                    )
-                }
-            });
-            match tokio::time::timeout(remaining, fut).await {
-                Ok(Ok(Ok(()))) => return Ok(()),
-                Ok(Ok(Err(StoreError::InvalidTransition))) => {
+                    ),
+                )
+                .await
+            };
+            match res {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(StoreError::InvalidTransition)) => {
                     return Err(StoreError::InvalidTransition);
                 }
-                Ok(Ok(Err(err))) => last_err = Some(err),
-                Ok(Err(join_err)) => {
-                    last_err = Some(StoreError::Io(io::Error::new(
-                        io::ErrorKind::Other,
-                        join_err.to_string(),
-                    )));
-                }
+                Ok(Err(err)) => last_err = Some(err),
                 Err(_) => {
                     return Err(StoreError::Io(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -2569,27 +2786,21 @@ impl Service {
                 tokio::time::sleep(backoff.min(remaining)).await;
             }
         }
-        Err(last_err.unwrap_or_else(|| {
-            StoreError::Io(io::Error::new(
-                io::ErrorKind::Other,
-                "persist terminal run state failed",
-            ))
-        }))
+        Err(last_err
+            .unwrap_or_else(|| StoreError::Io(io::Error::other("persist terminal run state failed"))))
     }
 
-    fn notify_finished(&self, r: Run, d: Definition) {
+    fn notify_finished(&self, r: &Run, d: &Definition) {
         let cb = self.mu.lock().on_finished.clone();
         if let Some(cb) = cb {
-            let run_id = r.id.clone();
-            let job = d.name.clone();
             if let Err(panic_err) = fault::call(|| -> Result<(), ()> {
                 cb(r, d);
                 Ok(())
             }) {
                 log_error!(
                     "run completion callback panicked",
-                    "run" => &run_id,
-                    "job" => &job,
+                    "run" => &r.id,
+                    "job" => &d.name,
                     "error" => &panic_err,
                     "stack" => &panic_err.stack
                 );
@@ -2609,14 +2820,16 @@ impl Service {
         write_system(w, run_id, message);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn stop_with_note(
         &self,
         w: &Arc<Writer>,
         run_id: &str,
         note: &str,
         pgid: i32,
-        d: &Definition,
-        wait_rx: tokio::sync::oneshot::Receiver<Result<ExitResult, io::Error>>,
+        grace_secs: i64,
+        stop_signal: &str,
+        waiter: &mut ChildWaiter<'_>,
         force: &CancellationToken,
     ) -> Result<ExitResult, io::Error> {
         let (noted_tx, mut noted_rx) = watch::channel(false);
@@ -2630,7 +2843,7 @@ impl Service {
                 noted_tx.send_replace(true);
             });
         }
-        let res = stop_group(pgid, d, wait_rx, force).await;
+        let res = stop_group(pgid, grace_secs, stop_signal, waiter, force).await;
         self.join_bounded(&mut noted_rx, run_id, "stop system line")
             .await;
         res
@@ -2660,22 +2873,43 @@ impl Service {
         }
     }
 
+    /// Seals a run's log writer. In healthy batch durability (no fsync in
+    /// `seal`, ADR-20), runs inline to eliminate the final blocking-pool handoff
+    /// per run; in `frame` durability, when storage is degraded, or under a test
+    /// `seal_hook`, runs in `spawn_blocking` bounded by `SEAL_TIMEOUT` (ADR-16).
     async fn seal_logs(&self, id: &str) -> Result<(), String> {
         #[cfg(test)]
         {
             let hook = self.seal_hook.lock().clone();
             if let Some(hook) = hook {
                 let id_s = id.to_string();
-                return tokio::task::spawn_blocking(move || hook(&id_s))
-                    .await
-                    .map_err(|e| format!("seal hook join: {e}"))?;
+                return match tokio::time::timeout(
+                    SEAL_TIMEOUT,
+                    tokio::task::spawn_blocking(move || hook(&id_s)),
+                )
+                .await
+                {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(e)) => Err(format!("seal hook join: {e}")),
+                    Err(_) => Err("seal logs timed out".to_string()),
+                };
             }
+        }
+        if !self.logs.is_frame_sync() && !self.health.down.load(Ordering::Acquire) {
+            return self.logs.seal(id).map_err(|e| e.to_string());
         }
         let logs = Arc::clone(&self.logs);
         let id_s = id.to_string();
-        tokio::task::spawn_blocking(move || logs.seal(&id_s).map_err(|e| e.to_string()))
-            .await
-            .map_err(|e| format!("seal join: {e}"))?
+        match tokio::time::timeout(
+            SEAL_TIMEOUT,
+            tokio::task::spawn_blocking(move || logs.seal(&id_s).map_err(|e| e.to_string())),
+        )
+        .await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(e)) => Err(format!("seal join: {e}")),
+            Err(_) => Err("seal logs timed out".to_string()),
+        }
     }
 
     // ========================================================================
@@ -2798,7 +3032,10 @@ impl Service {
 
         let mut timed_out = false;
         for a in &runs {
-            let mut rx = a.done_tx.subscribe();
+            if a.is_done() {
+                continue;
+            }
+            let mut rx = a.subscribe_done();
             if *rx.borrow() {
                 continue;
             }
@@ -2821,7 +3058,10 @@ impl Service {
             }
             let join_deadline = tokio::time::Instant::now() + FORCED_RUN_JOIN;
             for remaining in &runs {
-                let mut rx = remaining.done_tx.subscribe();
+                if remaining.is_done() {
+                    continue;
+                }
+                let mut rx = remaining.subscribe_done();
                 if *rx.borrow() {
                     continue;
                 }
@@ -2916,14 +3156,15 @@ impl Service {
     #[allow(clippy::too_many_arguments)]
     async fn enqueue(
         &self,
-        d: Definition,
+        d: Arc<Definition>,
         hash: String,
         trigger: &str,
         scheduled: Option<DateTime<Utc>>,
         idem: Option<Idempotency>,
         attempt: i64,
         parent: String,
-    ) -> Result<(Run, bool), ExecutorError> {
+        return_run: bool,
+    ) -> Result<(Option<Run>, bool), ExecutorError> {
         let id = uuid::Uuid::now_v7().to_string();
         let r = Run {
             id: id.clone(),
@@ -2957,11 +3198,14 @@ impl Service {
 
         match res {
             Ok(Ok(Ok(Some(replay_id)))) => {
+                if !return_run {
+                    return Ok((None, true));
+                }
                 let st = Arc::clone(&self.store);
                 let existing = tokio::task::spawn_blocking(move || st.run(&replay_id))
                     .await
                     .map_err(|e| ExecutorError::Other(format!("read replayed run join: {e}")))??;
-                return Ok((existing, true));
+                return Ok((Some(existing), true));
             }
             Ok(Ok(Ok(None))) => {
                 self.storage_recovered();
@@ -2971,7 +3215,7 @@ impl Service {
                 }) {
                     self.queue.wake.notify_one();
                 }
-                return Ok((r, false));
+                return Ok((if return_run { Some(r) } else { None }, false));
             }
             Ok(Ok(Err(StoreError::QueueDuplicate))) => {
                 return self
@@ -2984,6 +3228,7 @@ impl Service {
                         attempt,
                         parent,
                         "overlap_skip",
+                        return_run,
                     )
                     .await;
             }
@@ -3005,6 +3250,7 @@ impl Service {
                         attempt,
                         parent,
                         "queue_full",
+                        return_run,
                     )
                     .await;
             }
@@ -3023,7 +3269,7 @@ impl Service {
                             tokio::task::spawn_blocking(move || st.scheduled_run(def_id, sched))
                                 .await
                         {
-                            return Ok((existing, true));
+                            return Ok((if return_run { Some(existing) } else { None }, true));
                         }
                     }
                 }
@@ -3238,7 +3484,7 @@ impl Service {
                     served.clear();
                 }
                 if let Some((dropped_run, def)) = notify {
-                    self.notify_finished(dropped_run, def);
+                    self.notify_finished(&dropped_run, &def);
                 }
                 Ok(DrainWait::Immediate)
             }
@@ -3386,12 +3632,14 @@ impl Service {
         run.definition_hash = hash;
         run.boot_id = self.boot_id.clone();
 
-        if let Err(launch_err) = self.launch(run.clone(), current, true).await {
+        let current = Arc::new(current);
+        let run_job = current.name.clone();
+        if let Err(launch_err) = self.launch(run, current, true).await {
             if !matches!(launch_err, ExecutorError::Shutdown) {
                 log_error!(
                     "starting queued run failed",
-                    "run" => &run.id,
-                    "job" => &run.job,
+                    "run" => &item.run_id,
+                    "job" => &run_job,
                     "error" => &launch_err
                 );
             }
@@ -3622,14 +3870,15 @@ impl Service {
         }
 
         let res = self
-            .trigger_inner(
-                current,
-                hash,
+            .trigger_inner_opt(
+                Arc::new(current),
+                HashInput::Owned(hash),
                 "retry",
                 it.scheduled,
                 None,
                 it.attempt + 1,
                 it.run_id.clone(),
+                false,
             )
             .await;
 
@@ -3717,7 +3966,7 @@ impl Service {
     // Deferred Run-History Finalizer (ADR-16)
     // ========================================================================
 
-    fn spool(&self, r: &Run, d: &Definition, update: impl FnOnce(&mut FinalItem)) -> bool {
+    fn spool(&self, r: &Run, d: &Arc<Definition>, update: impl FnOnce(&mut FinalItem)) -> bool {
         {
             let mut st = self.mu.lock();
             if st.closing {
@@ -3739,7 +3988,7 @@ impl Service {
                     FinalItem {
                         generation,
                         r: r.clone(),
-                        d: d.clone(),
+                        d: Arc::clone(d),
                         create: false,
                         start: false,
                         started: None,
@@ -3963,24 +4212,21 @@ impl Service {
 
     async fn write_history(&self, v: &FinalItemView) -> Result<(), HistoryWriteErr> {
         if v.create {
-            let st = Arc::clone(&self.store);
-            let r_clone = v.r.clone();
-            let synced = v.synced;
-            let res = tokio::time::timeout(
-                HISTORY_WRITE_TIMEOUT,
-                tokio::task::spawn_blocking(move || {
-                    if synced {
-                        st.create_run_synced(&r_clone)
-                    } else {
-                        st.create_run(&r_clone)
-                    }
-                }),
-            )
-            .await;
+            let r_arc = Arc::new(v.r.clone());
+            let res = if v.synced {
+                tokio::time::timeout(
+                    HISTORY_WRITE_TIMEOUT,
+                    self.store.create_run_synced_async(r_arc),
+                )
+                .await
+            } else {
+                tokio::time::timeout(HISTORY_WRITE_TIMEOUT, self.store.create_run_async(r_arc))
+                    .await
+            };
 
             match res {
-                Ok(Ok(Ok(()))) => {}
-                Ok(Ok(Err(err))) => {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
                     if !err.is_constraint_error() {
                         return Err(HistoryWriteErr::Retryable(err.to_string()));
                     }
@@ -4000,7 +4246,6 @@ impl Service {
                         )));
                     }
                 }
-                Ok(Err(e)) => return Err(HistoryWriteErr::Retryable(e.to_string())),
                 Err(_) => {
                     return Err(HistoryWriteErr::Retryable(
                         "create_run timed out".to_string(),
@@ -4036,19 +4281,19 @@ impl Service {
 
         if v.start {
             if let Some(ref info) = v.started {
-                let st = Arc::clone(&self.store);
-                let id = v.r.id.clone();
-                let info_c = info.clone();
                 let res = tokio::time::timeout(
                     HISTORY_WRITE_TIMEOUT,
-                    tokio::task::spawn_blocking(move || {
-                        st.start_run(&id, info_c.pid, info_c.pgid, &info_c.id, info_c.at)
-                    }),
+                    self.store.start_run_async(
+                        v.r.id.clone(),
+                        info.pid,
+                        info.pgid,
+                        info.id.clone(),
+                        info.at,
+                    ),
                 )
                 .await;
                 match res {
-                    Ok(Ok(Ok(()))) | Ok(Ok(Err(StoreError::InvalidTransition))) => {}
-                    Ok(Ok(Err(e))) => return Err(HistoryWriteErr::Retryable(e.to_string())),
+                    Ok(Ok(())) | Ok(Err(StoreError::InvalidTransition)) => {}
                     Ok(Err(e)) => return Err(HistoryWriteErr::Retryable(e.to_string())),
                     Err(_) => {
                         return Err(HistoryWriteErr::Retryable(
@@ -4079,49 +4324,46 @@ impl Service {
                         }
                     }
                 }
-                let st = Arc::clone(&self.store);
-                let id = v.r.id.clone();
-                let t_c = t.clone();
-                let synced = v.synced;
-                let res = tokio::time::timeout(
-                    HISTORY_WRITE_TIMEOUT,
-                    tokio::task::spawn_blocking(move || {
-                        if synced {
-                            st.finish_run_synced(
-                                &id,
-                                &t_c.status,
-                                &t_c.reason,
-                                t_c.code,
-                                &t_c.signal,
-                                t_c.ended,
-                                t_c.bytes,
-                                t_c.truncated,
-                                t_c.usage,
-                            )
-                        } else {
-                            st.finish_run_with_usage(
-                                &id,
-                                &t_c.status,
-                                &t_c.reason,
-                                t_c.code,
-                                &t_c.signal,
-                                t_c.ended,
-                                t_c.bytes,
-                                t_c.truncated,
-                                t_c.usage,
-                            )
-                        }
-                    }),
-                )
-                .await;
+                let res = if v.synced {
+                    tokio::time::timeout(
+                        HISTORY_WRITE_TIMEOUT,
+                        self.store.finish_run_synced_async(
+                            v.r.id.clone(),
+                            t.status.clone(),
+                            t.reason.clone(),
+                            t.code,
+                            t.signal.clone(),
+                            t.ended,
+                            t.bytes,
+                            t.truncated,
+                            t.usage,
+                        ),
+                    )
+                    .await
+                } else {
+                    tokio::time::timeout(
+                        HISTORY_WRITE_TIMEOUT,
+                        self.store.finish_run_with_usage_async(
+                            v.r.id.clone(),
+                            t.status.clone(),
+                            t.reason.clone(),
+                            t.code,
+                            t.signal.clone(),
+                            t.ended,
+                            t.bytes,
+                            t.truncated,
+                            t.usage,
+                        ),
+                    )
+                    .await
+                };
                 match res {
-                    Ok(Ok(Ok(()))) => {}
-                    Ok(Ok(Err(StoreError::InvalidTransition))) => {
+                    Ok(Ok(())) => {}
+                    Ok(Err(StoreError::InvalidTransition)) => {
                         return Err(HistoryWriteErr::Rejected(
                             StoreError::InvalidTransition.to_string(),
                         ));
                     }
-                    Ok(Ok(Err(e))) => return Err(HistoryWriteErr::Retryable(e.to_string())),
                     Ok(Err(e)) => return Err(HistoryWriteErr::Retryable(e.to_string())),
                     Err(_) => {
                         return Err(HistoryWriteErr::Retryable(
@@ -4164,14 +4406,126 @@ impl Service {
     // Command, Identity & Environment Construction
     // ========================================================================
 
-    fn build_command_spec(&self, d: &Definition, r: &Run) -> Result<CommandSpec, String> {
-        #[cfg(test)]
-        let user_hook = self.current_user_hook.lock().clone();
-        #[cfg(not(test))]
-        let user_hook: Option<()> = None;
+    fn build_command_spec<'a>(&'a self, d: &'a Definition, r: &'a Run) -> Result<CommandSpec<'a>, String> {
+        let (cred, mut home, start_msg) = if d.run_as.is_empty() {
+            #[cfg(test)]
+            let hook = self.current_user_hook.lock().clone();
+            #[cfg(not(test))]
+            let hook: Option<()> = None;
 
-        build_command_spec_inner(d, r, self.trusted_path.as_deref(), user_hook)
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                match hook() {
+                    Ok(pw) => (
+                        None,
+                        Cow::Owned(pw.home_dir),
+                        Cow::Owned(format!("process started as {}", pw.username)),
+                    ),
+                    Err(_) => (
+                        None,
+                        Cow::Borrowed(""),
+                        Cow::Owned(format!("process started as {}", self.euid)),
+                    ),
+                }
+            } else {
+                // Borrow cached daemon identity: 0 syscalls, 0 allocations.
+                (
+                    None,
+                    Cow::Borrowed(self.default_identity.0.as_str()),
+                    Cow::Borrowed(self.default_start_msg.as_str()),
+                )
+            }
+            #[cfg(not(test))]
+            {
+                let _ = hook;
+                // Borrow cached daemon identity: 0 syscalls, 0 allocations.
+                (
+                    None,
+                    Cow::Borrowed(self.default_identity.0.as_str()),
+                    Cow::Borrowed(self.default_start_msg.as_str()),
+                )
+            }
+        } else {
+            resolve_custom_identity(self.euid, &d.run_as)?
+        };
+
+        build_command_spec_with_identity(
+            d,
+            r,
+            self.trusted_path.as_deref(),
+            Cow::Borrowed(self.default_path.as_str()),
+            cred,
+            &mut home,
+            start_msg,
+        )
     }
+}
+
+enum HashInput {
+    Owned(String),
+    Arc(Arc<str>),
+}
+
+impl HashInput {
+    fn into_string(self) -> String {
+        match self {
+            Self::Owned(s) => s,
+            Self::Arc(a) => a.to_string(),
+        }
+    }
+}
+
+/// Stack-pinned optional sleep avoiding any `tokio::time::Sleep` construction
+/// when a job has `timeout == 0`.
+enum OptionSleep {
+    None,
+    Some(tokio::time::Sleep),
+}
+
+impl Future for OptionSleep {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // SAFETY: structural pinning to the inner `Sleep`; `Some` is never
+        // moved or replaced after polling begins.
+        unsafe {
+            match self.get_unchecked_mut() {
+                OptionSleep::None => Poll::Pending,
+                OptionSleep::Some(sleep) => Pin::new_unchecked(sleep).poll(cx),
+            }
+        }
+    }
+}
+
+/// Polls `rx` first before touching `timeout`, so an already-completed
+/// `MetaWriter` `start_run` avoids even registering on Tokio's timer wheel.
+async fn poll_start_persist(
+    rx: &mut Option<oneshot::Receiver<Result<(), StoreError>>>,
+    mut timeout: Pin<&mut tokio::time::Sleep>,
+) -> Option<Result<Result<(), StoreError>, oneshot::error::RecvError>> {
+    std::future::poll_fn(|cx| {
+        let Some(r) = rx.as_mut() else {
+            return Poll::Pending;
+        };
+        if let Poll::Ready(res) = Pin::new(r).poll(cx) {
+            return Poll::Ready(Some(res));
+        }
+        if timeout.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn poll_opt_oneshot<T>(
+    rx: &mut Option<oneshot::Receiver<T>>,
+) -> Result<T, oneshot::error::RecvError> {
+    std::future::poll_fn(|cx| match rx.as_mut() {
+        Some(r) => Pin::new(r).poll(cx),
+        None => Poll::Pending,
+    })
+    .await
 }
 
 #[derive(Clone, Copy)]
@@ -4225,13 +4579,22 @@ struct PasswdEntry {
 }
 
 #[derive(Debug)]
-struct CommandSpec {
-    program: String,
-    args: Vec<String>,
-    env: Vec<(OsString, OsString)>,
-    dir: Option<PathBuf>,
+enum CommandArgs<'a> {
+    Shell(&'a str),
+    Argv(&'a [String]),
+}
+
+type EnvPairs<'a> = Vec<(Cow<'a, OsStr>, Cow<'a, OsStr>)>;
+type ResolvedIdentity<'a> = (Option<Credential>, Cow<'a, str>, Cow<'a, str>);
+
+#[derive(Debug)]
+struct CommandSpec<'a> {
+    program: Cow<'a, str>,
+    args: CommandArgs<'a>,
+    env: EnvPairs<'a>,
+    dir: Option<Cow<'a, Path>>,
     cred: Option<Credential>,
-    identity_label: String,
+    start_msg: Cow<'a, str>,
 }
 
 fn history_synced(d: &Definition) -> bool {
@@ -4243,47 +4606,73 @@ fn resolve_log_max(value: i64) -> i64 {
     v.saturating_mul(1 << 20)
 }
 
+fn open_dev_null() -> Option<OwnedFd> {
+    // SAFETY: NUL-terminated static path; `O_CLOEXEC` prevents leaking the
+    // descriptor into concurrently spawned children.
+    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd >= 0 {
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
-fn build_command_spec_inner(
-    d: &Definition,
-    r: &Run,
-    paths: Option<&[String]>,
+fn build_command_spec_inner<'a>(
+    d: &'a Definition,
+    r: &'a Run,
+    paths: Option<&'a [String]>,
     user_hook: Option<CurrentUserHook>,
-) -> Result<CommandSpec, String> {
-    let (cred, mut home, label) = resolve_identity(&d.run_as, user_hook.as_deref())?;
-    build_command_spec_with_identity(d, r, paths, cred, &mut home, label)
+) -> Result<CommandSpec<'a>, String> {
+    let euid = unsafe { libc::geteuid() };
+    let (cred, mut home, start_msg) = if d.run_as.is_empty() {
+        let current = if let Some(hook) = user_hook {
+            hook()
+        } else {
+            lookup_passwd_by_uid(euid)
+        };
+        match current {
+            Ok(pw) => (
+                None,
+                Cow::Owned(pw.home_dir),
+                Cow::Owned(format!("process started as {}", pw.username)),
+            ),
+            Err(_) => (
+                None,
+                Cow::Borrowed(""),
+                Cow::Owned(format!("process started as {euid}")),
+            ),
+        }
+    } else {
+        resolve_custom_identity(euid, &d.run_as)?
+    };
+    let default_path = match paths {
+        Some(tp) => Cow::Owned(tp.join(":")),
+        None => Cow::Borrowed("/usr/bin:/bin"),
+    };
+    build_command_spec_with_identity(d, r, paths, default_path, cred, &mut home, start_msg)
 }
 
-#[cfg(not(test))]
-fn build_command_spec_inner(
-    d: &Definition,
-    r: &Run,
-    paths: Option<&[String]>,
-    _user_hook: Option<()>,
-) -> Result<CommandSpec, String> {
-    let (cred, mut home, label) = resolve_identity(&d.run_as)?;
-    build_command_spec_with_identity(d, r, paths, cred, &mut home, label)
-}
-
-fn build_command_spec_with_identity(
-    d: &Definition,
-    r: &Run,
-    paths: Option<&[String]>,
+fn build_command_spec_with_identity<'a>(
+    d: &'a Definition,
+    r: &'a Run,
+    paths: Option<&'a [String]>,
+    default_path: Cow<'a, str>,
     cred: Option<Credential>,
-    home: &mut String,
-    identity_label: String,
-) -> Result<CommandSpec, String> {
+    home: &mut Cow<'a, str>,
+    start_msg: Cow<'a, str>,
+) -> Result<CommandSpec<'a>, String> {
     trustedpath::validate(paths).map_err(|e| format!("trusted PATH: {e}"))?;
-    let env = build_environment(d, home, r, paths)?;
+    let env = build_environment(d, home.clone(), r, default_path)?;
 
     let (raw_program, args) = match d.argv.as_deref() {
-        Some(argv) if !argv.is_empty() => (argv[0].as_str(), argv[1..].to_vec()),
-        _ => (d.shell.as_str(), vec!["-c".to_string(), d.command.clone()]),
+        Some(argv) if !argv.is_empty() => (argv[0].as_str(), CommandArgs::Argv(&argv[1..])),
+        _ => (d.shell.as_str(), CommandArgs::Shell(d.command.as_str())),
     };
 
     let program = if let Some(tp) = paths {
         if !Path::new(raw_program).is_absolute() && !raw_program.contains('/') {
-            trustedpath::look_path(raw_program, tp)?
+            Cow::Owned(trustedpath::look_path(raw_program, tp)?)
         } else {
             trusted_executable(raw_program)?
         }
@@ -4295,11 +4684,11 @@ fn build_command_spec_with_identity(
     // explicit absolute job env.HOME, never the daemon's ambient HOME.
     if home.is_empty() {
         for (k, v) in &env {
-            if k == "HOME" {
-                *home = v.to_string_lossy().into_owned();
+            if &**k == OsStr::new("HOME") {
+                *home = Cow::Owned(v.to_string_lossy().into_owned());
             }
         }
-        if !home.is_empty() && !Path::new(home.as_str()).is_absolute() {
+        if !home.is_empty() && !Path::new(home.as_ref()).is_absolute() {
             return Err(
                 "env.HOME must be an absolute path when the daemon UID has no passwd home"
                     .to_string(),
@@ -4307,54 +4696,75 @@ fn build_command_spec_with_identity(
         }
     }
 
-    let mut dir = d.working_dir.clone();
-    if dir.is_empty() || dir == "~" {
-        dir = home.clone();
-    }
-    if let Some(after) = dir.strip_prefix("~/") {
+    let dir: Option<Cow<'a, Path>> = if d.working_dir.is_empty() {
+        if home.is_empty() {
+            None
+        } else {
+            Some(match home {
+                Cow::Borrowed(h) => Cow::Borrowed(Path::new(*h)),
+                Cow::Owned(h) => Cow::Owned(PathBuf::from(h.as_str())),
+            })
+        }
+    } else if d.working_dir == "~" {
         if home.is_empty() {
             return Err(
                 "working_dir uses ~ but HOME is unavailable; set env.HOME or an absolute working_dir"
                     .to_string(),
             );
         }
-        dir = Path::new(home.as_str())
-            .join(after)
-            .to_string_lossy()
-            .into_owned();
-    }
-    if d.working_dir == "~" && home.is_empty() {
-        return Err(
-            "working_dir uses ~ but HOME is unavailable; set env.HOME or an absolute working_dir"
-                .to_string(),
-        );
-    }
+        Some(match home {
+            Cow::Borrowed(h) => Cow::Borrowed(Path::new(*h)),
+            Cow::Owned(h) => Cow::Owned(PathBuf::from(h.as_str())),
+        })
+    } else if let Some(after) = d.working_dir.strip_prefix("~/") {
+        if home.is_empty() {
+            return Err(
+                "working_dir uses ~ but HOME is unavailable; set env.HOME or an absolute working_dir"
+                    .to_string(),
+            );
+        }
+        Some(Cow::Owned(Path::new(home.as_ref()).join(after)))
+    } else {
+        Some(Cow::Borrowed(Path::new(d.working_dir.as_str())))
+    };
 
     Ok(CommandSpec {
         program,
         args,
         env,
-        dir: if dir.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(dir))
-        },
+        dir,
         cred,
-        identity_label,
+        start_msg,
     })
 }
 
-fn build_std_command(spec: &CommandSpec, stdout_w: OwnedFd, stderr_w: OwnedFd) -> Command {
-    let mut cmd = Command::new(&spec.program);
-    cmd.args(&spec.args);
+fn build_std_command(
+    spec: &CommandSpec<'_>,
+    dev_null: Option<&OwnedFd>,
+    stdout_w: OwnedFd,
+    stderr_w: OwnedFd,
+) -> Command {
+    let mut cmd = Command::new(spec.program.as_ref());
+    match spec.args {
+        CommandArgs::Shell(command) => {
+            cmd.arg("-c").arg(command);
+        }
+        CommandArgs::Argv(args) => {
+            cmd.args(args);
+        }
+    }
     cmd.env_clear();
     for (k, v) in &spec.env {
-        cmd.env(k, v);
+        cmd.env(&**k, &**v);
     }
     if let Some(ref dir) = spec.dir {
-        cmd.current_dir(dir);
+        cmd.current_dir(dir.as_ref());
     }
-    cmd.stdin(Stdio::null());
+    let stdin_stdio = match dev_null.and_then(|fd| fd.try_clone().ok()) {
+        Some(cloned) => Stdio::from(cloned),
+        None => Stdio::null(),
+    };
+    cmd.stdin(stdin_stdio);
     cmd.stdout(Stdio::from(stdout_w));
     cmd.stderr(Stdio::from(stderr_w));
 
@@ -4387,9 +4797,9 @@ fn build_std_command(spec: &CommandSpec, stdout_w: OwnedFd, stderr_w: OwnedFd) -
     cmd
 }
 
-fn trusted_executable(program: &str) -> Result<String, String> {
+fn trusted_executable<'a>(program: &'a str) -> Result<Cow<'a, str>, String> {
     if Path::new(program).is_absolute() {
-        return Ok(program.to_string());
+        return Ok(Cow::Borrowed(program));
     }
     if program.contains('/') {
         return Err("executable path must be absolute or a bare trusted-path name".to_string());
@@ -4398,37 +4808,20 @@ fn trusted_executable(program: &str) -> Result<String, String> {
         let candidate = Path::new(dir).join(program);
         if let Ok(meta) = fs::metadata(&candidate) {
             if !meta.is_dir() && (meta.permissions().mode() & 0o111) != 0 {
-                return Ok(candidate.to_string_lossy().into_owned());
+                return Ok(Cow::Owned(candidate.to_string_lossy().into_owned()));
             }
         }
     }
     Err(format!("executable {program:?} not found in trusted PATH"))
 }
 
-fn resolve_identity(
+fn resolve_custom_identity<'a>(
+    euid: u32,
     run_as: &str,
-    #[cfg(test)] user_hook: Option<&(dyn Fn() -> Result<PasswdEntry, String> + Send + Sync)>,
-) -> Result<(Option<Credential>, String, String), String> {
-    let euid = unsafe { libc::geteuid() };
-    if !run_as.is_empty() && euid != 0 {
+) -> Result<ResolvedIdentity<'a>, String> {
+    if euid != 0 {
         return Err("run_as requires a root daemon".to_string());
     }
-    if run_as.is_empty() {
-        #[cfg(test)]
-        let current = if let Some(hook) = user_hook {
-            hook()
-        } else {
-            lookup_passwd_by_uid(euid)
-        };
-        #[cfg(not(test))]
-        let current = lookup_passwd_by_uid(euid);
-
-        return match current {
-            Ok(pw) => Ok((None, pw.home_dir, pw.username)),
-            Err(_) => Ok((None, String::new(), euid.to_string())),
-        };
-    }
-
     let (name, group_name) = match run_as.split_once(':') {
         Some((u, g)) => (u, g),
         None => (run_as, ""),
@@ -4449,11 +4842,38 @@ fn resolve_identity(
     } else {
         None
     };
-    Ok((cred, pw.home_dir, pw.username))
+    Ok((
+        cred,
+        Cow::Owned(pw.home_dir),
+        Cow::Owned(format!("process started as {}", pw.username)),
+    ))
 }
 
 fn lookup_passwd_by_uid(uid: u32) -> Result<PasswdEntry, String> {
-    let mut buf = vec![0u8; 1024];
+    // Fast path: 1 KiB stack buffer handles typical passwd entries with 0 heap allocs.
+    let mut stack_buf = [0u8; 1024];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut pwd,
+            stack_buf.as_mut_ptr() as *mut libc::c_char,
+            stack_buf.len(),
+            &mut result,
+        )
+    };
+    if rc == 0 {
+        if result.is_null() {
+            return Err(format!("user uid {uid} not found"));
+        }
+        return Ok(passwd_to_entry(&pwd));
+    }
+    if rc != libc::ERANGE {
+        return Err(io::Error::from_raw_os_error(rc).to_string());
+    }
+
+    let mut buf = vec![0u8; 2048];
     loop {
         let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::passwd = std::ptr::null_mut();
@@ -4485,7 +4905,29 @@ fn lookup_passwd_by_uid(uid: u32) -> Result<PasswdEntry, String> {
 
 fn lookup_passwd_by_name(name: &str) -> Result<PasswdEntry, String> {
     let cname = CString::new(name).map_err(|_| "invalid username".to_string())?;
-    let mut buf = vec![0u8; 1024];
+    let mut stack_buf = [0u8; 1024];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwnam_r(
+            cname.as_ptr(),
+            &mut pwd,
+            stack_buf.as_mut_ptr() as *mut libc::c_char,
+            stack_buf.len(),
+            &mut result,
+        )
+    };
+    if rc == 0 {
+        if result.is_null() {
+            return Err(format!("user {name:?} not found"));
+        }
+        return Ok(passwd_to_entry(&pwd));
+    }
+    if rc != libc::ERANGE {
+        return Err(io::Error::from_raw_os_error(rc).to_string());
+    }
+
+    let mut buf = vec![0u8; 2048];
     loop {
         let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut result: *mut libc::passwd = std::ptr::null_mut();
@@ -4540,70 +4982,108 @@ fn passwd_to_entry(pwd: &libc::passwd) -> PasswdEntry {
 
 fn lookup_group_gid(name_or_id: &str) -> Result<u32, String> {
     if let Ok(cname) = CString::new(name_or_id) {
-        let mut buf = vec![0u8; 1024];
-        loop {
-            let mut grp: libc::group = unsafe { std::mem::zeroed() };
-            let mut result: *mut libc::group = std::ptr::null_mut();
-            let rc = unsafe {
-                libc::getgrnam_r(
-                    cname.as_ptr(),
-                    &mut grp,
-                    buf.as_mut_ptr() as *mut libc::c_char,
-                    buf.len(),
-                    &mut result,
-                )
-            };
-            if rc == libc::ERANGE {
-                if buf.len() >= 1 << 20 {
-                    return Err("group entry exceeds buffer limit".to_string());
+        let mut stack_buf = [0u8; 1024];
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getgrnam_r(
+                cname.as_ptr(),
+                &mut grp,
+                stack_buf.as_mut_ptr() as *mut libc::c_char,
+                stack_buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 && !result.is_null() {
+            return Ok(grp.gr_gid);
+        }
+        if rc == libc::ERANGE {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let mut grp: libc::group = unsafe { std::mem::zeroed() };
+                let mut result: *mut libc::group = std::ptr::null_mut();
+                let rc = unsafe {
+                    libc::getgrnam_r(
+                        cname.as_ptr(),
+                        &mut grp,
+                        buf.as_mut_ptr() as *mut libc::c_char,
+                        buf.len(),
+                        &mut result,
+                    )
+                };
+                if rc == libc::ERANGE {
+                    if buf.len() >= 1 << 20 {
+                        return Err("group entry exceeds buffer limit".to_string());
+                    }
+                    buf.resize(buf.len() * 2, 0);
+                    continue;
                 }
-                buf.resize(buf.len() * 2, 0);
-                continue;
+                if rc == 0 && !result.is_null() {
+                    return Ok(grp.gr_gid);
+                }
+                break;
             }
-            if rc == 0 && !result.is_null() {
-                return Ok(grp.gr_gid);
-            }
-            break;
         }
     }
     if let Ok(gid) = name_or_id.parse::<u32>() {
-        let mut buf = vec![0u8; 1024];
-        loop {
-            let mut grp: libc::group = unsafe { std::mem::zeroed() };
-            let mut result: *mut libc::group = std::ptr::null_mut();
-            let rc = unsafe {
-                libc::getgrgid_r(
-                    gid,
-                    &mut grp,
-                    buf.as_mut_ptr() as *mut libc::c_char,
-                    buf.len(),
-                    &mut result,
-                )
-            };
-            if rc == libc::ERANGE {
-                if buf.len() >= 1 << 20 {
-                    return Err("group entry exceeds buffer limit".to_string());
+        let mut stack_buf = [0u8; 1024];
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getgrgid_r(
+                gid,
+                &mut grp,
+                stack_buf.as_mut_ptr() as *mut libc::c_char,
+                stack_buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 && !result.is_null() {
+            return Ok(grp.gr_gid);
+        }
+        if rc == libc::ERANGE {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let mut grp: libc::group = unsafe { std::mem::zeroed() };
+                let mut result: *mut libc::group = std::ptr::null_mut();
+                let rc = unsafe {
+                    libc::getgrgid_r(
+                        gid,
+                        &mut grp,
+                        buf.as_mut_ptr() as *mut libc::c_char,
+                        buf.len(),
+                        &mut result,
+                    )
+                };
+                if rc == libc::ERANGE {
+                    if buf.len() >= 1 << 20 {
+                        return Err("group entry exceeds buffer limit".to_string());
+                    }
+                    buf.resize(buf.len() * 2, 0);
+                    continue;
                 }
-                buf.resize(buf.len() * 2, 0);
-                continue;
+                if rc == 0 && !result.is_null() {
+                    return Ok(grp.gr_gid);
+                }
+                break;
             }
-            if rc == 0 && !result.is_null() {
-                return Ok(grp.gr_gid);
-            }
-            break;
         }
     }
     Err(format!("group {name_or_id:?} not found"))
 }
 
-fn build_environment(
-    d: &Definition,
-    home: &str,
-    r: &Run,
-    paths: Option<&[String]>,
-) -> Result<Vec<(OsString, OsString)>, String> {
-    let mut env: Vec<(OsString, OsString)> = if d.env_base == "inherit" {
-        let mut inherited = Vec::new();
+fn build_environment<'a>(
+    d: &'a Definition,
+    home: Cow<'a, str>,
+    r: &'a Run,
+    default_path: Cow<'a, str>,
+) -> Result<EnvPairs<'a>, String> {
+    let extra_cap = d.env.as_ref().map_or(0, BTreeMap::len)
+        + d.secret_env.as_ref().map_or(0, BTreeMap::len)
+        + 8;
+
+    let mut env: Vec<(Cow<'a, OsStr>, Cow<'a, OsStr>)> = if d.env_base == "inherit" {
+        let mut inherited = Vec::with_capacity(extra_cap + 16);
         for (k, v) in std::env::vars_os() {
             let ks = k.to_string_lossy();
             if ks.starts_with("MINICROND_") {
@@ -4612,51 +5092,76 @@ fn build_environment(
             if home.is_empty() && matches!(ks.as_ref(), "HOME" | "USER" | "LOGNAME") {
                 continue;
             }
-            inherited.push((k, v));
+            inherited.push((Cow::Owned(k), Cow::Owned(v)));
         }
-        inherited.push((OsString::from("TZ"), OsString::from(&d.timezone)));
+        inherited.push((
+            Cow::Borrowed(OsStr::new("TZ")),
+            Cow::Borrowed(OsStr::new(d.timezone.as_str())),
+        ));
         inherited
     } else {
-        let path = match paths {
-            Some(tp) => tp.join(":"),
-            None => "/usr/bin:/bin".to_string(),
+        let mut clean = Vec::with_capacity(extra_cap);
+        let path_os = match default_path {
+            Cow::Borrowed(p) => Cow::Borrowed(OsStr::new(p)),
+            Cow::Owned(p) => Cow::Owned(OsString::from(p)),
         };
-        let mut clean = vec![
-            (OsString::from("PATH"), OsString::from(path)),
-            (OsString::from("TZ"), OsString::from(&d.timezone)),
-        ];
+        clean.push((Cow::Borrowed(OsStr::new("PATH")), path_os));
+        clean.push((
+            Cow::Borrowed(OsStr::new("TZ")),
+            Cow::Borrowed(OsStr::new(d.timezone.as_str())),
+        ));
         if !home.is_empty() {
-            clean.push((OsString::from("HOME"), OsString::from(home)));
+            let home_os = match home {
+                Cow::Borrowed(h) => Cow::Borrowed(OsStr::new(h)),
+                Cow::Owned(h) => Cow::Owned(OsString::from(h)),
+            };
+            clean.push((Cow::Borrowed(OsStr::new("HOME")), home_os));
         }
         clean
     };
 
-    let file_env = read_env_file(&d.env_file).map_err(|e| format!("read env_file: {e}"))?;
-    for (k, v) in file_env {
-        env.push((OsString::from(k), OsString::from(v)));
+    if !d.env_file.is_empty() {
+        let file_env = read_env_file(&d.env_file).map_err(|e| format!("read env_file: {e}"))?;
+        for (k, v) in file_env {
+            env.push((Cow::Owned(OsString::from(k)), Cow::Owned(OsString::from(v))));
+        }
     }
     if let Some(ref map) = d.env {
         for (k, v) in map {
-            env.push((OsString::from(k), OsString::from(v)));
+            env.push((
+                Cow::Borrowed(OsStr::new(k.as_str())),
+                Cow::Borrowed(OsStr::new(v.as_str())),
+            ));
         }
     }
     if let Some(ref secrets) = d.secret_env {
         for (k, ref_str) in secrets {
             let value = resolve_secret(ref_str)
                 .map_err(|e| format!("resolve secret_env {k}: {e}"))?;
-            env.push((OsString::from(k), OsString::from(value)));
+            env.push((
+                Cow::Borrowed(OsStr::new(k.as_str())),
+                Cow::Owned(OsString::from(value)),
+            ));
         }
     }
-    env.push((OsString::from("MINICROND_JOB"), OsString::from(&d.name)));
-    env.push((OsString::from("MINICROND_RUN_ID"), OsString::from(&r.id)));
     env.push((
-        OsString::from("MINICROND_TRIGGER"),
-        OsString::from(&r.trigger),
+        Cow::Borrowed(OsStr::new("MINICROND_JOB")),
+        Cow::Borrowed(OsStr::new(d.name.as_str())),
     ));
     env.push((
-        OsString::from("MINICROND_ATTEMPT"),
-        OsString::from(r.attempt.to_string()),
+        Cow::Borrowed(OsStr::new("MINICROND_RUN_ID")),
+        Cow::Borrowed(OsStr::new(r.id.as_str())),
     ));
+    env.push((
+        Cow::Borrowed(OsStr::new("MINICROND_TRIGGER")),
+        Cow::Borrowed(OsStr::new(r.trigger.as_str())),
+    ));
+    let attempt_val = if r.attempt == 1 {
+        Cow::Borrowed(OsStr::new("1"))
+    } else {
+        Cow::Owned(OsString::from(r.attempt.to_string()))
+    };
+    env.push((Cow::Borrowed(OsStr::new("MINICROND_ATTEMPT")), attempt_val));
     Ok(env)
 }
 
@@ -4718,14 +5223,263 @@ fn make_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     }
     let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    let flags = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
+    #[cfg(target_os = "linux")]
+    {
+        // On Linux, `pipe2(O_CLOEXEC)` creates the read end with no file status
+        // flags (access mode is ignored by `F_SETFL`, `O_CLOEXEC` is a separate
+        // descriptor flag), so a single `F_SETFL(O_NONBLOCK)` avoids `F_GETFL`.
+        if unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
-    if unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let flags = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok((read_fd, write_fd))
+}
+
+enum DrainTurn {
+    WouldBlock,
+    More,
+    Eof,
+    Err(String),
+}
+
+/// Synchronous leaf helper draining ready bytes from non-blocking pipe `fd`
+/// into an uninitialized 16 KiB stack buffer, writing each read through to
+/// [`Writer::write_pipe_chunk`] immediately (ADR-8 1B / ADR-21) so the capture
+/// step naturally overlaps with bursting child writers before looping to the
+/// next `read(2)` (up to `max_chunks`).
+///
+/// `#[inline(never)]` guarantees the 16 KiB stack buffer is popped before any
+/// `.await`, keeping async task state machines small with 0 heap allocations
+/// and 0 zero-initialization.
+#[inline(never)]
+fn drain_pipe_turn(
+    fd: RawFd,
+    writer: &Writer,
+    parser: &mut logstore::PipeParser,
+    max_chunks: usize,
+) -> (DrainTurn, usize) {
+    let mut buf = std::mem::MaybeUninit::<[u8; logstore::PIPE_READ_BUFFER]>::uninit();
+    let base_ptr = buf.as_mut_ptr() as *mut u8;
+    let mut chunks: usize = 0;
+
+    while chunks < max_chunks {
+        // SAFETY: `base_ptr` points to `PIPE_READ_BUFFER` writable bytes inside
+        // `buf`; `libc::read` initializes the returned `n` bytes.
+        let n = unsafe {
+            libc::read(
+                fd,
+                base_ptr as *mut libc::c_void,
+                logstore::PIPE_READ_BUFFER,
+            )
+        };
+        if n > 0 {
+            chunks += 1;
+            // SAFETY: `libc::read` initialized the first `n` bytes of `buf`.
+            let chunk = unsafe { std::slice::from_raw_parts(base_ptr as *const u8, n as usize) };
+            if let Err(err) = writer.write_pipe_chunk(parser, chunk, false) {
+                parser.flush_pending_on_err(writer);
+                return (DrainTurn::Err(err.to_string()), chunks);
+            }
+        } else if n == 0 {
+            if let Err(err) = writer.write_pipe_chunk(parser, &[], true) {
+                parser.flush_pending_on_err(writer);
+                return (DrainTurn::Err(err.to_string()), chunks);
+            }
+            return (DrainTurn::Eof, chunks);
+        } else {
+            let err = io::Error::last_os_error();
+            let raw = err.raw_os_error().unwrap_or(0);
+            if raw == libc::EINTR {
+                continue;
+            }
+            if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+                return (DrainTurn::WouldBlock, chunks);
+            }
+            parser.flush_pending_on_err(writer);
+            return (DrainTurn::Err(err.to_string()), chunks);
+        }
+    }
+
+    (DrainTurn::More, chunks)
+}
+
+struct PipeSlot {
+    async_fd: AsyncFd<OwnedFd>,
+    parser: logstore::PipeParser,
+}
+
+enum PumpAction {
+    Cancelled,
+    Yield,
+    Done,
+}
+
+/// Pumps both `stdout` and `stderr` in a single Tokio task, multiplexing open
+/// pipes and `cancel_rx` via a single `poll_fn` without per-read
+/// `CancellationToken` / `Readiness` future churn.
+async fn pump_pipes(
+    writer: Arc<Writer>,
+    stdout_r: OwnedFd,
+    stderr_r: OwnedFd,
+    ready: Option<watch::Receiver<bool>>,
+    mut cancel_rx: oneshot::Receiver<()>,
+    err_tx: &mut Option<oneshot::Sender<String>>,
+) -> Vec<String> {
+    if let Some(mut rdy) = ready {
+        let _ = rdy.wait_for(|&r| r).await;
+    }
+
+    let mut post_errs: Vec<String> = Vec::new();
+    let mut report_err = |err: String| {
+        if let Some(tx) = err_tx.take() {
+            if let Err(unsent) = tx.send(err) {
+                post_errs.push(unsent);
+            }
+        } else {
+            post_errs.push(err);
+        }
+    };
+
+    let mut slots: [Option<PipeSlot>; 2] = [None, None];
+    for (idx, (stream, fd)) in [
+        (logstore::STDOUT, stdout_r),
+        (logstore::STDERR, stderr_r),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut parser = writer.new_pipe_parser(stream);
+        // SAFETY: `fd` is an owned, non-blocking pipe file descriptor
+        // valid for the entire lifetime of `AsyncFd`.
+        match unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) } {
+            Ok(async_fd) => {
+                slots[idx] = Some(PipeSlot { async_fd, parser });
+            }
+            Err(e) => {
+                parser.flush_pending_on_err(&writer);
+                report_err(format!("async pipe register: {e}"));
+            }
+        }
+    }
+
+    let mut next_first: usize = 0;
+    while slots[0].is_some() || slots[1].is_some() {
+        let action = std::future::poll_fn(|cx| {
+            // Check force-close first (biased): sender fire or drop both exit cleanly.
+            if Pin::new(&mut cancel_rx).poll(cx).is_ready() {
+                return Poll::Ready(PumpAction::Cancelled);
+            }
+
+            let mut turns: usize = 0;
+            while turns < MAX_PIPE_CHUNKS_PER_TURN {
+                let mut progressed = false;
+                let first = next_first;
+                next_first ^= 1;
+
+                for offset in 0..2 {
+                    if turns >= MAX_PIPE_CHUNKS_PER_TURN {
+                        break;
+                    }
+                    let idx = first ^ offset;
+                    let Some(slot) = slots[idx].as_mut() else {
+                        continue;
+                    };
+                    match slot.async_fd.poll_read_ready(cx) {
+                        Poll::Pending => continue,
+                        Poll::Ready(Err(e)) => {
+                            slot.parser.flush_pending_on_err(&writer);
+                            slots[idx] = None;
+                            report_err(e.to_string());
+                            progressed = true;
+                        }
+                        Poll::Ready(Ok(mut guard)) => {
+                            let fd = guard.get_inner().as_raw_fd();
+                            let budget = MAX_PIPE_CHUNKS_PER_TURN - turns;
+                            let (outcome, chunks) =
+                                drain_pipe_turn(fd, &writer, &mut slot.parser, budget);
+                            turns += chunks;
+                            match outcome {
+                                DrainTurn::WouldBlock => {
+                                    guard.clear_ready();
+                                    drop(guard);
+                                    // Re-poll so `cx.waker()` is registered with
+                                    // Tokio's `ScheduledIo` (or catches a racing edge).
+                                    if let Poll::Ready(ready_res) =
+                                        slot.async_fd.poll_read_ready(cx)
+                                    {
+                                        match ready_res {
+                                            Ok(mut g2) => {
+                                                g2.retain_ready();
+                                                turns += 1;
+                                                progressed = true;
+                                            }
+                                            Err(e) => {
+                                                slot.parser.flush_pending_on_err(&writer);
+                                                slots[idx] = None;
+                                                report_err(e.to_string());
+                                                progressed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                DrainTurn::More => {
+                                    guard.retain_ready();
+                                    progressed = true;
+                                }
+                                DrainTurn::Eof => {
+                                    drop(guard);
+                                    slots[idx] = None;
+                                    progressed = true;
+                                }
+                                DrainTurn::Err(e) => {
+                                    drop(guard);
+                                    slots[idx] = None;
+                                    report_err(e);
+                                    progressed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if slots[0].is_none() && slots[1].is_none() {
+                    return Poll::Ready(PumpAction::Done);
+                }
+                if !progressed {
+                    return Poll::Pending;
+                }
+            }
+
+            Poll::Ready(PumpAction::Yield)
+        })
+        .await;
+
+        match action {
+            PumpAction::Cancelled => {
+                for slot in slots.iter_mut().flatten() {
+                    slot.parser.flush_pending_on_err(&writer);
+                }
+                return post_errs;
+            }
+            PumpAction::Done => return post_errs,
+            PumpAction::Yield => {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    post_errs
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4751,54 +5505,144 @@ fn open_pidfd(pid: i32) -> Option<OwnedFd> {
     None
 }
 
-async fn wait_child(pid: i32, pidfd: Option<OwnedFd>) -> Result<ExitResult, io::Error> {
+/// Inline, cancel-safe child-exit waiter using Linux `pidfd` + `AsyncFd` and
+/// direct `wait4(WNOHANG, rusage)` reaping (eliminating both the wrapper task
+/// and `waitid` syscalls).
+enum ChildWaiter<'a> {
+    Ready(Option<Result<ExitResult, io::Error>>),
     #[cfg(target_os = "linux")]
-    if let Some(fd) = pidfd {
-        // SAFETY: `fd` is an owned, non-blocking pidfd valid for the entire
-        // lifetime of `AsyncFd`.
-        if let Ok(async_fd) = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) } {
-            let mut confirmed_exited = false;
-            loop {
-                let mut guard = async_fd.readable().await?;
-                let raw_fd = async_fd.get_ref().as_raw_fd();
-                let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                let rc = unsafe {
-                    libc::waitid(
-                        libc::P_PIDFD,
-                        raw_fd as libc::id_t,
-                        &mut siginfo,
-                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                    )
-                };
-                if rc == 0 {
-                    if siginfo.si_signo != 0 {
-                        confirmed_exited = true;
-                        break;
-                    }
-                    guard.clear_ready();
-                    continue;
-                }
-                let err = io::Error::last_os_error();
-                let raw = err.raw_os_error().unwrap_or(0);
-                if raw == libc::EAGAIN || raw == libc::EINTR {
-                    guard.clear_ready();
-                    continue;
-                }
-                break;
+    Pidfd {
+        pid: i32,
+        async_fd: AsyncFd<OwnedFd>,
+        reaped: &'a AtomicBool,
+    },
+    Blocking {
+        handle: tokio::task::JoinHandle<Result<ExitResult, io::Error>>,
+        _marker: std::marker::PhantomData<&'a AtomicBool>,
+    },
+}
+
+impl<'a> ChildWaiter<'a> {
+    fn new(pid: i32, reaped: &'a AtomicBool) -> Self {
+        // Fast path: if a fast child has already exited by the time we start
+        // waiting, reap immediately and skip `pidfd_open` + `epoll_ctl`.
+        match try_reap_wait4(pid) {
+            Ok(Some(exit)) => {
+                reaped.store(true, Ordering::Release);
+                return ChildWaiter::Ready(Some(Ok(exit)));
             }
-            drop(async_fd);
-            if confirmed_exited {
-                // Child is already a zombie (WNOWAIT), so wait4 reaps immediately.
-                return reap_wait4(pid);
+            Err(err) => {
+                reaped.store(true, Ordering::Release);
+                return ChildWaiter::Ready(Some(Err(err)));
+            }
+            Ok(None) => {}
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = open_pidfd(pid) {
+            // SAFETY: `fd` is an owned, non-blocking pidfd valid for the entire
+            // lifetime of `AsyncFd`.
+            if let Ok(async_fd) = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+            {
+                return ChildWaiter::Pidfd {
+                    pid,
+                    async_fd,
+                    reaped,
+                };
             }
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = pidfd;
 
-    tokio::task::spawn_blocking(move || reap_wait4(pid))
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("wait4 task failed: {e}")))?
+        // Fallback: background blocking `wait4` owns reaping `pid`, so mark
+        // `reaped` to prevent panic cleanup from double-waiting on `pid`.
+        reaped.store(true, Ordering::Release);
+        ChildWaiter::Blocking {
+            handle: tokio::task::spawn_blocking(move || reap_wait4(pid)),
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    async fn wait(&mut self) -> Result<ExitResult, io::Error> {
+        match self {
+            ChildWaiter::Ready(res) => res
+                .take()
+                .unwrap_or_else(|| Err(io::Error::other("child already reaped"))),
+            #[cfg(target_os = "linux")]
+            ChildWaiter::Pidfd {
+                pid,
+                async_fd,
+                reaped,
+            } => {
+                let pid = *pid;
+                std::future::poll_fn(|cx| loop {
+                    let mut guard = match async_fd.poll_read_ready(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(g)) => g,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    };
+                    match try_reap_wait4(pid) {
+                        Ok(Some(exit)) => {
+                            reaped.store(true, Ordering::Release);
+                            return Poll::Ready(Ok(exit));
+                        }
+                        Ok(None) => {
+                            guard.clear_ready();
+                            drop(guard);
+                        }
+                        Err(e) => {
+                            reaped.store(true, Ordering::Release);
+                            return Poll::Ready(Err(e));
+                        }
+                    }
+                })
+                .await
+            }
+            ChildWaiter::Blocking { handle, .. } => handle
+                .await
+                .map_err(|e| io::Error::other(format!("wait4 task failed: {e}")))?,
+        }
+    }
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn rusage_to_resource_usage(rusage: &libc::rusage) -> ResourceUsage {
+    let user_cpu_us = (rusage.ru_utime.tv_sec as i64)
+        .saturating_mul(1_000_000)
+        .saturating_add(rusage.ru_utime.tv_usec as i64);
+    let system_cpu_us = (rusage.ru_stime.tv_sec as i64)
+        .saturating_mul(1_000_000)
+        .saturating_add(rusage.ru_stime.tv_usec as i64);
+    let peak_rss_bytes = if cfg!(target_os = "linux") {
+        (rusage.ru_maxrss as i64).saturating_mul(1024)
+    } else {
+        rusage.ru_maxrss as i64
+    };
+    ResourceUsage {
+        user_cpu_us,
+        system_cpu_us,
+        peak_rss_bytes,
+    }
+}
+
+fn try_reap_wait4(pid: i32) -> Result<Option<ExitResult>, io::Error> {
+    let mut status: libc::c_int = 0;
+    let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
+    loop {
+        let rc = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut rusage) };
+        if rc > 0 {
+            return Ok(Some(ExitResult {
+                status,
+                usage: Some(rusage_to_resource_usage(&rusage)),
+            }));
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
 }
 
 fn reap_wait4(pid: i32) -> Result<ExitResult, io::Error> {
@@ -4808,69 +5652,50 @@ fn reap_wait4(pid: i32) -> Result<ExitResult, io::Error> {
         let rc = unsafe { libc::wait4(pid, &mut status, 0, &mut rusage) };
         if rc < 0 {
             let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
+            if err.raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
             return Err(err);
         }
-        let user_cpu_us = (rusage.ru_utime.tv_sec as i64)
-            .saturating_mul(1_000_000)
-            .saturating_add(rusage.ru_utime.tv_usec as i64);
-        let system_cpu_us = (rusage.ru_stime.tv_sec as i64)
-            .saturating_mul(1_000_000)
-            .saturating_add(rusage.ru_stime.tv_usec as i64);
-        let peak_rss_bytes = if cfg!(target_os = "linux") {
-            (rusage.ru_maxrss as i64).saturating_mul(1024)
-        } else {
-            rusage.ru_maxrss as i64
-        };
         return Ok(ExitResult {
             status,
-            usage: Some(ResourceUsage {
-                user_cpu_us,
-                system_cpu_us,
-                peak_rss_bytes,
-            }),
+            usage: Some(rusage_to_resource_usage(&rusage)),
         });
     }
 }
 
 async fn stop_group(
     pgid: i32,
-    d: &Definition,
-    mut wait_rx: tokio::sync::oneshot::Receiver<Result<ExitResult, io::Error>>,
+    grace_secs: i64,
+    stop_signal: &str,
+    waiter: &mut ChildWaiter<'_>,
     force: &CancellationToken,
 ) -> Result<ExitResult, io::Error> {
-    let grace = if d.grace > 0 {
-        Duration::from_secs(d.grace as u64)
+    let grace = if grace_secs > 0 {
+        Duration::from_secs(grace_secs as u64)
     } else {
         Duration::ZERO
     };
     if grace.is_zero() {
         kill_group(pgid, libc::SIGKILL);
-        return wait_rx.await.unwrap_or_else(|_| {
-            Err(io::Error::new(
-                io::ErrorKind::Other,
-                "wait channel closed",
-            ))
-        });
+        return waiter.wait().await;
     }
 
-    kill_group(pgid, parse_signal(&d.stop_signal));
+    kill_group(pgid, parse_signal(stop_signal));
     let deadline = tokio::time::Instant::now() + grace;
+    let grace_sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(grace_sleep);
 
     // Wait for leader exit, force-kill, or grace expiry.
     let leader_res = tokio::select! {
-        res = &mut wait_rx => {
-            res.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::Other, "wait channel closed")))
-        }
+        res = waiter.wait() => res,
         _ = force.cancelled() => {
             kill_group(pgid, libc::SIGKILL);
-            return wait_rx.await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::Other, "wait channel closed")));
+            return waiter.wait().await;
         }
-        _ = tokio::time::sleep_until(deadline) => {
+        _ = &mut grace_sleep => {
             kill_group(pgid, libc::SIGKILL);
-            return wait_rx.await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::Other, "wait channel closed")));
+            return waiter.wait().await;
         }
     };
 
@@ -4898,7 +5723,7 @@ async fn stop_group(
                 kill_group(pgid, libc::SIGKILL);
                 return leader_res;
             }
-            _ = tokio::time::sleep_until(deadline) => {
+            _ = &mut grace_sleep => {
                 kill_group(pgid, libc::SIGKILL);
                 return leader_res;
             }
@@ -5208,7 +6033,7 @@ mod tests {
         let (_dir, st, logs, svc) = test_service(4, QueueOptions::default());
         let (finished_tx, mut finished_rx) = tokio::sync::mpsc::unbounded_channel::<Run>();
         svc.set_on_finished(Arc::new(move |r, _| {
-            let _ = finished_tx.send(r);
+            let _ = finished_tx.send(r.clone());
         }));
 
         let (def, hash) = put_def(
@@ -5471,13 +6296,13 @@ mod tests {
         let no_user: CurrentUserHook = Arc::new(|| Err("no passwd".into()));
         let spec =
             build_command_spec_inner(&d, &r, None, Some(no_user.clone())).expect("build spec");
-        assert_eq!(spec.dir, Some(sub.clone()));
+        assert_eq!(spec.dir.as_deref(), Some(sub.as_path()));
 
         let env_lookup = |k: &str| -> Option<String> {
             spec.env
                 .iter()
                 .rev()
-                .find(|(ek, _)| ek == k)
+                .find(|(ek, _)| &**ek == OsStr::new(k))
                 .map(|(_, ev)| ev.to_string_lossy().into_owned())
         };
         assert_eq!(env_lookup("PATH").as_deref(), Some("/usr/bin:/bin"));
@@ -5520,11 +6345,12 @@ mod tests {
         assert!(!spec_inh
             .env
             .iter()
-            .any(|(k, _)| k == "MINICROND_LEAK_CHECK"));
-        assert!(!spec_inh
-            .env
-            .iter()
-            .any(|(k, _)| k == "HOME" || k == "USER" || k == "LOGNAME"));
+            .any(|(k, _)| &**k == OsStr::new("MINICROND_LEAK_CHECK")));
+        assert!(!spec_inh.env.iter().any(|(k, _)| {
+            &**k == OsStr::new("HOME")
+                || &**k == OsStr::new("USER")
+                || &**k == OsStr::new("LOGNAME")
+        }));
         std::env::remove_var("MINICROND_LEAK_CHECK");
         std::env::remove_var("MINICROND_TEST_SECRET_VAR");
     }
@@ -5940,7 +6766,8 @@ mod tests {
             queued_at: Utc::now(),
             ..Default::default()
         };
-        assert!(svc.spool(&dummy, &def, |it| {
+        let def_arc = Arc::new(def.clone());
+        assert!(svc.spool(&dummy, &def_arc, |it| {
             it.create = true;
             it.next_try = Instant::now() + Duration::from_secs(60);
         }));
@@ -6102,7 +6929,7 @@ mod tests {
         let (_dir, st, _logs, svc) = test_service(4, QueueOptions::default());
         let (finished_tx, mut finished_rx) = tokio::sync::mpsc::unbounded_channel::<Run>();
         svc.set_on_finished(Arc::new(move |r, _| {
-            let _ = finished_tx.send(r);
+            let _ = finished_tx.send(r.clone());
         }));
 
         let (def, hash) = put_def(
@@ -6217,7 +7044,7 @@ mod tests {
         let order_c = Arc::clone(&order);
         svc.set_on_finished(Arc::new(move |r, _| {
             if r.job != "blk" {
-                order_c.lock().push(r.job);
+                order_c.lock().push(r.job.clone());
             }
         }));
 
@@ -6471,6 +7298,123 @@ mod tests {
         assert_eq!(inline, 0);
         let (_deferred, dropped) = svc.history_counts();
         assert!(dropped >= 3, "expected >= 3 dropped, got {dropped}");
+
+        svc.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_combined_pipe_pump_saturated_stdout_stderr_and_frame_sync_path() {
+        let (_dir, st, logs, svc) = test_service(4, QueueOptions::default());
+
+        // Emit >20 KiB on stdout AND >20 KiB on stderr concurrently so
+        // `pump_pipes` exercises coalescing, >16 KiB chunks, alternation, and
+        // `MAX_PIPE_CHUNKS_PER_TURN` yielding.
+        let (def, hash) = put_def(
+            &st,
+            Definition {
+                name: "chatty-both".into(),
+                command: "i=0; while [ $i -lt 250 ]; do \
+                          printf 'out-%03d-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' $i; \
+                          printf 'err-%03d-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\n' $i >&2; \
+                          i=$((i+1)); done"
+                    .into(),
+                ..Default::default()
+            },
+        );
+
+        let r = svc
+            .trigger(def.clone(), hash.clone(), "manual", None)
+            .await
+            .expect("trigger chatty");
+        svc.wait_run(&r.id).await;
+        assert_eq!(st.run(&r.id).unwrap().status, "succeeded");
+
+        let frames = logs.read(&r.id, 0, 1000, None).expect("read chatty logs");
+        assert_eq!(frames.len(), 501, "expected 1 system + 250 out + 250 err");
+        assert_eq!(frames[0].stream, logstore::SYSTEM);
+        assert!(String::from_utf8_lossy(&frames[0].payload).starts_with("process started as "));
+        let out_n = frames.iter().filter(|f| f.stream == logstore::STDOUT).count();
+        let err_n = frames.iter().filter(|f| f.stream == logstore::STDERR).count();
+        assert_eq!(out_n, 250);
+        assert_eq!(err_n, 250);
+
+        // Also exercise frame-sync mode (`is_frame_sync() == true`) where
+        // startup `write_system` uses `spawn_blocking` + `pump_ready` gate.
+        logs.set_frame_sync(true);
+        let (def_fs, hash_fs) = put_def(
+            &st,
+            Definition {
+                name: "frame-sync-job".into(),
+                command: "echo hello-fs; echo err-fs >&2".into(),
+                ..Default::default()
+            },
+        );
+        let r2 = svc
+            .trigger(def_fs, hash_fs, "manual", None)
+            .await
+            .expect("trigger frame-sync");
+        svc.wait_run(&r2.id).await;
+        assert_eq!(st.run(&r2.id).unwrap().status, "succeeded");
+        let frames2 = logs.read(&r2.id, 0, 100, None).expect("read fs logs");
+        assert_eq!(frames2.len(), 3, "frames2={frames2:?}");
+        assert_eq!(frames2[0].stream, logstore::SYSTEM);
+        assert!(String::from_utf8_lossy(&frames2[0].payload).starts_with("process started as "));
+
+        svc.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_trigger_scheduled_zero_clone_and_lazy_done_wait() {
+        let (_dir, st, logs, svc) = test_service(4, QueueOptions::default());
+        let (def, hash) = put_def(
+            &st,
+            Definition {
+                name: "sched-zero-clone".into(),
+                command: "echo scheduled-ok".into(),
+                ..Default::default()
+            },
+        );
+        let def_arc = Arc::new(def);
+        let hash_arc: Arc<str> = Arc::from(hash);
+        let scheduled =
+            DateTime::<Utc>::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+
+        svc.trigger_scheduled(Arc::clone(&def_arc), Arc::clone(&hash_arc), scheduled)
+            .await
+            .expect("trigger_scheduled");
+
+        assert!(
+            eventually(Duration::from_secs(5), || {
+                st.runs("sched-zero-clone", 5)
+                    .is_ok_and(|runs| runs.len() == 1 && runs[0].status == "succeeded")
+            })
+            .await,
+            "scheduled run did not succeed"
+        );
+        let run = st.runs("sched-zero-clone", 5).unwrap().pop().unwrap();
+        assert_eq!(run.trigger, "schedule");
+        assert_eq!(run.scheduled_for, Some(scheduled));
+        assert!(run.resource_usage.is_some());
+        let frames = logs.read(&run.id, 0, 10, None).unwrap();
+        assert!(frames.iter().any(|f| f.payload == b"scheduled-ok"));
+
+        // Exercise lazy `ActiveRun` done notification both before and after mark_done.
+        let active = ActiveRun::new("lazy-1".into(), def_arc, false);
+        assert!(!active.is_done());
+        let mut rx_before = active.subscribe_done();
+        assert!(!*rx_before.borrow());
+        active.mark_done();
+        assert!(active.is_done());
+        rx_before.wait_for(|&d| d).await.unwrap();
+        let rx_after = active.subscribe_done();
+        assert!(*rx_after.borrow());
+
+        // Exercise mark_done when nobody ever subscribed (0 watch::channel allocs).
+        let active_no_waiter = ActiveRun::new("lazy-2".into(), Arc::new(Definition::default()), false);
+        active_no_waiter.mark_done();
+        assert!(active_no_waiter.is_done());
+        let rx_late = active_no_waiter.subscribe_done();
+        assert!(*rx_late.borrow());
 
         svc.shutdown(Duration::from_secs(5)).await.unwrap();
     }

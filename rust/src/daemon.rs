@@ -986,7 +986,7 @@ impl Daemon {
                 if let Some(d) = weak.upgrade() {
                     let disp = d.alerts.read().clone();
                     if let Some(dispatcher) = disp {
-                        dispatcher.notify(&run, &def);
+                        dispatcher.notify(run, def);
                     }
                 }
             }));

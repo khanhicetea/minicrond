@@ -612,6 +612,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "memchr",
  "parking_lot",
  "percent-encoding",
  "regex-lite",

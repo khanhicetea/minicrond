@@ -17,6 +17,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 libc = "0.2"
+memchr = "2"
 parking_lot = "0.13"
 percent-encoding = "2"
 regex-lite = "0.1"

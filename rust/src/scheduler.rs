@@ -81,7 +81,7 @@ struct SchedulerState {
 }
 
 struct ScheduledLoop {
-    def: Definition,
+    def: Arc<Definition>,
     cancel: CancellationToken,
     handle: JoinHandle<()>,
     #[cfg(test)]
@@ -119,11 +119,12 @@ impl Scheduler {
             return Err(SchedulerError::Stopped);
         }
 
-        // Keep indexes into defs so unchanged definitions avoid extra clones.
-        let mut wanted: HashMap<&str, usize> = HashMap::with_capacity(defs.len());
-        for (i, d) in defs.iter().enumerate() {
+        // Move enabled scheduled definitions into a lookup map so new/replaced
+        // loops share `Arc<Definition>` with zero `Definition::clone` calls.
+        let mut wanted: HashMap<String, Definition> = HashMap::with_capacity(defs.len());
+        for d in defs {
             if d.kind == model::KIND_JOB && d.is_enabled() && !d.schedule.is_empty() {
-                wanted.insert(d.name.as_str(), i);
+                wanted.insert(d.name.clone(), d);
             }
         }
 
@@ -131,9 +132,9 @@ impl Scheduler {
         // start, preserving the one-loop-per-job rule near a scheduled fire.
         let running_names: Vec<String> = state.running.keys().cloned().collect();
         for name in running_names {
-            let keep = match (state.running.get(&name), wanted.get(name.as_str())) {
-                (Some(old), Some(&idx)) => {
-                    same_definition(&old.def, &defs[idx]) && !old.handle.is_finished()
+            let keep = match (state.running.get(&name), wanted.get(&name)) {
+                (Some(old), Some(want)) => {
+                    same_definition(&old.def, want) && !old.handle.is_finished()
                 }
                 _ => false,
             };
@@ -146,20 +147,16 @@ impl Scheduler {
             }
         }
 
-        for d_ref in &defs {
-            let Some(&index) = wanted.get(d_ref.name.as_str()) else {
-                continue;
-            };
-            let name = &defs[index].name;
-            if state.running.contains_key(name) {
+        for (name, d) in wanted {
+            if state.running.contains_key(&name) {
                 continue;
             }
-            let d = defs[index].clone();
+            let d = Arc::new(d);
             let cancel = CancellationToken::new();
             let run_cancel = cancel.clone();
             let store = Arc::clone(&self.store);
             let exec = Arc::clone(&self.exec);
-            let loop_def = d.clone();
+            let loop_def = Arc::clone(&d);
             #[cfg(test)]
             let hook = self.loop_hook.lock().clone();
 
@@ -193,7 +190,7 @@ impl Scheduler {
             };
 
             state.running.insert(
-                d.name.clone(),
+                name,
                 ScheduledLoop {
                     def: d,
                     cancel,
@@ -430,7 +427,7 @@ async fn run_loop(
     store: Arc<Store>,
     exec: Arc<executor::Service>,
     cancel: CancellationToken,
-    d: Definition,
+    d: Arc<Definition>,
     #[cfg(test)] hook: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 ) {
     #[cfg(test)]
@@ -465,7 +462,8 @@ async fn run_loop(
     }
 }
 
-/// Performs one schedule-state write bounded by [`STATE_WRITE_TIMEOUT`].
+/// Performs one schedule-state write bounded by [`STATE_WRITE_TIMEOUT`] via
+/// `Store`'s async `MetaWriter` (eliminating per-fire `spawn_blocking`).
 ///
 /// While the executor knows metadata storage is failing, the write is skipped
 /// immediately so SQLite's busy handler cannot delay scheduled fires (ADR-16).
@@ -483,17 +481,13 @@ async fn write_state_cancellable(
     if exec.storage_degraded() {
         return Err(ERR_STATE_SKIPPED.to_string());
     }
-    let st = Arc::clone(store);
-    let fut = tokio::task::spawn_blocking(move || {
-        st.set_schedule_state(def_id, &hash, anchor, last, next)
-    });
+    let fut = store.set_schedule_state_async(def_id, hash, anchor, last, next);
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err("scheduler loop cancelled".to_string()),
         res = tokio::time::timeout(STATE_WRITE_TIMEOUT, fut) => match res {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(err))) => Err(err.to_string()),
-            Ok(Err(join_err)) => Err(format!("schedule state write task failed: {join_err}")),
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(err.to_string()),
             Err(_) => Err("schedule state write timed out".to_string()),
         }
     }
@@ -549,14 +543,14 @@ async fn run_pass(
     store: &Arc<Store>,
     exec: &Arc<executor::Service>,
     cancel: &CancellationToken,
-    d: &Definition,
+    d: &Arc<Definition>,
     mem: &mut ScheduleMemory,
 ) -> Result<(), String> {
     if cancel.is_cancelled() {
         return Ok(());
     }
 
-    let (_, def_hash) = match model::canonical_definition(d) {
+    let (_, def_hash_str) = match model::canonical_definition(d) {
         Ok(pair) => pair,
         Err(err) => {
             log_error!(
@@ -567,6 +561,7 @@ async fn run_pass(
             return Ok(());
         }
     };
+    let def_hash: Arc<str> = Arc::from(def_hash_str);
     let schedule = match CompiledSchedule::compile(&d.schedule, &d.timezone) {
         Ok(s) => s,
         Err(err) => {
@@ -752,21 +747,17 @@ async fn run_pass(
                 return Ok(());
             }
             let catchup_res = if d.catch_up == "latest" {
-                exec.trigger(
-                    d.clone(),
-                    def_hash.clone(),
-                    "schedule",
-                    Some(overdue.latest),
-                )
-                .await
+                exec.trigger_scheduled(Arc::clone(d), Arc::clone(&def_hash), overdue.latest)
+                    .await
             } else {
                 exec.record_missed(
-                    d.clone(),
-                    def_hash.clone(),
+                    (**d).clone(),
+                    def_hash.to_string(),
                     overdue.count,
                     overdue.latest,
                 )
                 .await
+                .map(|_| ())
             };
             if let Err(err) = catchup_res {
                 if cancel.is_cancelled() || matches!(err, executor::ExecutorError::Shutdown) {
@@ -802,37 +793,51 @@ async fn run_pass(
         }
     }
 
+    // Pin cancellation and reusable timer once outside the scheduling loop to
+    // avoid per-tick `WaitForCancellationFuture` link/unlink and timer churn.
+    let cancelled = cancel.cancelled();
+    tokio::pin!(cancelled);
+    let sleep = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(sleep);
+    let mut pending_next: Option<DateTime<Utc>> = None;
+
     while !cancel.is_cancelled() {
-        let mut next = match schedule.next_fire_distinct(max_time(last, Utc::now()), anchor, last) {
+        let mut next = match pending_next.take() {
             Some(t) => t,
             None => {
-                log_error!(
-                    "scheduler: calculating next fire failed",
-                    "job" => &d.name,
-                    "schedule" => &d.schedule
-                );
-                return Ok(());
+                let t = match schedule.next_fire_distinct(max_time(last, Utc::now()), anchor, last)
+                {
+                    Some(t) => t,
+                    None => {
+                        log_error!(
+                            "scheduler: calculating next fire failed",
+                            "job" => &d.name,
+                            "schedule" => &d.schedule
+                        );
+                        return Ok(());
+                    }
+                };
+                // Keep the pending fire in durable state so API clients display
+                // the same instant the scheduler is waiting for.
+                persist_next_state(
+                    store,
+                    exec,
+                    cancel,
+                    d.id,
+                    &d.name,
+                    &hash,
+                    anchor,
+                    last,
+                    Some(t),
+                    mem,
+                    &mut persisted_last,
+                    &mut persisted_next,
+                    &mut has_persisted,
+                )
+                .await;
+                t
             }
         };
-
-        // Keep the pending fire in durable state so API clients display the
-        // same instant the scheduler is waiting for.
-        persist_next_state(
-            store,
-            exec,
-            cancel,
-            d.id,
-            &d.name,
-            &hash,
-            anchor,
-            last,
-            Some(next),
-            mem,
-            &mut persisted_last,
-            &mut persisted_next,
-            &mut has_persisted,
-        )
-        .await;
 
         loop {
             let now = Utc::now();
@@ -843,10 +848,11 @@ async fn run_pass(
                 .to_std()
                 .unwrap_or(Duration::ZERO)
                 .min(MAX_WALL_WAIT);
+            sleep.as_mut().reset(tokio::time::Instant::now() + wait);
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Ok(()),
-                _ = tokio::time::sleep(wait) => {}
+                _ = &mut cancelled => return Ok(()),
+                _ = &mut sleep => {}
             }
             // Recompute from wall time after each bounded monotonic wait only
             // while the pending slot is still ahead; next_fire is strictly
@@ -892,7 +898,7 @@ async fn run_pass(
 
         let scheduled = next;
         if let Err(err) = exec
-            .trigger(d.clone(), def_hash.clone(), "schedule", Some(scheduled))
+            .trigger_scheduled(Arc::clone(d), Arc::clone(&def_hash), scheduled)
             .await
         {
             if cancel.is_cancelled() || matches!(err, executor::ExecutorError::Shutdown) {
@@ -908,9 +914,8 @@ async fn run_pass(
         last = Some(next);
         mem.last = last;
 
-        // Publish the following fire immediately after triggering this one.
-        // This prevents the API from reporting the just-fired instant while
-        // the next scheduler iteration is being prepared.
+        // Publish the following fire immediately after triggering this one and
+        // carry it into the next iteration so it is not recomputed or rewritten.
         let following = match schedule.next_fire_distinct(max_time(last, Utc::now()), anchor, last)
         {
             Some(t) => t,
@@ -953,6 +958,7 @@ async fn run_pass(
             &mut has_persisted,
         )
         .await;
+        pending_next = Some(following);
     }
 
     Ok(())
