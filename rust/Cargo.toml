@@ -1,6 +1,6 @@
 [package]
 name = "minicrond"
-version = "0.10.4"
+version = "0.11.0"
 edition = "2021"
 description = "Rust port of minicrond job scheduler and worker supervisor"
 

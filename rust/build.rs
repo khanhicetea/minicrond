@@ -1,6 +1,8 @@
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=MINICROND_VERSION");
+    println!("cargo:rerun-if-env-changed=MINICROND_COMMIT");
     println!("cargo:rerun-if-changed=../.git/HEAD");
     println!("cargo:rerun-if-changed=../cmd/minicrond/minicrond.schema.json");
     println!("cargo:rerun-if-changed=../cmd/minicrond/openapi.json");

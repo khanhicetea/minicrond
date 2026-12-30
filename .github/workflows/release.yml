@@ -19,16 +19,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          # Use the patched Go toolchain required by the module.
-          go-version: "1.27.5"
-          cache: true
-      - name: Test and vet
+          workspaces: "rust -> target"
+      - name: Test Rust port
+        working-directory: rust
         run: |
-          go test -count=1 ./...
-          go vet ./...
-          CGO_ENABLED=1 go test -race -count=1 ./...
+          cargo test --locked
+          taskset -c 0 cargo test --locked --lib daemon
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
@@ -40,12 +39,10 @@ jobs:
           npm ci
           npm run check
           npm test
-      - name: Check contracts and shipping build
+      - name: Check schema and OpenAPI contracts
         run: |
-          make contracts
-          CGO_ENABLED=0 go build ./cmd/minicrond
-      - name: Vulnerability scan
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
+          cmp schema/minicrond.schema.json cmd/minicrond/minicrond.schema.json
+          python3 -m json.tool cmd/minicrond/openapi.json >/dev/null
 
   prepare-release:
     needs: verify
@@ -100,7 +97,7 @@ jobs:
 
   build-and-upload:
     needs: prepare-release
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
       id-token: write
@@ -108,42 +105,65 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        goarch: [amd64, arm64]
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-musl
+            cc_env: CC_x86_64_unknown_linux_musl
+            runner: ubuntu-latest
+          - arch: arm64
+            target: aarch64-unknown-linux-musl
+            cc_env: CC_aarch64_unknown_linux_musl
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare-release.outputs.tag }}
-      - uses: actions/setup-go@v7
+      - name: Install musl build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools cmake
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          # Use the patched Go toolchain required by the module.
-          go-version: "1.27.5"
-          cache: true
-      - name: Build Linux binary
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+          key: ${{ matrix.target }}
+      - name: Build static Linux binary
         env:
-          GOARCH: ${{ matrix.goarch }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+          CC_ENV: ${{ matrix.cc_env }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           VERSION="${TAG#v}"
           COMMIT="$(git rev-parse --short=12 HEAD)"
-          ASSET="minicrond-linux-${GOARCH}"
+          ASSET="minicrond-linux-${ARCH}"
           mkdir -p dist
-          CGO_ENABLED=0 GOOS=linux go build \
-            -trimpath \
-            -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
-            -o "dist/${ASSET}" \
-            ./cmd/minicrond
+          export "${CC_ENV}=musl-gcc"
+          MINICROND_VERSION="${VERSION}" \
+          MINICROND_COMMIT="${COMMIT}" \
+          cargo build --manifest-path rust/Cargo.toml --locked --release --target "${TARGET}"
+          cp "rust/target/${TARGET}/release/minicrond" "dist/${ASSET}"
+          chmod +x "dist/${ASSET}"
+          file "dist/${ASSET}"
+          if readelf -l "dist/${ASSET}" | grep -q 'INTERP'; then
+            echo "ERROR: ${ASSET} is not statically linked (found PT_INTERP)" >&2
+            exit 1
+          fi
+          "./dist/${ASSET}" version
           (cd dist && sha256sum "$ASSET" > "${ASSET}.sha256")
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
         with:
-          subject-path: dist/minicrond-linux-${{ matrix.goarch }}
+          subject-path: dist/minicrond-linux-${{ matrix.arch }}
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
-          GOARCH: ${{ matrix.goarch }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          ASSET="dist/minicrond-linux-${GOARCH}"
+          ASSET="dist/minicrond-linux-${ARCH}"
           gh release upload "$TAG" "$ASSET" "${ASSET}.sha256" \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
