@@ -178,7 +178,10 @@ and `max_concurrent_runs` are unitless.
   mode: it fsyncs every line; a child that prints faster than the disk can sync
   (a few hundred lines per second on many disks) is then slowed down, because
   it blocks writing to its full pipe. Reloadable; applies to runs started
-  afterwards.
+  afterwards (in the Rust daemon, the dedicated log-I/O runtime keeps its
+  startup thread count — 1 for `"batch"`, up to 4 for `"frame"` — until
+  restart, and logs a warning on reload when that count differs; see
+  [ADR-27](adr/0027-log-io-threads.md)).
 - `logs.sync_interval` — batch durability: milliseconds between the first
   unsynced log write and the group fsync of every dirty run buffer (default
   2000, range 100–60000). One timer is shared by all runs and exists only while

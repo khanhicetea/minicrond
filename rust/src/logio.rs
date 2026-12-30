@@ -56,6 +56,7 @@ pub enum Waited<T> {
 pub struct LogIo {
     rt: Option<Runtime>,
     handle: Handle,
+    worker_threads: usize,
     probe_after: Duration,
     stall_after: Duration,
     /// One probe at a time, however many runs are waiting.
@@ -67,14 +68,21 @@ pub struct LogIo {
 }
 
 impl LogIo {
-    pub fn new(frame_sync: bool) -> Arc<Self> {
-        let threads = if frame_sync {
+    pub fn threads_for(frame_sync: bool) -> usize {
+        if frame_sync {
             let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
             cpus.min(FRAME_SYNC_LOG_THREADS)
         } else {
             LOG_THREADS
-        };
-        Self::with(threads, PROBE_AFTER, STALL_AFTER)
+        }
+    }
+
+    pub fn new(frame_sync: bool) -> Arc<Self> {
+        Self::with(Self::threads_for(frame_sync), PROBE_AFTER, STALL_AFTER)
+    }
+
+    pub fn worker_threads(&self) -> usize {
+        self.worker_threads
     }
 
     pub(crate) fn with(threads: usize, probe_after: Duration, stall_after: Duration) -> Arc<Self> {
@@ -90,6 +98,7 @@ impl LogIo {
         Arc::new(Self {
             handle: rt.handle().clone(),
             rt: Some(rt),
+            worker_threads: threads,
             probe_after,
             stall_after,
             probing: AtomicBool::new(false),
@@ -320,5 +329,14 @@ mod tests {
             io.unstuck();
         }
         assert_eq!(io.stuck.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn threads_for_matches_durability_bounds() {
+        assert_eq!(LogIo::threads_for(false), LOG_THREADS);
+        let frame_threads = LogIo::threads_for(true);
+        assert!((1..=FRAME_SYNC_LOG_THREADS).contains(&frame_threads));
+        let io = LogIo::with(2, Duration::from_millis(30), Duration::from_millis(80));
+        assert_eq!(io.worker_threads(), 2);
     }
 }

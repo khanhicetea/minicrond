@@ -1,7 +1,6 @@
 # ADR-27: Run-log file I/O on its own threads (Rust)
 
-- Status: proposed, implemented in `rust/`. The owner asked for the freeze to be
-  fixed on 2026-12-30; the trade-offs below have not been reviewed yet.
+- Status: accepted (owner decision, 2026-12-30); implemented in `rust/`.
 - Date: 2026-12-30
 - Applies to: the Rust port only (see "Go" below)
 - Related: [ADR-16](0016-execution-first.md) (execution first),
@@ -28,8 +27,9 @@ a lost network volume, a hypervisor pause, a device whose write queue is blocked
 1. **Log file I/O runs on a small runtime of its own** (`src/logio.rs`): one
    thread, plus up to 8 blocking threads that exit when idle. With
    `durability = "frame"` it has as many threads as CPUs, at most 4, because each
-   write there waits for an fsync. It starts with the first run or log read, and
-   keeps its size if `durability` is changed by a reload.
+   write there waits for an fsync. It starts with the first run or log read;
+   changing `durability` on reload keeps its size until restart and logs a
+   warning when the startup count differs.
 2. **One task per run owns its log from creation to seal** (`RunLogTask`). The
    run sends it system lines and "finish" and waits for one result. The main
    runtime does no log file I/O and takes no lock that is held during it.

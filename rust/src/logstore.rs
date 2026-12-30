@@ -2497,6 +2497,14 @@ impl Store {
         self.io.get_or_init(|| LogIo::new(self.is_frame_sync()))
     }
 
+    /// Returns `(current, desired)` if the log I/O runtime is already running
+    /// with a different worker count than `frame_sync` would pick at startup.
+    pub fn io_thread_mismatch(&self, frame_sync: bool) -> Option<(usize, usize)> {
+        let current = self.io.get()?.worker_threads();
+        let desired = LogIo::threads_for(frame_sync);
+        (current != desired).then_some((current, desired))
+    }
+
     #[cfg(test)]
     pub(crate) fn set_io(&self, io: Arc<LogIo>) {
         assert!(self.io.set(io).is_ok(), "log threads already started");
@@ -8252,5 +8260,29 @@ mod tests {
             assert!(in_time, "stop waited for the disk ({writers} writers)");
             assert!(matches!(res, Err(LogStoreError::Canceled)), "res={res:?}");
         }
+    }
+
+    #[test]
+    fn io_thread_mismatch_reports_only_after_runtime_starts() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().join("logs")).unwrap();
+        assert_eq!(store.io_thread_mismatch(false), None);
+        assert_eq!(store.io_thread_mismatch(true), None);
+
+        store.set_io(LogIo::with(
+            4,
+            Duration::from_millis(30),
+            Duration::from_millis(80),
+        ));
+        assert_eq!(store.io_thread_mismatch(false), Some((4, 1)));
+
+        let dir2 = TempDir::new().unwrap();
+        let store2 = Store::new(dir2.path().join("logs")).unwrap();
+        store2.set_io(LogIo::with(
+            1,
+            Duration::from_millis(30),
+            Duration::from_millis(80),
+        ));
+        assert_eq!(store2.io_thread_mismatch(false), None);
     }
 }

@@ -1784,7 +1784,19 @@ impl Daemon {
         exec.set_shutdown_grace(Duration::from_secs(
             cfg.scheduler.shutdown_grace.max(0) as u64,
         ));
-        logs.set_frame_sync(cfg.logs.durability == "frame");
+        let frame_sync = cfg.logs.durability == "frame";
+        let prev_frame_sync = logs.is_frame_sync();
+        logs.set_frame_sync(frame_sync);
+        if frame_sync != prev_frame_sync {
+            if let Some((current, desired)) = logs.io_thread_mismatch(frame_sync) {
+                log_warn!(
+                    "logs.durability changed on reload; log I/O threads keep their startup count until restart",
+                    "durability" => &cfg.logs.durability,
+                    "current_threads" => current,
+                    "restart_threads" => desired,
+                );
+            }
+        }
         logs.set_group_sync(
             Duration::from_millis(cfg.logs.sync_interval.max(0) as u64),
             cfg.logs.sync_max_dirty << 10,

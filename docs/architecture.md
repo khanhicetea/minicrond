@@ -225,7 +225,7 @@ authorization. See [ADR-7](adr/0007-unix-only-and-proxy-ui.md).
 
 ## Design records
 
-All accepted decisions are in [`adr/`](adr/) (ADR-5 to ADR-26; earlier numbers
+All accepted decisions are in [`adr/`](adr/) (ADR-5 to ADR-27; earlier numbers
 were retired drafts). Start with:
 
 - [ADR-5: foundations](adr/0005-v01-foundations.md) — stack, SQLite
@@ -236,4 +236,5 @@ were retired drafts). Start with:
 - [ADR-16: execution first](adr/0016-execution-first.md) — runs never wait for history storage; PID 1 init
 - [ADR-20: log archive write path](adr/0020-log-archive-write-path.md) — file chunks, batched archive commits, deferred seal syncs
 - [ADR-21: adaptive log capture](adr/0021-adaptive-log-capture.md) — one flush per pipe read, plain first chunks, compression at archive time
+- [ADR-27: log I/O threads (Rust)](adr/0027-log-io-threads.md) — dedicated Tokio runtime and bounded waits for run-log file I/O
 - [`releases/`](releases/) — release notes

@@ -151,10 +151,14 @@ when it is over. During the stall:
 
 - A run that ends does not wait for its log. It keeps its real status, is marked
   `log_truncated` with `log_bytes` 0, and its log is completed on disk after the
-  stall, so the log can turn out to be complete after all.
+  stall. In other words, `log_truncated` means the log may be incomplete *or*
+  was not finalized when the run ended, so the log can turn out to be complete
+  after all.
 - Output waits in the child's pipes (64 KiB each on Linux) and is stored after
-  the stall. A child that writes more than that blocks on its own output until
-  then; its timeout and stop still work.
+  the stall. Unlike failing writes (which drain and discard immediately under
+  ADR-8 2A), a chatty child that writes more than 64 KiB per stream during a
+  prolonged stall (for example a hung network mount) blocks on its own output
+  until the stall ends; its timeout and stop still work.
 - After 64 finished runs are waiting for storage, new runs hold their output in
   their pipes only, and one that ends before the stall does loses it.
 - Reading run logs can fail or time out.
