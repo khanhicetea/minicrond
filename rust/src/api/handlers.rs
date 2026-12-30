@@ -29,13 +29,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::assets;
 use crate::api::readlimit::{
-    ReadGateError, LOG_PAGE_COST, METRICS_COST, MONITOR_COST, MONITOR_LIMIT, RAW_PAGE_COST,
+    ReadGateError, ReadPermit, LOG_PAGE_COST, METRICS_COST, MONITOR_COST, MONITOR_LIMIT, RAW_PAGE_COST,
     READ_ADMIT_WAIT, READ_RETRY_AFTER_SECS,
 };
-use crate::api::{AlertMutationError, AlertTestError, LocalPeer, ReadFailure, Server};
+use crate::api::{
+    AlertMutationError, AlertTestError, ClientGone, LocalPeer, ReadFailure, Server,
+    REQUEST_BODY_TIMEOUT,
+};
 use crate::config::{self, DefinitionInput};
 use crate::executor::ExecutorError;
-use crate::logstore::{Frame, LogStoreError, StreamReader, STDERR, SYSTEM};
+use crate::logstore::{Frame, LogStoreError, Store as LogStore, StreamReader, STDERR, SYSTEM};
 use crate::model::{
     self, rfc3339_nano, sha256_hex, to_go_json, AlertChannel, Definition, Run, KIND_JOB,
     KIND_WORKER, SOURCE_CONFIG,
@@ -49,10 +52,8 @@ use crate::{log_error, log_warn};
 /// Maximum HTTP request body size (1 MiB, matching Go's `http.MaxBytesReader`).
 pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 1 << 20;
 
-/// Post-commit reconciliation bounds (matching Go's `reconcileAttempts` /
-/// `reconcileAttemptTimeout`).
+/// Post-commit reconciliation attempts (matching Go's `reconcileAttempts`).
 const RECONCILE_ATTEMPTS: usize = 4;
-const RECONCILE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// SSE heartbeat interval.
 const STREAM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -230,9 +231,9 @@ fn read_failure_response(method: &str, path: &str, err: ReadFailure) -> Response
 /// and strict JSON decoding (no unknown fields, no trailing JSON values).
 async fn decode_json_body<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, String> {
     let limited = Limited::new(body, MAX_REQUEST_BODY_BYTES);
-    let collected = limited
-        .collect()
+    let collected = tokio::time::timeout(REQUEST_BODY_TIMEOUT, limited.collect())
         .await
+        .map_err(|_| "http: request body was not received in time".to_string())?
         .map_err(|err| format!("http: request body too large or unreadable: {err}"))?;
     let bytes = collected.to_bytes();
     if bytes.is_empty() {
@@ -338,7 +339,7 @@ async fn require_run(
 
 /// Runs post-commit reconciliation detached from caller cancellation, with
 /// bounded retries and exponential backoff matching Go's `reconcileCommitted`.
-async fn reconcile_committed(s: Arc<Server>) -> Result<(), String> {
+pub(crate) async fn reconcile_committed(s: Arc<Server>) -> Result<(), String> {
     let handle = tokio::spawn(async move {
         let Some(reconcile) = s.hooks.reconcile.clone() else {
             return Ok(());
@@ -355,24 +356,18 @@ async fn reconcile_committed(s: Arc<Server>) -> Result<(), String> {
                     .unwrap_or(backoff);
                 tokio::time::sleep(delay).await;
             }
-            match tokio::time::timeout(RECONCILE_ATTEMPT_TIMEOUT, (reconcile)()).await {
-                Ok(Ok(())) => return Ok(()),
-                Ok(Err(err)) => {
+            // The hook bounds its own preparation. Once it has started to replace
+            // workers it may wait out their grace period, and must not be
+            // dropped there: the stopped workers would stay down.
+            match (reconcile)().await {
+                Ok(()) => return Ok(()),
+                Err(err) => {
                     log_warn!(
                         "post-commit reconcile failed",
                         "attempt" => attempt + 1,
                         "error" => &err
                     );
                     last_err = err;
-                }
-                Err(_) => {
-                    let msg = "reconcile timed out".to_string();
-                    log_warn!(
-                        "post-commit reconcile failed",
-                        "attempt" => attempt + 1,
-                        "error" => &msg
-                    );
-                    last_err = msg;
                 }
             }
         }
@@ -1152,15 +1147,21 @@ async fn begin_trigger(
 
 pub(crate) async fn trigger_job(
     State(s): State<Arc<Server>>,
+    Extension(ClientGone(gone)): Extension<ClientGone>,
     Path(name): Path<String>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response<Body> {
     let path_str = format!("/api/v1/jobs/{name}/trigger");
-    let key = headers
-        .get("Idempotency-Key")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let key = headers.get("Idempotency-Key").map_or(&b""[..], |v| v.as_bytes());
+    let Ok(key) = std::str::from_utf8(key) else {
+        // Never fall back to "no key": the caller relies on it to run once.
+        return error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_idempotency_key",
+            "Idempotency-Key must be valid UTF-8",
+        );
+    };
     let request_hash = sha256_hex(name.as_bytes());
 
     let (mut run, replayed) = match begin_trigger(&s, &name, key, &request_hash).await {
@@ -1186,7 +1187,7 @@ pub(crate) async fn trigger_job(
     let query = QueryParams::from_uri(&uri);
     if query.get("wait") == "true" {
         let timeout = Duration::from_secs(timeout_seconds(query.get("timeout")));
-        run = wait_for_run(&s, run, timeout).await;
+        run = wait_for_run(&s, &gone, run, timeout).await;
         if model::is_terminal(&run.status) {
             return json_response(StatusCode::OK, &run);
         }
@@ -1195,7 +1196,12 @@ pub(crate) async fn trigger_job(
     json_response(StatusCode::ACCEPTED, &run)
 }
 
-async fn wait_for_run(s: &Server, mut run: Run, timeout: Duration) -> Run {
+async fn wait_for_run(
+    s: &Server,
+    gone: &CancellationToken,
+    mut run: Run,
+    timeout: Duration,
+) -> Run {
     let deadline = tokio::time::Instant::now() + timeout;
     let poll_interval = s.queued_wait_poll();
     loop {
@@ -1218,6 +1224,7 @@ async fn wait_for_run(s: &Server, mut run: Run, timeout: Duration) -> Run {
             tokio::select! {
                 _ = wait_done => {}
                 _ = s.shutdown_token().cancelled() => return run,
+                _ = gone.cancelled() => return run,
                 _ = tokio::time::sleep_until(deadline) => return run,
             }
         }
@@ -1265,6 +1272,7 @@ async fn wait_for_run(s: &Server, mut run: Run, timeout: Duration) -> Run {
         tokio::select! {
             _ = tokio::time::sleep(poll_interval) => {}
             _ = s.shutdown_token().cancelled() => return run,
+            _ = gone.cancelled() => return run,
             _ = tokio::time::sleep_until(deadline) => return run,
         }
     }
@@ -1860,7 +1868,7 @@ pub(crate) async fn run_log(
     };
 
     let gate = s.read_gate();
-    let _permit = match gate.acquire(LOG_PAGE_COST, READ_ADMIT_WAIT, false).await {
+    let permit = match gate.acquire(LOG_PAGE_COST, READ_ADMIT_WAIT, false).await {
         Ok(p) => p,
         Err(ReadGateError::Busy) => {
             return read_failure_response("GET", &path_str, ReadFailure::Busy);
@@ -1875,7 +1883,9 @@ pub(crate) async fn run_log(
 
     let res = tokio::time::timeout(
         work_timeout,
-        tokio::task::spawn_blocking(move || {
+        s.logs.io().spawn_blocking(move || {
+            // Held by the read itself: one stuck in a stalled disk keeps its slot.
+            let _permit = permit;
             logs.read_stream(&id_q, after, limit, Some(&cancel_clone))
         }),
     )
@@ -1914,15 +1924,20 @@ fn format_raw_frames(frames: &[Frame]) -> Vec<u8> {
 }
 
 async fn read_page_with_timeout(
+    logs: &LogStore,
+    permit: &Arc<ReadPermit>,
     mut reader: StreamReader,
     after: u64,
     work_timeout: Duration,
 ) -> (Option<StreamReader>, Result<Vec<Frame>, ReadFailure>) {
     let work_cancel = CancellationToken::new();
     let cancel_clone = work_cancel.clone();
+    let permit = Arc::clone(permit);
     let res = tokio::time::timeout(
         work_timeout,
-        tokio::task::spawn_blocking(move || {
+        logs.io().spawn_blocking(move || {
+            // Held by the read itself: one stuck in a stalled disk keeps its slot.
+            let _permit = permit;
             let out = reader.read(after, STREAM_PAGE_LIMIT, Some(&cancel_clone));
             (reader, out)
         }),
@@ -1952,7 +1967,7 @@ pub(crate) async fn run_log_raw(
 
     let gate = s.read_gate();
     let permit = match gate.acquire(RAW_PAGE_COST, READ_ADMIT_WAIT, true).await {
-        Ok(p) => p,
+        Ok(p) => Arc::new(p),
         Err(ReadGateError::Busy) => {
             return read_failure_response("GET", &path_str, ReadFailure::Busy);
         }
@@ -1962,7 +1977,7 @@ pub(crate) async fn run_log_raw(
 
     // Read the first page before sending response headers so any pre-output
     // failure (timeout, I/O error) still returns a normal JSON error response.
-    let (maybe_reader, first_res) = read_page_with_timeout(reader, 0, work_timeout).await;
+    let (maybe_reader, first_res) = read_page_with_timeout(&s.logs, &permit, reader, 0, work_timeout).await;
     let first_frames = match first_res {
         Ok(frames) => frames,
         Err(err) => {
@@ -1980,9 +1995,9 @@ pub(crate) async fn run_log_raw(
         let first_chunk = Bytes::from(format_raw_frames(&first_frames));
         let mut after = first_frames.last().map_or(0, |f| f.sequence);
         let run_id = id.clone();
+        let logs = Arc::clone(&s.logs);
 
         tokio::spawn(async move {
-            let _permit = permit;
             if tx.send(Ok(first_chunk)).await.is_err() {
                 return;
             }
@@ -1990,7 +2005,8 @@ pub(crate) async fn run_log_raw(
                 return;
             };
             loop {
-                let (next_reader, res) = read_page_with_timeout(reader, after, work_timeout).await;
+                let (next_reader, res) =
+                    read_page_with_timeout(&logs, &permit, reader, after, work_timeout).await;
                 match res {
                     Ok(frames) => {
                         if frames.is_empty() {
@@ -2095,15 +2111,17 @@ async fn awaiting_start(store: &Arc<store::Store>, id: &str) -> bool {
 }
 
 async fn read_stream_page(
-    sse_read_slots: &Arc<tokio::sync::Semaphore>,
+    s: &Server,
     mut reader: StreamReader,
     after: u64,
 ) -> Result<(StreamReader, Vec<Frame>), LogStoreError> {
-    let _read_permit = sse_read_slots
-        .acquire()
+    let permit = Arc::clone(&s.sse_read_slots)
+        .acquire_owned()
         .await
         .map_err(|err| LogStoreError::Other(err.to_string()))?;
-    tokio::task::spawn_blocking(move || {
+    s.logs.io().spawn_blocking(move || {
+        // Held by the read itself, also after the viewer is gone.
+        let _permit = permit;
         let frames = reader.read(after, STREAM_PAGE_LIMIT, None)?;
         Ok::<_, LogStoreError>((reader, frames))
     })
@@ -2154,7 +2172,7 @@ pub(crate) async fn run_log_stream(
 
     if initial_active.is_none() || initial_active.as_ref().is_some_and(|w| w.sequence() > after) {
         let reader = s.logs.new_stream_reader(&id);
-        match read_stream_page(&s.sse_read_slots, reader, after).await {
+        match read_stream_page(&s, reader, after).await {
             Ok((reader, frames)) => {
                 if !frames.is_empty() {
                     initial_frames = frames;
@@ -2192,7 +2210,7 @@ pub(crate) async fn run_log_stream(
         // Finish draining any remaining initial backlog pages before emitting backlog_done.
         if let Some(mut reader) = reader_opt.take() {
             loop {
-                match read_stream_page(&srv.sse_read_slots, reader, after).await {
+                match read_stream_page(&srv, reader, after).await {
                     Ok((next_reader, frames)) => {
                         if frames.is_empty() {
                             drop(next_reader);
@@ -2257,7 +2275,7 @@ pub(crate) async fn run_log_stream(
             if active.is_none() || active.as_ref().is_some_and(|w| w.sequence() > after) {
                 let mut reader = srv.logs.new_stream_reader(&run_id);
                 loop {
-                    match read_stream_page(&srv.sse_read_slots, reader, after).await {
+                    match read_stream_page(&srv, reader, after).await {
                         Ok((next_reader, frames)) => {
                             if frames.is_empty() {
                                 // Free the zstd decoder while waiting; next poll rebuilds on demand.

@@ -52,8 +52,20 @@ const MAX_BUSY_RETRY: Duration = Duration::from_secs(10);
 /// following. Follow mode retries indefinitely.
 const MAX_BUSY_ATTEMPTS: usize = 5;
 
+/// Restores the default `SIGCHLD` disposition. An ignored one is inherited
+/// across `exec` and makes the kernel reap children itself, so every run would
+/// be recorded as `start_error` whatever its exit code. Go's runtime overrides
+/// it the same way.
+fn reset_child_signal() {
+    // SAFETY: called at process start, before any thread or child exists.
+    unsafe {
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+    }
+}
+
 /// Process entry point called from `src/main.rs`.
 pub fn run_main() -> i32 {
+    reset_child_signal();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if pid1::want_pid1_init(&args) {
         return pid1::run_pid1_init(&args);

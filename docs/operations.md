@@ -143,6 +143,26 @@ are unaffected, and so is the final status: if closing the log fails when a run
 ends, the run keeps its real status (for example `succeeded`) and is marked
 `log_truncated`.
 
+Stalled log storage ([ADR-27](adr/0027-log-io-threads.md)): when writes to the
+log directory hang instead of failing, schedules, timeouts, stops, restarts, the
+API and new runs go on. The daemon logs `log storage is stalled` about 3 seconds
+after the first run that had to wait for its log, and `log storage answers again`
+when it is over. During the stall:
+
+- A run that ends does not wait for its log. It keeps its real status, is marked
+  `log_truncated` with `log_bytes` 0, and its log is completed on disk after the
+  stall, so the log can turn out to be complete after all.
+- Output waits in the child's pipes (64 KiB each on Linux) and is stored after
+  the stall. A child that writes more than that blocks on its own output until
+  then; its timeout and stop still work.
+- After 64 finished runs are waiting for storage, new runs hold their output in
+  their pipes only, and one that ends before the stall does loses it.
+- Reading run logs can fail or time out.
+
+`SIGTERM` during a stall stops all runs as usual, then exits without closing the
+databases (`shutdown step did not finish in time`). Only the disk's own delay can
+hold the process longer. SQLite and the log buffers recover at the next start.
+
 Corrupt buffers: an orphaned chunk that cannot be decoded at all is never
 deleted. It is moved at once to `data/logs/.quarantine/<run>.<chunk>.zst.corrupt`,
 the run's valid chunks are archived (so the run stays readable), and the sweep
@@ -435,8 +455,10 @@ minicrond as a container's process manager:
   that finished under `restart = "never"`; editing the worker itself does. To never give up on a container's main service, set
   `restart_backoff_max` (for example `300`): the worker then keeps restarting
   with exponential backoff instead of retiring.
-- **Time zones.** The binary embeds the IANA time zone database, so
-  definitions may name any zone on minimal images. Child processes still need
+- **Time zones.** Zone rules are read from the system's zoneinfo (`tzdata`),
+  so keep that package current; a reload picks up new rules. The binary also
+  embeds the IANA time zone database, so definitions may name any zone on
+  minimal images, with rules as old as the binary. Child processes still need
   zoneinfo in the image for their own `TZ` handling.
 - **Output.** Job and worker output goes to minicrond's log store (UI, `minicrond
   logs`), not to `docker logs`; only the daemon's own log goes to stderr.

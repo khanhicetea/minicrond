@@ -305,6 +305,9 @@ struct DispatcherInner {
     work: Mutex<WorkState>,
     work_ready_cv: Condvar,
     work_space_cv: Condvar,
+    /// Interrupts a worker's retry backoff. Separate from `work_ready_cv`: a
+    /// sleeping worker must not take the wakeup meant for an idle one.
+    cancel_cv: Condvar,
     lifecycle: Mutex<LifecycleState>,
     lifecycle_cv: Condvar,
     cancelled: AtomicBool,
@@ -371,6 +374,7 @@ impl Dispatcher {
                 busy_workers: 0,
             }),
             work_ready_cv: Condvar::new(),
+            cancel_cv: Condvar::new(),
             work_space_cv: Condvar::new(),
             lifecycle: Mutex::new(LifecycleState {
                 active_threads: 0,
@@ -599,6 +603,7 @@ impl DispatcherInner {
             work.cancelled = true;
             self.work_ready_cv.notify_all();
             self.work_space_cv.notify_all();
+            self.cancel_cv.notify_all();
         }
     }
 
@@ -966,11 +971,7 @@ impl DispatcherInner {
         }
         let deadline = Instant::now() + dur;
         while !w.cancelled {
-            if self
-                .work_ready_cv
-                .wait_until(&mut w, deadline)
-                .timed_out()
-            {
+            if self.cancel_cv.wait_until(&mut w, deadline).timed_out() {
                 break;
             }
         }
@@ -2518,5 +2519,51 @@ mod tests {
         );
         assert_eq!(ch.calls.load(Ordering::SeqCst), 1);
         assert_eq!(d.queue_depth(), 0);
+    }
+
+    /// A worker that waits out a retry must not take the wakeup meant for an
+    /// idle one, or a healthy channel waits for the broken one.
+    #[test]
+    fn test_retry_backoff_does_not_delay_other_batches() {
+        struct FailingChannel(mpsc::Sender<()>);
+        impl Channel for FailingChannel {
+            fn send(&self, _alert: &Alert) -> Result<(), String> {
+                let _ = self.0.send(());
+                Err("network down".into())
+            }
+            fn identity(&self) -> usize {
+                self as *const Self as usize
+            }
+        }
+
+        let d = Dispatcher::new(&[ops_channel(3600)], None).unwrap();
+        let (failed_tx, failed_rx) = mpsc::channel();
+        let bad: Arc<dyn Channel> = Arc::new(FailingChannel(failed_tx));
+        let (good, sent) = CaptureChannel::new();
+        let good: Arc<dyn Channel> = good;
+        let send = |channel: &Arc<dyn Channel>| {
+            d.inner.pending.fetch_add(1, Ordering::SeqCst);
+            d.inner.enqueue_work(vec![Delivery {
+                channel: Arc::clone(channel),
+                alert: Alert {
+                    run: Run::default(),
+                    runs: Vec::new(),
+                },
+                name: "ops".into(),
+                window: Duration::ZERO,
+            }]);
+        };
+
+        send(&bad);
+        failed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        // The first batch starts a second worker, the next one needs it woken.
+        for _ in 0..2 {
+            send(&good);
+            sent.recv_timeout(Duration::from_millis(500))
+                .expect("delivery waited for another channel's retry");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = d.close(Duration::from_millis(50));
     }
 }

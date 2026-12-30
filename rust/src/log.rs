@@ -56,8 +56,13 @@ fn append_value(dst: &mut String, s: &str) {
             '\n' => dst.push_str("\\n"),
             '\r' => dst.push_str("\\r"),
             '\t' => dst.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(dst, "\\x{:02x}", c as u32);
+            // Includes the 8-bit forms of terminal escape sequences (U+0080..).
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+                let _ = if c.is_ascii() {
+                    write!(dst, "\\x{:02x}", c as u32)
+                } else {
+                    write!(dst, "\\u{:04x}", c as u32)
+                };
             }
             c => dst.push(c),
         }
@@ -84,4 +89,22 @@ macro_rules! log_error {
     ($msg:expr $(, $k:expr => $v:expr)* $(,)?) => {
         $crate::log::emit($crate::log::Level::Error, $msg, &[ $( ($k, &$v as &dyn std::fmt::Display) ),* ])
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_cannot_carry_terminal_control_characters() {
+        let quoted = |s: &str| {
+            let mut out = String::new();
+            append_value(&mut out, s);
+            out
+        };
+        assert_eq!(quoted("plain"), "plain");
+        assert_eq!(quoted("tiếng Việt"), "\"tiếng Việt\"");
+        assert_eq!(quoted("a\x1b[31m\x7f"), "\"a\\x1b[31m\\x7f\"");
+        assert_eq!(quoted("a\u{9b}31m\u{85}\u{2028}"), "\"a\\u009b31m\\u0085\\u2028\"");
+    }
 }

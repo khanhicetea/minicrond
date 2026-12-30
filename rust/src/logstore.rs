@@ -14,8 +14,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +31,7 @@ use zstd::zstd_safe::{self, CParameter, DParameter};
 
 use crate::fault;
 use crate::logdb::{self, Chunk as DbChunk, LogDb, LogDbError, RunBatch};
+use crate::logio::LogIo;
 use crate::model::{rfc3339_nano, zero_utc};
 use crate::sqlite::PoolStats;
 
@@ -1785,6 +1786,8 @@ pub struct Store {
     sync_cond: Condvar,
     sync_thread: Mutex<Option<JoinHandle<()>>>,
     sync_pool: SyncPool,
+    /// Threads for the async side's log file I/O, started on first use.
+    io: OnceLock<Arc<LogIo>>,
     flush_mu: Mutex<()>,
     started: SystemTime,
     sync_file_hook: RwLock<Option<SyncFileFn>>,
@@ -1822,7 +1825,7 @@ impl Drop for Store {
             st.deadline = None;
             self.sync_cond.notify_all();
         }
-        self.sync_pool.shutdown();
+        join_unless_canceled(self.sync_pool.stop(), None);
     }
 }
 
@@ -1878,6 +1881,7 @@ impl Store {
             sync_cond: Condvar::new(),
             sync_thread: Mutex::new(None),
             sync_pool: SyncPool::new(),
+            io: OnceLock::new(),
             flush_mu: Mutex::new(()),
             started: SystemTime::now(),
             sync_file_hook: RwLock::new(None),
@@ -2440,17 +2444,18 @@ impl Store {
         Ok(writer)
     }
 
-    /// Opens a writer in degraded capture mode when initial storage creation failed (ADR-8 2A / ADR-16).
-    pub fn open_degraded(
+    /// Registers a run's writer without touching the disk, so this cannot block
+    /// on a stalled one. The run is active from here on. [`Writer::start`]
+    /// creates its first chunk; [`Store::forget`] drops it if that never happens.
+    pub fn open_deferred(
         &self,
         run_id: &str,
         job: &str,
         kind: &str,
         opt: WriterOptions,
-        cause: impl Into<String>,
     ) -> Arc<Writer> {
-        let mut lock = self.lock_run(run_id, true);
-        let lock_arc = Arc::clone(&lock.lock);
+        // The writer keeps this reference until it is closed or forgotten.
+        let lock_ref = self.ref_run_lock(run_id);
         let writer = Arc::new_cyclic(|weak| {
             Writer::new_inner(
                 weak.clone(),
@@ -2461,20 +2466,40 @@ impl Store {
                 self.base(run_id),
                 opt,
                 self.frame_sync.load(Ordering::Relaxed),
-                lock_arc,
+                lock_ref,
             )
         });
-        {
-            let mut inner = writer.mu.lock();
-            writer.enter_degraded_locked(&mut inner, cause.into());
-        }
-        {
-            let mut st = self.mu.lock();
-            st.writers.insert(run_id.to_string(), Arc::clone(&writer));
-        }
-        lock.own_ref = true;
-        drop(lock);
+        self.mu
+            .lock()
+            .writers
+            .insert(run_id.to_string(), Arc::clone(&writer));
         writer
+    }
+
+    /// Drops a writer that was never started. There is nothing on disk to seal.
+    pub fn forget(&self, w: &Arc<Writer>) {
+        let mut st = self.mu.lock();
+        if !st.writers.get(&w.run_id).is_some_and(|cur| Arc::ptr_eq(cur, w)) {
+            return;
+        }
+        st.writers.remove(&w.run_id);
+        if let Some(entry) = st.run_locks.get_mut(&w.run_id) {
+            entry.refs = entry.refs.saturating_sub(1);
+            if entry.refs == 0 {
+                st.run_locks.remove(&w.run_id);
+            }
+        }
+    }
+
+    /// Threads that async code hands all log file I/O to (ADR-27). Their number
+    /// is chosen here at first use; a later change of `durability` keeps it.
+    pub fn io(&self) -> &Arc<LogIo> {
+        self.io.get_or_init(|| LogIo::new(self.is_frame_sync()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_io(&self, io: Arc<LogIo>) {
+        assert!(self.io.set(io).is_ok(), "log threads already started");
     }
 
     /// Finalizes a run's buffer and archives synchronously if a log DB is attached.
@@ -2794,17 +2819,19 @@ impl Store {
         }
     }
 
-    fn stop_sync_timer(&self) {
+    /// Stops the group-sync timer and its helpers. A thread stuck in an fsync
+    /// is left behind once `cancel` triggers, so a stalled disk cannot hold up
+    /// shutdown.
+    fn stop_sync_timer(&self, cancel: Option<&CancellationToken>) {
         {
             let mut st = self.sync_mu.lock();
             st.stopped = true;
             st.deadline = None;
             self.sync_cond.notify_all();
         }
-        if let Some(handle) = self.sync_thread.lock().take() {
-            let _ = handle.join();
-        }
-        self.sync_pool.shutdown();
+        let timer = self.sync_thread.lock().take();
+        join_unless_canceled(timer, cancel);
+        join_unless_canceled(self.sync_pool.stop(), cancel);
     }
 
     // ------------------------------------------------------------------------
@@ -2849,7 +2876,7 @@ impl Store {
             let mut st = self.mu.lock();
             if !st.archiver.running {
                 drop(st);
-                self.stop_sync_timer();
+                self.stop_sync_timer(cancel);
                 return match sync_err {
                     Some(e) => Err(e),
                     None => Ok(()),
@@ -2872,7 +2899,7 @@ impl Store {
         });
         archiver_cancel.cancel();
         if timed_out {
-            self.stop_sync_timer();
+            self.stop_sync_timer(cancel);
             return Err(LogStoreError::Canceled);
         }
 
@@ -2887,7 +2914,7 @@ impl Store {
                 sync_err = Some(e);
             }
         }
-        self.stop_sync_timer();
+        self.stop_sync_timer(cancel);
         match sync_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -4424,32 +4451,31 @@ impl Store {
         // Stage 1: archived chunks, oldest first, keeping running runs' recent tail.
         if let Some(db) = self.get_db() {
             let guard = self.reclaim_guard(&db, cancel);
-            match db.prune_oldest(want, guard, cancel) {
-                Ok(res) => {
-                    if res.chunks > 0 {
-                        if let Err(err) = db.compact(cancel) {
-                            errs.push(format!("compact log archive after pressure prune: {err}"));
-                        }
-                        st.pruned_runs += res.runs;
-                        st.pruned_chunks += res.chunks;
-                        st.pruned_bytes += res.bytes;
-                        st.last_pruned_at = Some(SystemTime::now());
-                        crate::log_warn!(
-                            "log disk pressure: deleted the oldest archived logs before their retention age",
-                            "runs_removed" => res.runs,
-                            "chunks" => res.chunks,
-                            "bytes" => res.bytes,
-                            "wanted_bytes" => want,
-                            "free_bytes" => st.free_bytes,
-                            "log_bytes" => st.usage.log_bytes(),
-                            "budget_bytes" => p.budget_bytes,
-                            "min_free_bytes" => st.min_free_bytes
-                        );
-                    }
+            let (res, err) = db.prune_oldest(want, guard, cancel);
+            if let Some(err) = err {
+                errs.push(format!("prune archived logs under disk pressure: {err}"));
+            }
+            if res.chunks > 0 {
+                // Space returns to the filesystem only after the freed pages
+                // are vacuumed and the WAL is truncated.
+                if let Err(err) = db.compact(cancel) {
+                    errs.push(format!("compact log archive after pressure prune: {err}"));
                 }
-                Err(err) => {
-                    errs.push(format!("prune archived logs under disk pressure: {err}"));
-                }
+                st.pruned_runs += res.runs;
+                st.pruned_chunks += res.chunks;
+                st.pruned_bytes += res.bytes;
+                st.last_pruned_at = Some(SystemTime::now());
+                crate::log_warn!(
+                    "log disk pressure: deleted the oldest archived logs before their retention age",
+                    "runs_removed" => res.runs,
+                    "chunks" => res.chunks,
+                    "bytes" => res.bytes,
+                    "wanted_bytes" => want,
+                    "free_bytes" => st.free_bytes,
+                    "log_bytes" => st.usage.log_bytes(),
+                    "budget_bytes" => p.budget_bytes,
+                    "min_free_bytes" => st.min_free_bytes
+                );
             }
         }
         if is_canceled(cancel) {
@@ -5145,6 +5171,8 @@ pub struct Writer {
     /// Mirror of membership in `store.sync_mu.dirty`, mutated strictly under
     /// `store.sync_mu` so repeated flushes skip locking `sync_mu` altogether.
     dirty_registered: AtomicBool,
+    /// Copy of `WriterInner::seq` for readers that must not wait for `mu`.
+    seq: AtomicU64,
     mu: Mutex<WriterInner>,
     syncs: AtomicI64,
     sync_failing: AtomicBool,
@@ -5188,6 +5216,7 @@ impl Writer {
             frame_sync,
             lock_ref,
             dirty_registered: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
             mu: Mutex::new(WriterInner {
                 file: None,
                 enc: None,
@@ -5283,14 +5312,56 @@ impl Writer {
     }
 
     /// Sequence number of the last accepted frame (0 if none).
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    /// Makes further writes to the open chunk go to `file`.
+    #[cfg(test)]
+    pub(crate) fn replace_file(&self, file: File) -> bool {
+        let mut inner = self.mu.lock();
+        let open = inner.file.is_some();
+        if open {
+            inner.file = Some(Arc::new(file));
+        }
+        open
+    }
+
+    /// Last captured sequence. Lock-free: `mu` is held for as long as a write
+    /// to a stalled disk takes, and async code calls this.
     pub fn sequence(&self) -> u64 {
-        self.mu.lock().seq
+        self.seq.load(Ordering::Acquire)
     }
 
     /// Returns `(total_raw_bytes, truncated)`.
     pub fn stats(&self) -> (i64, bool) {
         let inner = self.mu.lock();
         (inner.total, inner.truncated)
+    }
+
+    /// Creates the first chunk of a writer from [`Store::open_deferred`]. When
+    /// that fails, the writer discards output until log storage recovers
+    /// (ADR-8 2A / ADR-16: it never blocks execution).
+    pub fn start(&self) {
+        let _run_guard = self.lock_run_timed();
+        let mut inner = self.lock_mu_timed();
+        if inner.chunk > 0 || inner.closed || inner.degraded {
+            return;
+        }
+        let res = if valid_run_id(&self.run_id) {
+            self.rotate_locked(&mut inner)
+        } else {
+            Err(LogStoreError::InvalidRunId(self.run_id.clone()))
+        };
+        if let Err(err) = res {
+            crate::log_error!(
+                "opening run logs failed; the run executes and its output is discarded until log storage recovers",
+                "run" => self.run_id,
+                "job" => self.job,
+                "error" => err
+            );
+            self.enter_degraded_locked(&mut inner, err.to_string());
+        }
     }
 
     /// Reports the writer's capture health.
@@ -5934,6 +6005,7 @@ impl Writer {
 
         inner.seq += 1;
         let seq = inner.seq;
+        self.seq.store(seq, Ordering::Release);
         if inner.plain && inner.plain_blk < 0 {
             inner.plain_blk = inner.plain_img.len() as isize;
             inner.plain_img.extend_from_slice(&[0, 0, 0]);
@@ -5991,6 +6063,12 @@ impl Writer {
                 inner.total -= frame_size as i64;
                 inner.buffered -= frame_size as i64;
             }
+            // The file may hold part of a block, and the encoder has moved past
+            // output that was never stored: nothing may follow in this chunk.
+            // Capture continues in a new one.
+            inner.enc = None;
+            inner.file = None;
+            self.index_abandoned_chunk_locked(inner);
             return Err(LogStoreError::Io(err));
         }
         inner.last_stored = inner.seq;
@@ -6705,15 +6783,29 @@ impl SyncPool {
         job
     }
 
-    fn shutdown(&self) {
-        let handles = {
-            let mut st = self.inner.mu.lock();
-            st.stopped = true;
-            self.inner.cond.notify_all();
-            std::mem::take(&mut st.handles)
-        };
-        for h in handles {
-            let _ = h.join();
+    /// Tells the helpers to exit and returns them for joining.
+    fn stop(&self) -> Vec<JoinHandle<()>> {
+        let mut st = self.inner.mu.lock();
+        st.stopped = true;
+        self.inner.cond.notify_all();
+        std::mem::take(&mut st.handles)
+    }
+}
+
+/// Joins `threads`, or detaches the ones still running when `cancel` triggers.
+fn join_unless_canceled(
+    threads: impl IntoIterator<Item = JoinHandle<()>>,
+    cancel: Option<&CancellationToken>,
+) {
+    for handle in threads {
+        while cancel.is_some() && !handle.is_finished() {
+            if is_canceled(cancel) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        if cancel.is_none() || handle.is_finished() {
+            let _ = handle.join();
         }
     }
 }
@@ -7190,13 +7282,14 @@ mod tests {
             .capture_retry_max_ns
             .store(Duration::from_millis(20).as_nanos() as i64, Ordering::Relaxed);
 
-        let w = store.open_degraded(
-            "deg1",
-            "j",
-            KIND_JOB,
-            WriterOptions::default(),
-            "disk full",
-        );
+        // A file in the way of the first chunk makes opening the log fail.
+        let in_the_way = store.root.join("deg1.000001.zst");
+        fs::write(&in_the_way, b"").unwrap();
+        let w = store.open_deferred("deg1", "j", KIND_JOB, WriterOptions::default());
+        assert!(store.active("deg1").is_some());
+        assert_eq!(store.capture_failures(), 0);
+        w.start();
+        fs::remove_file(&in_the_way).unwrap();
         assert_eq!(store.capture_failures(), 1);
         assert!(w.capture_status().degraded);
 
@@ -8068,5 +8161,96 @@ mod tests {
         store.close("mid1").unwrap();
         store.close("fs_pipe").unwrap();
         store.stop_archiver(None).unwrap();
+    }
+
+    /// A failed write can leave part of a block in the file, or a gap in the
+    /// zstd stream. Output that follows must not go into that chunk, or
+    /// everything already stored in it becomes unreadable.
+    #[test]
+    fn failed_system_write_keeps_earlier_output_readable() {
+        for lines in [20usize, 2000] {
+            let dir = TempDir::new().unwrap();
+            let store = Store::new(dir.path().join("logs")).unwrap();
+            let w = store
+                .open("torn", "j", KIND_JOB, WriterOptions::default())
+                .unwrap();
+            let mut parser = w.new_pipe_parser(STDOUT);
+            for i in 0..lines {
+                let line = format!("before {i}\n");
+                w.write_pipe_chunk(&mut parser, line.as_bytes(), false).unwrap();
+            }
+
+            // One write fails after storing a few bytes; the next would work.
+            let good = {
+                let mut inner = w.mu.lock();
+                let path = chunk_path(&w.base, inner.chunk);
+                inner.file.replace(Arc::new(File::open(path).unwrap())).unwrap()
+            };
+            assert!(w.write(SYSTEM, b"stop requested", 0).is_err());
+            (&*good).write_all(&[0x54, 0x01]).unwrap();
+            {
+                let mut inner = w.mu.lock();
+                if inner.file.is_some() {
+                    inner.file = Some(good);
+                }
+            }
+            for i in 0..50 {
+                let line = format!("after {i}\n");
+                w.write_pipe_chunk(&mut parser, line.as_bytes(), false).unwrap();
+            }
+            store.close("torn").unwrap();
+
+            let frames = store.read("torn", 0, lines + 100, None).unwrap();
+            let before = frames.iter().filter(|f| f.payload.starts_with(b"before")).count();
+            assert_eq!(before, lines, "earlier output lost");
+        }
+    }
+
+    /// The deadline bounds the whole stop, also when the disk never answers an
+    /// fsync: a hung shutdown ends in SIGKILL.
+    #[test]
+    fn stop_archiver_honors_deadline_with_stalled_fsync() {
+        for (writers, timer_running) in [(1usize, true), (4, false)] {
+            let dir = TempDir::new().unwrap();
+            let store = Store::new(dir.path().join("logs")).unwrap();
+            let released = Arc::new(AtomicBool::new(false));
+            let entered = Arc::new(AtomicBool::new(false));
+            let (rel, ent) = (Arc::clone(&released), Arc::clone(&entered));
+            *store.sync_file_hook.write() = Some(Arc::new(move |_: &File| {
+                ent.store(true, Ordering::SeqCst);
+                while !rel.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            }));
+            if timer_running {
+                store.set_group_sync(Duration::from_millis(100), 1 << 20);
+            }
+            for i in 0..writers {
+                let w = store
+                    .open(&format!("run{i}"), "j", KIND_JOB, WriterOptions::default())
+                    .unwrap();
+                let mut parser = w.new_pipe_parser(STDOUT);
+                w.write_pipe_chunk(&mut parser, b"line\n", false).unwrap();
+            }
+            while timer_running && !entered.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+
+            let cancel = CancellationToken::new();
+            let (stop_store, stop_cancel) = (Arc::clone(&store), cancel.clone());
+            let stop = thread::spawn(move || stop_store.stop_archiver(Some(&stop_cancel)));
+            thread::sleep(Duration::from_millis(200));
+            cancel.cancel();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !stop.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let in_time = stop.is_finished();
+            released.store(true, Ordering::SeqCst);
+            let res = stop.join().unwrap();
+            assert!(in_time, "stop waited for the disk ({writers} writers)");
+            assert!(matches!(res, Err(LogStoreError::Canceled)), "res={res:?}");
+        }
     }
 }

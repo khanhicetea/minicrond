@@ -7,14 +7,15 @@
 //!
 //! Architecture invariants:
 //! - Zero per-child OS threads and zero polling: child stdout/stderr pipes use
-//!   `pipe2(O_CLOEXEC)` + `O_NONBLOCK` + a single combined `pump_pipes` Tokio
-//!   task with stack-allocated `MaybeUninit` read buffers and coalesced
+//!   `pipe2(O_CLOEXEC)` + `O_NONBLOCK` + a single combined `RunLogTask::pump`
+//!   with stack-allocated `MaybeUninit` read buffers and coalesced
 //!   non-blocking `read(2)` calls; child exit uses Linux `pidfd_open(PIDFD_NONBLOCK)`
 //!   + `AsyncFd` + direct `wait4(WNOHANG, rusage)` reaping inline in `execute_run`.
 //! - Hot metadata writes (`create_run`, `start_run`, `finish_run`) route through
 //!   `Store`'s lazy `"minicrond-meta-writer"` async actor with timeouts; cold
-//!   blocking calls and `seal_logs` stay in `spawn_blocking` (bounded by
-//!   timeouts) so a stalled disk/DB never stalls Tokio's reactor.
+//!   blocking calls stay in `spawn_blocking`, and all log file I/O of a run
+//!   stays in its `RunLogTask` on the log threads (ADR-27). Every wait for them
+//!   is bounded, so a stalled disk/DB never stalls Tokio's reactor.
 //! - Background tasks (`finalize_loop`, `queue_loop`, `retry_loop`) start lazily
 //!   only when first needed (zero idle tasks/threads/wakeups).
 //! - Execution first (ADR-16), `on_history_unavailable = "skip"` (ADR-19),
@@ -28,6 +29,7 @@ use std::fs::{self, File};
 use std::future::Future;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::panic::AssertUnwindSafe;
@@ -44,10 +46,11 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
-use tokio::sync::{oneshot, watch, Notify, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::fault;
+use crate::logio::Waited;
 use crate::logstore::{self, Store as LogStore, Writer, WriterOptions};
 use crate::model::{self, Definition, ResourceUsage, Run};
 use crate::procstats;
@@ -71,16 +74,13 @@ const CREATE_RUN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bounds the running-state write that follows a spawn.
 const START_PERSIST_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Bounds sealing a run's log writer in `spawn_blocking` so a stalled log disk
-/// never stalls run completion (ADR-16).
+/// Bounds sealing a run's log so a slow log disk never stalls run completion
+/// (ADR-16).
 const SEAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bounds how long shutdown waits for runs to finish cleanup after its deadline
 /// has forced them to stop.
 const FORCED_RUN_JOIN: Duration = Duration::from_secs(3);
-
-/// Bounds how long the startup gate and run cleanup wait for a system-line write.
-const DEFAULT_SYSTEM_WRITE_JOIN: Duration = Duration::from_secs(5);
 
 /// Bounds post-exit pipe draining when descendants keep stdout/stderr open.
 const POST_EXIT_PIPE_DRAIN: Duration = Duration::from_secs(5);
@@ -107,6 +107,10 @@ const MAX_ENV_FILE_BYTES: u64 = 1 << 20;
 /// Maximum pipe chunks read in one readiness turn before yielding back to Tokio,
 /// preventing a saturated pipe from starving timeouts or stop signals.
 const MAX_PIPE_CHUNKS_PER_TURN: usize = 4;
+
+/// Reads per pipe when it is closed before EOF: what a full pipe holds and then
+/// some, but not without end for a descendant that keeps writing.
+const CLOSE_DRAIN_CHUNKS: usize = 16;
 
 // ============================================================================
 // Errors & Options
@@ -605,11 +609,7 @@ type OnRunStoredCb = Arc<dyn Fn(String) + Send + Sync>;
 #[cfg(test)]
 type FinishHook = Arc<dyn Fn(&str) -> Result<(), StoreError> + Send + Sync>;
 #[cfg(test)]
-type SealHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
-#[cfg(test)]
 type SystemLogHook = Arc<dyn Fn(&Writer, &str, &str) + Send + Sync>;
-#[cfg(test)]
-type PipeHook = Arc<dyn Fn(&Writer, logstore::Stream, OwnedFd) -> Result<(), String> + Send + Sync>;
 #[cfg(test)]
 type CurrentUserHook = Arc<dyn Fn() -> Result<PasswdEntry, String> + Send + Sync>;
 
@@ -671,13 +671,7 @@ pub struct Service {
     #[cfg(test)]
     finish_hook: Mutex<Option<FinishHook>>,
     #[cfg(test)]
-    seal_hook: Mutex<Option<SealHook>>,
-    #[cfg(test)]
     system_log_hook: Mutex<Option<SystemLogHook>>,
-    #[cfg(test)]
-    system_write_join_override: Mutex<Option<Duration>>,
-    #[cfg(test)]
-    pipe_hook: Mutex<Option<PipeHook>>,
     #[cfg(test)]
     current_user_hook: Mutex<Option<CurrentUserHook>>,
 }
@@ -703,11 +697,28 @@ impl Drop for AdmissionGuard {
 struct SlotGuard {
     svc: Arc<Service>,
     armed: bool,
+    /// Wake the queue loop when the slot is given back.
+    wake: bool,
 }
 
 impl SlotGuard {
     fn new(svc: Arc<Service>) -> Self {
-        Self { svc, armed: true }
+        Self {
+            svc,
+            armed: true,
+            wake: true,
+        }
+    }
+
+    /// Guard for a slot taken by the queue loop itself. Giving it back must not
+    /// wake the loop: that would end its own backoff at once and spin while the
+    /// database keeps failing.
+    fn for_drain(svc: Arc<Service>) -> Self {
+        Self {
+            svc,
+            armed: true,
+            wake: false,
+        }
     }
 
     fn disarm(&mut self) {
@@ -717,8 +728,13 @@ impl SlotGuard {
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
-        if self.armed {
+        if !self.armed {
+            return;
+        }
+        if self.wake {
             self.svc.release_slot();
+        } else {
+            self.svc.capacity.add_permits(1);
         }
     }
 }
@@ -875,13 +891,7 @@ impl Service {
             #[cfg(test)]
             finish_hook: Mutex::new(None),
             #[cfg(test)]
-            seal_hook: Mutex::new(None),
-            #[cfg(test)]
             system_log_hook: Mutex::new(None),
-            #[cfg(test)]
-            system_write_join_override: Mutex::new(None),
-            #[cfg(test)]
-            pipe_hook: Mutex::new(None),
             #[cfg(test)]
             current_user_hook: Mutex::new(None),
         })
@@ -1844,20 +1854,10 @@ impl Service {
             max_line: self.max_line,
             drop_new: d.log_on_full == "drop_new",
         };
-        let writer = match self.logs.open(&r.id, &d.name, &d.kind, writer_opt) {
-            Ok(w) => w,
-            Err(err) => {
-                // ADR-8 2A / ADR-16: log storage failure never blocks execution.
-                log_error!(
-                    "opening run logs failed; the run executes and its output is discarded until log storage recovers",
-                    "run" => &r.id,
-                    "job" => &d.name,
-                    "error" => &err
-                );
-                self.logs
-                    .open_degraded(&r.id, &d.name, &d.kind, writer_opt, err.to_string())
-            }
-        };
+        // Touches no disk: the run's log task creates the file (ADR-27).
+        let writer = self
+            .logs
+            .open_deferred(&r.id, &d.name, &d.kind, writer_opt);
 
         let active = ActiveRun::new(r.id.clone(), Arc::clone(&d), !recorded);
         let refused_closing = {
@@ -1871,13 +1871,7 @@ impl Service {
             }
         };
         if refused_closing {
-            if let Err(seal_err) = self.seal_logs(&r.id).await {
-                log_error!(
-                    "finalizing refused-run logs failed",
-                    "run" => &r.id,
-                    "error" => &seal_err
-                );
-            }
+            self.logs.forget(&writer);
             self.drop_finalizer(&r.id);
             if recorded {
                 if let Err(finish_err) = self
@@ -1910,9 +1904,15 @@ impl Service {
         if let Some(ref mut sg) = slot {
             sg.disarm();
         }
+        let log = RunLog::new(
+            Arc::clone(&self.logs),
+            writer,
+            #[cfg(test)]
+            self.system_log_hook.lock().clone(),
+        );
         let svc = self.arc_self();
         tokio::spawn(async move {
-            svc.execute(r, d, writer, active).await;
+            svc.execute(r, d, log, active).await;
         });
         Ok(())
     }
@@ -1921,7 +1921,7 @@ impl Service {
         self: Arc<Self>,
         mut r: Run,
         d: Arc<Definition>,
-        w: Arc<Writer>,
+        mut log: RunLog,
         a: Arc<ActiveRun>,
     ) {
         let _cleanup = ActiveCleanupGuard {
@@ -1931,7 +1931,7 @@ impl Service {
         };
 
         let res = CatchUnwindFuture(AssertUnwindSafe(
-            self.execute_run(&mut r, &d, &w, &a),
+            self.execute_run(&mut r, &d, &mut log, &a),
         ))
         .await;
 
@@ -1951,14 +1951,7 @@ impl Service {
                     let _ = tokio::task::spawn_blocking(move || reap_wait4(pgid)).await;
                 }
             }
-            let (bytes, truncated) = w.stats();
-            if let Err(seal_err) = self.seal_logs(&r.id).await {
-                log_error!(
-                    "finalizing panicked-run logs failed",
-                    "run" => &r.id,
-                    "error" => &seal_err
-                );
-            }
+            let LogEnd { bytes, truncated } = log.finish(pgid).await;
             self.complete(
                 &mut r,
                 &d,
@@ -1984,13 +1977,13 @@ impl Service {
         &self,
         r: &mut Run,
         d: &Arc<Definition>,
-        w: &Arc<Writer>,
+        log: &mut RunLog,
         a: &Arc<ActiveRun>,
     ) {
         let spec = match self.build_command_spec(d, r) {
             Ok(spec) => spec,
             Err(err) => {
-                self.finish_start_error(r, d, a, w, &err).await;
+                self.finish_start_error(r, d, a, log, &err).await;
                 return;
             }
         };
@@ -1999,7 +1992,7 @@ impl Service {
             Ok(p) => p,
             Err(err) => {
                 drop(spec);
-                self.finish_start_error(r, d, a, w, &err.to_string()).await;
+                self.finish_start_error(r, d, a, log, &err.to_string()).await;
                 return;
             }
         };
@@ -2007,7 +2000,7 @@ impl Service {
             Ok(p) => p,
             Err(err) => {
                 drop(spec);
-                self.finish_start_error(r, d, a, w, &err.to_string()).await;
+                self.finish_start_error(r, d, a, log, &err.to_string()).await;
                 return;
             }
         };
@@ -2023,7 +2016,7 @@ impl Service {
             Ok(c) => c,
             Err(err) => {
                 drop(spec);
-                self.finish_start_error(r, d, a, w, &err.to_string()).await;
+                self.finish_start_error(r, d, a, log, &err.to_string()).await;
                 return;
             }
         };
@@ -2052,63 +2045,13 @@ impl Service {
             mon.1 = start_id.clone();
         }
 
-        // In batch durability mode (`!w.is_frame_sync()`) without a test hook,
-        // `write_system` only appends to the open chunk buffer (no fsync), so
-        // calling it directly before spawning `pump_pipes` guarantees startup
-        // line ordering with zero extra tasks, channels, or 5 s timers.
-        #[cfg(test)]
-        let has_sys_hook = self.system_log_hook.lock().is_some();
-        #[cfg(not(test))]
-        let has_sys_hook = false;
+        // The spec holds the child's whole environment; a worker would keep it
+        // in memory for as long as it runs.
+        let start_msg = spec.start_msg.to_string();
+        drop(spec);
 
-        let (start_done_rx, pump_ready_rx) = if !w.is_frame_sync() && !has_sys_hook {
-            write_system(w, &r.id, spec.start_msg.as_ref());
-            drop(spec);
-            (None, None)
-        } else {
-            let (start_done_tx, start_done_rx) = watch::channel(false);
-            {
-                let svc = self.arc_self();
-                let w_clone = Arc::clone(w);
-                let run_id = r.id.clone();
-                let msg = spec.start_msg.into_owned();
-                tokio::task::spawn_blocking(move || {
-                    let _ = fault::call(|| -> Result<(), ()> {
-                        svc.sys_log_sync(&w_clone, &run_id, &msg);
-                        Ok(())
-                    });
-                    start_done_tx.send_replace(true);
-                });
-            }
-            let (pump_ready_tx, pump_ready_rx) = watch::channel(false);
-            {
-                let svc = self.arc_self();
-                let run_id = r.id.clone();
-                let mut rx = start_done_rx.clone();
-                tokio::spawn(async move {
-                    svc.join_bounded(&mut rx, &run_id, "start-up system line before output")
-                        .await;
-                    pump_ready_tx.send_replace(true);
-                });
-            }
-            (Some(start_done_rx), Some(pump_ready_rx))
-        };
-
-        // Spawn single combined stdout+stderr pipe pump task (2-task hook path
-        // only under `#[cfg(test)]` when `pipe_hook` is installed).
-        let (pipe_cancel_tx, pipe_cancel_rx) = oneshot::channel::<()>();
-        let mut pipe_cancel_tx = Some(pipe_cancel_tx);
-        let (pump_err_tx, pump_err_rx) = oneshot::channel::<String>();
-        let mut pump_err_rx = Some(pump_err_rx);
-
-        let mut pump_handle = self.spawn_pipe_pump(
-            Arc::clone(w),
-            stdout_r,
-            stderr_r,
-            pump_ready_rx,
-            pipe_cancel_rx,
-            pump_err_tx,
-        );
+        // From here the log threads own the run's log: start line, output, seal.
+        let mut pump_err_rx = Some(log.start(start_msg, Some([stdout_r, stderr_r])));
 
         // Inline child-exit watcher (zero extra task/oneshot, direct wait4(WNOHANG)).
         let mut waiter = ChildWaiter::new(pid, &a.reaped);
@@ -2167,7 +2110,6 @@ impl Service {
         let mut stop_rx = a.stop_tx.subscribe();
         let exit_res: Result<ExitResult, io::Error>;
         let mut cause: Option<RunCause> = None;
-        let mut pump_failed = false;
 
         let has_timeout = timeout_deadline.is_some();
         let timeout_sleep = match timeout_deadline {
@@ -2201,12 +2143,10 @@ impl Service {
                 pump_res = poll_opt_oneshot(&mut pump_err_rx), if pump_err_rx.is_some() => {
                     pump_err_rx = None;
                     if let Ok(pump_err) = pump_res {
-                        pump_failed = true;
                         log_error!("run log pump failed", "run" => &r.id, "error" => &pump_err);
                         exit_res = self
                             .stop_with_note(
-                                w,
-                                &r.id,
+                                log,
                                 "log pump error; stopping process",
                                 pgid,
                                 d.grace,
@@ -2217,14 +2157,13 @@ impl Service {
                             .await;
                         break;
                     }
-                    // `Err(RecvError)` means `pump_pipes` reached EOF cleanly.
+                    // `Err(RecvError)` means the log task is gone.
                 }
                 _ = &mut timeout_sleep, if has_timeout => {
                     cause = Some(RunCause::Timeout);
                     exit_res = self
                         .stop_with_note(
-                            w,
-                            &r.id,
+                            log,
                             "timeout reached, stopping",
                             pgid,
                             d.grace,
@@ -2254,8 +2193,7 @@ impl Service {
                     };
                     exit_res = self
                         .stop_with_note(
-                            w,
-                            &r.id,
+                            log,
                             "stop requested",
                             pgid,
                             grace,
@@ -2279,47 +2217,23 @@ impl Service {
             }
         }
 
-        // Drain any pump error that raced with child exit before dropping `pump_err_rx`
-        // (subsequent post-exit errors are returned directly via `pump_handle`).
+        // A pump error that raced with child exit. The log task keeps and reports
+        // later ones itself, because its send fails once this side is closed.
         if let Some(mut rx) = pump_err_rx.take() {
+            rx.close();
             if let Ok(pump_err) = rx.try_recv() {
-                pump_failed = true;
                 log_error!("run log pump failed", "run" => &r.id, "error" => &pump_err);
-                write_system(w, &r.id, &format!("log pump error: {pump_err}"));
+                log.note(format!("log pump error: {pump_err}"));
             }
+        }
+        if let Some(ref err_msg) = start_err {
+            log.note(format!("start error: {err_msg}"));
         }
 
-        // Drain remaining pipe bytes up to POST_EXIT_PIPE_DRAIN (5 s). Check
-        // `is_finished()` first so fast jobs whose pipes already reached EOF
-        // never arm a timer.
-        let pump_post_errs = if pump_handle.is_finished() {
-            pump_handle
-                .await
-                .unwrap_or_else(|e| vec![format!("pump task join: {e}")])
-        } else {
-            let drain_deadline = tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN;
-            match tokio::time::timeout_at(drain_deadline, &mut pump_handle).await {
-                Ok(join_res) => {
-                    join_res.unwrap_or_else(|e| vec![format!("pump task join: {e}")])
-                }
-                Err(_) => {
-                    write_system(w, &r.id, "log pipes still held by descendants; closing");
-                    kill_group(pgid, libc::SIGKILL);
-                    if let Some(tx) = pipe_cancel_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    pump_handle
-                        .await
-                        .unwrap_or_else(|e| vec![format!("pump task join: {e}")])
-                }
-            }
-        };
-        drop(pipe_cancel_tx);
-        for pump_err in pump_post_errs {
-            pump_failed = true;
-            log_error!("run log pump failed", "run" => &r.id, "error" => &pump_err);
-            write_system(w, &r.id, &format!("log pump error: {pump_err}"));
-        }
+        // Drain and close the log BEFORE persisting terminal state so a wait=true
+        // reader never observes a finished run with an unfinalized tail (unless
+        // log storage is stalled: the run does not wait for that, ADR-16).
+        let LogEnd { bytes, truncated } = log.finish(pgid).await;
 
         // Ensure no surviving descendants remain in the process group.
         if group_alive(pgid) {
@@ -2338,40 +2252,10 @@ impl Service {
                 "job" => &d.name,
                 "error" => err_msg
             );
-            let (noted_tx, mut noted_rx) = watch::channel(false);
-            let svc = self.arc_self();
-            let w_clone = Arc::clone(w);
-            let run_id = r.id.clone();
-            let msg = format!("start error: {err_msg}");
-            tokio::task::spawn_blocking(move || {
-                svc.sys_log_sync(&w_clone, &run_id, &msg);
-                noted_tx.send_replace(true);
-            });
-            self.join_bounded(&mut noted_rx, &r.id, "start-error system line")
-                .await;
             status = "failed".to_string();
             reason = "start_error".to_string();
             code = None;
             signal = String::new();
-        }
-
-        if let Some(mut start_done_join) = start_done_rx {
-            self.join_bounded(&mut start_done_join, &r.id, "start-up system line")
-                .await;
-        }
-
-        // Close the log sink BEFORE persisting terminal state so a wait=true
-        // reader never observes a finished run with an unfinalized tail.
-        let (bytes, mut truncated) = w.stats();
-        truncated = truncated || pump_failed;
-        if let Err(seal_err) = self.seal_logs(&r.id).await {
-            // ADR-8 2A: log-storage failure never changes execution status.
-            log_error!(
-                "finalizing run logs failed; keeping execution status, marking logs truncated",
-                "run" => &r.id,
-                "error" => &seal_err
-            );
-            truncated = true;
         }
 
         self.complete(
@@ -2462,95 +2346,12 @@ impl Service {
         Ok(())
     }
 
-    fn spawn_pipe_pump(
-        &self,
-        writer: Arc<Writer>,
-        stdout_r: OwnedFd,
-        stderr_r: OwnedFd,
-        ready: Option<watch::Receiver<bool>>,
-        cancel_rx: oneshot::Receiver<()>,
-        err_tx: oneshot::Sender<String>,
-    ) -> tokio::task::JoinHandle<Vec<String>> {
-        #[cfg(test)]
-        {
-            let hook = self.pipe_hook.lock().clone();
-            if let Some(hook) = hook {
-                return tokio::spawn(async move {
-                    if let Some(mut rdy) = ready {
-                        let _ = rdy.wait_for(|&r| r).await;
-                    }
-                    let mut err_tx = Some(err_tx);
-                    let mut post_errs = Vec::new();
-                    let w1 = Arc::clone(&writer);
-                    let h1 = Arc::clone(&hook);
-                    let t1 = tokio::spawn(async move {
-                        tokio::task::spawn_blocking(move || h1(&w1, logstore::STDOUT, stdout_r))
-                            .await
-                            .map_err(|e| format!("pipe hook join: {e}"))?
-                    });
-                    let w2 = writer;
-                    let h2 = hook;
-                    let t2 = tokio::spawn(async move {
-                        tokio::task::spawn_blocking(move || h2(&w2, logstore::STDERR, stderr_r))
-                            .await
-                            .map_err(|e| format!("pipe hook join: {e}"))?
-                    });
-                    for res in [t1.await, t2.await] {
-                        let err_msg = match res {
-                            Ok(Ok(())) => None,
-                            Ok(Err(e)) => Some(e),
-                            Err(e) => Some(format!("pipe hook task failed: {e}")),
-                        };
-                        if let Some(e) = err_msg {
-                            if let Some(tx) = err_tx.take() {
-                                if let Err(unsent) = tx.send(e) {
-                                    post_errs.push(unsent);
-                                }
-                            } else {
-                                post_errs.push(e);
-                            }
-                        }
-                    }
-                    drop(cancel_rx);
-                    post_errs
-                });
-            }
-        }
-
-        tokio::spawn(async move {
-            let mut err_tx = Some(err_tx);
-            let res = CatchUnwindFuture(AssertUnwindSafe(pump_pipes(
-                writer,
-                stdout_r,
-                stderr_r,
-                ready,
-                cancel_rx,
-                &mut err_tx,
-            )))
-            .await;
-            match res {
-                Ok(post_errs) => post_errs,
-                Err(panic_msg) => {
-                    let msg = format!("panic: {panic_msg}");
-                    if let Some(tx) = err_tx.take() {
-                        match tx.send(msg) {
-                            Ok(()) => Vec::new(),
-                            Err(unsent) => vec![unsent],
-                        }
-                    } else {
-                        vec![msg]
-                    }
-                }
-            }
-        })
-    }
-
     async fn finish_start_error(
         &self,
         r: &mut Run,
         d: &Arc<Definition>,
         a: &ActiveRun,
-        w: &Writer,
+        log: &mut RunLog,
         err_msg: &str,
     ) {
         log_error!(
@@ -2559,16 +2360,8 @@ impl Service {
             "job" => &d.name,
             "error" => err_msg
         );
-        write_system(w, &r.id, &format!("start error: {err_msg}"));
-        let (bytes, mut truncated) = w.stats();
-        if let Err(seal_err) = self.seal_logs(&r.id).await {
-            log_error!(
-                "finalizing failed-run logs failed",
-                "run" => &r.id,
-                "error" => &seal_err
-            );
-            truncated = true;
-        }
+        log.start(format!("start error: {err_msg}"), None);
+        let LogEnd { bytes, truncated } = log.finish(0).await;
         self.complete(
             r,
             d,
@@ -2808,23 +2601,12 @@ impl Service {
         }
     }
 
-    fn sys_log_sync(&self, w: &Writer, run_id: &str, message: &str) {
-        #[cfg(test)]
-        {
-            let hook = self.system_log_hook.lock().clone();
-            if let Some(hook) = hook {
-                hook(w, run_id, message);
-                return;
-            }
-        }
-        write_system(w, run_id, message);
-    }
-
+    /// Terminates the process group. The note goes to the log threads first, so
+    /// log I/O never delays the signal.
     #[allow(clippy::too_many_arguments)]
     async fn stop_with_note(
         &self,
-        w: &Arc<Writer>,
-        run_id: &str,
+        log: &RunLog,
         note: &str,
         pgid: i32,
         grace_secs: i64,
@@ -2832,84 +2614,8 @@ impl Service {
         waiter: &mut ChildWaiter<'_>,
         force: &CancellationToken,
     ) -> Result<ExitResult, io::Error> {
-        let (noted_tx, mut noted_rx) = watch::channel(false);
-        {
-            let svc = self.arc_self();
-            let w_clone = Arc::clone(w);
-            let run_id_s = run_id.to_string();
-            let note_s = note.to_string();
-            tokio::task::spawn_blocking(move || {
-                svc.sys_log_sync(&w_clone, &run_id_s, &note_s);
-                noted_tx.send_replace(true);
-            });
-        }
-        let res = stop_group(pgid, grace_secs, stop_signal, waiter, force).await;
-        self.join_bounded(&mut noted_rx, run_id, "stop system line")
-            .await;
-        res
-    }
-
-    async fn join_bounded(&self, rx: &mut watch::Receiver<bool>, run_id: &str, what: &str) {
-        if *rx.borrow() {
-            return;
-        }
-        #[cfg(test)]
-        let limit = self
-            .system_write_join_override
-            .lock()
-            .unwrap_or(DEFAULT_SYSTEM_WRITE_JOIN);
-        #[cfg(not(test))]
-        let limit = DEFAULT_SYSTEM_WRITE_JOIN;
-
-        if tokio::time::timeout(limit, rx.wait_for(|&done| done))
-            .await
-            .is_err()
-        {
-            log_error!(
-                "log sink stalled; not waiting for system line write",
-                "run" => run_id,
-                "write" => what
-            );
-        }
-    }
-
-    /// Seals a run's log writer. In healthy batch durability (no fsync in
-    /// `seal`, ADR-20), runs inline to eliminate the final blocking-pool handoff
-    /// per run; in `frame` durability, when storage is degraded, or under a test
-    /// `seal_hook`, runs in `spawn_blocking` bounded by `SEAL_TIMEOUT` (ADR-16).
-    async fn seal_logs(&self, id: &str) -> Result<(), String> {
-        #[cfg(test)]
-        {
-            let hook = self.seal_hook.lock().clone();
-            if let Some(hook) = hook {
-                let id_s = id.to_string();
-                return match tokio::time::timeout(
-                    SEAL_TIMEOUT,
-                    tokio::task::spawn_blocking(move || hook(&id_s)),
-                )
-                .await
-                {
-                    Ok(Ok(res)) => res,
-                    Ok(Err(e)) => Err(format!("seal hook join: {e}")),
-                    Err(_) => Err("seal logs timed out".to_string()),
-                };
-            }
-        }
-        if !self.logs.is_frame_sync() && !self.health.down.load(Ordering::Acquire) {
-            return self.logs.seal(id).map_err(|e| e.to_string());
-        }
-        let logs = Arc::clone(&self.logs);
-        let id_s = id.to_string();
-        match tokio::time::timeout(
-            SEAL_TIMEOUT,
-            tokio::task::spawn_blocking(move || logs.seal(&id_s).map_err(|e| e.to_string())),
-        )
-        .await
-        {
-            Ok(Ok(res)) => res,
-            Ok(Err(e)) => Err(format!("seal join: {e}")),
-            Err(_) => Err("seal logs timed out".to_string()),
-        }
+        log.note(note.to_string());
+        stop_group(pgid, grace_secs, stop_signal, waiter, force).await
     }
 
     // ========================================================================
@@ -3191,10 +2897,17 @@ impl Service {
         let r_clone = r.clone();
 
         // ADR-25: caller holds admission lock; bound DB write to CREATE_RUN_TIMEOUT.
-        let fut = tokio::task::spawn_blocking(move || {
-            st.enqueue_run(&r_clone, key.as_ref(), &lim, unique)
+        // A timeout does not stop the blocking write, so `decided` settles who
+        // wins: the write claims it right before committing, or the caller
+        // claims it on giving up and the write rolls back.
+        let decided = Arc::new(AtomicBool::new(false));
+        let claim = Arc::clone(&decided);
+        let mut write = tokio::task::spawn_blocking(move || {
+            st.enqueue_run_if(&r_clone, key.as_ref(), &lim, unique, || {
+                !claim.swap(true, Ordering::AcqRel)
+            })
         });
-        let res = tokio::time::timeout(CREATE_RUN_TIMEOUT, fut).await;
+        let res = tokio::time::timeout(CREATE_RUN_TIMEOUT, &mut write).await;
 
         match res {
             Ok(Ok(Ok(Some(replay_id)))) => {
@@ -3209,12 +2922,7 @@ impl Service {
             }
             Ok(Ok(Ok(None))) => {
                 self.storage_recovered();
-                self.queue.depth.fetch_add(1, Ordering::AcqRel);
-                if self.start_bg_loop(BgLoop::Queue, |svc| async move {
-                    svc.queue_loop().await;
-                }) {
-                    self.queue.wake.notify_one();
-                }
+                self.queue_item_stored();
                 return Ok((if return_run { Some(r) } else { None }, false));
             }
             Ok(Ok(Err(StoreError::QueueDuplicate))) => {
@@ -3281,6 +2989,17 @@ impl Service {
                 self.storage_failed(&join_err.to_string());
             }
             Err(_) => {
+                if decided.swap(true, Ordering::AcqRel) {
+                    // The commit is already in progress and cannot be taken
+                    // back; if it succeeds, the run must not sit uncounted in
+                    // the queue.
+                    let svc = self.arc_self();
+                    tokio::spawn(async move {
+                        if let Ok(Ok(None)) = write.await {
+                            svc.queue_item_stored();
+                        }
+                    });
+                }
                 self.storage_failed("enqueue_run timed out");
             }
         }
@@ -3290,6 +3009,16 @@ impl Service {
             return Err(ExecutorError::Capacity);
         }
         Err(ExecutorError::QueueUnavailable)
+    }
+
+    /// Counts a queue item that was just committed and wakes the queue loop.
+    fn queue_item_stored(&self) {
+        self.queue.depth.fetch_add(1, Ordering::AcqRel);
+        if self.start_bg_loop(BgLoop::Queue, |svc| async move {
+            svc.queue_loop().await;
+        }) {
+            self.queue.wake.notify_one();
+        }
     }
 
     async fn queue_loop(self: Arc<Self>) {
@@ -3421,7 +3150,7 @@ impl Service {
         let mut slot = match self.capacity.try_acquire() {
             Ok(permit) => {
                 permit.forget();
-                SlotGuard::new(self.arc_self())
+                SlotGuard::for_drain(self.arc_self())
             }
             Err(_) => {
                 return self.until_expiry(None).await;
@@ -4757,9 +4486,6 @@ fn build_std_command(
     for (k, v) in &spec.env {
         cmd.env(&**k, &**v);
     }
-    if let Some(ref dir) = spec.dir {
-        cmd.current_dir(dir.as_ref());
-    }
     let stdin_stdio = match dev_null.and_then(|fd| fd.try_clone().ok()) {
         Some(cloned) => Stdio::from(cloned),
         None => Stdio::null(),
@@ -4769,7 +4495,21 @@ fn build_std_command(
     cmd.stderr(Stdio::from(stderr_w));
 
     if let Some(c) = spec.cred {
-        // SAFETY: `setpgid`, `setgroups`, `setgid`, and `setuid` are
+        // The directory is entered as the target user, after `setuid`: std's
+        // `current_dir` would enter it as root, which lets a job start where
+        // its user has no access and fails on a home only that user can open.
+        // A path with a NUL byte is left to `current_dir`, which reports it.
+        let dir = match spec.dir.as_deref() {
+            None => None,
+            Some(dir) => match CString::new(dir.as_os_str().as_bytes()) {
+                Ok(path) => Some(path),
+                Err(_) => {
+                    cmd.current_dir(dir);
+                    None
+                }
+            },
+        };
+        // SAFETY: `setpgid`, `setgroups`, `setgid`, `setuid`, and `chdir` are
         // async-signal-safe syscalls and no allocation happens inside `pre_exec`.
         unsafe {
             cmd.pre_exec(move || {
@@ -4785,10 +4525,18 @@ fn build_std_command(
                 if libc::setuid(c.uid) != 0 {
                     return Err(io::Error::last_os_error());
                 }
+                if let Some(ref dir) = dir {
+                    if libc::chdir(dir.as_ptr()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
                 Ok(())
             });
         }
     } else {
+        if let Some(ref dir) = spec.dir {
+            cmd.current_dir(dir.as_ref());
+        }
         // Avoid `pre_exec` so std uses `posix_spawn(POSIX_SPAWN_SETPGROUP)`
         // (vfork) instead of full `fork()`, avoiding page-table copies and
         // COW faults under multi-threaded load.
@@ -5123,7 +4871,7 @@ fn build_environment<'a>(
     if !d.env_file.is_empty() {
         let file_env = read_env_file(&d.env_file).map_err(|e| format!("read env_file: {e}"))?;
         for (k, v) in file_env {
-            env.push((Cow::Owned(OsString::from(k)), Cow::Owned(OsString::from(v))));
+            env.push((Cow::Owned(k), Cow::Owned(v)));
         }
     }
     if let Some(ref map) = d.env {
@@ -5140,7 +4888,7 @@ fn build_environment<'a>(
                 .map_err(|e| format!("resolve secret_env {k}: {e}"))?;
             env.push((
                 Cow::Borrowed(OsStr::new(k.as_str())),
-                Cow::Owned(OsString::from(value)),
+                Cow::Owned(value),
             ));
         }
     }
@@ -5165,7 +4913,9 @@ fn build_environment<'a>(
     Ok(env)
 }
 
-fn read_env_file(path: &str) -> Result<BTreeMap<String, String>, String> {
+/// Parses `KEY=value` lines. Values are bytes, not text: they reach the child
+/// exactly as stored in the file.
+fn read_env_file(path: &str) -> Result<BTreeMap<OsString, OsString>, String> {
     let mut out = BTreeMap::new();
     if path.is_empty() {
         return Ok(out);
@@ -5178,23 +4928,34 @@ fn read_env_file(path: &str) -> Result<BTreeMap<String, String>, String> {
     if buf.len() as u64 > MAX_ENV_FILE_BYTES {
         return Err("env_file exceeds 1 MiB".to_string());
     }
-    let text = String::from_utf8_lossy(&buf);
-    for raw_line in text.split('\n') {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    for raw_line in buf.split(|&b| b == b'\n') {
+        let line = trim_space(raw_line);
+        if line.is_empty() || line[0] == b'#' {
             continue;
         }
-        if let Some((k, v)) = line.split_once('=') {
-            out.insert(k.to_string(), v.to_string());
+        if let Some(eq) = line.iter().position(|&b| b == b'=') {
+            out.insert(
+                OsString::from_vec(line[..eq].to_vec()),
+                OsString::from_vec(line[eq + 1..].to_vec()),
+            );
         }
     }
     Ok(out)
 }
 
-fn resolve_secret(ref_str: &str) -> Result<String, String> {
+/// Trims Unicode white space around `line` like Go's `strings.TrimSpace`,
+/// keeping bytes that are not valid UTF-8.
+fn trim_space(line: &[u8]) -> &[u8] {
+    match std::str::from_utf8(line) {
+        Ok(text) => text.trim().as_bytes(),
+        Err(_) => line.trim_ascii(),
+    }
+}
+
+fn resolve_secret(ref_str: &str) -> Result<OsString, String> {
     if let Some(name) = ref_str.strip_prefix("env:") {
-        return std::env::var(name)
-            .map_err(|_| "required environment variable is unset".to_string());
+        return std::env::var_os(name)
+            .ok_or_else(|| "required environment variable is unset".to_string());
     }
     if let Some(path) = ref_str.strip_prefix("file:") {
         let f = File::open(path).map_err(|e| e.to_string())?;
@@ -5205,8 +4966,10 @@ fn resolve_secret(ref_str: &str) -> Result<String, String> {
         if buf.len() as u64 > MAX_ENV_FILE_BYTES {
             return Err("secret file exceeds 1 MiB".to_string());
         }
-        let s = String::from_utf8_lossy(&buf);
-        return Ok(s.strip_suffix('\n').unwrap_or(&s).to_string());
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        return Ok(OsString::from_vec(buf));
     }
     Err("invalid secret reference".to_string())
 }
@@ -5320,166 +5083,434 @@ struct PipeSlot {
 }
 
 enum PumpAction {
-    Cancelled,
+    Close,
     Yield,
     Done,
 }
 
-/// Pumps both `stdout` and `stderr` in a single Tokio task, multiplexing open
-/// pipes and `cancel_rx` via a single `poll_fn` without per-read
-/// `CancellationToken` / `Readiness` future churn.
-async fn pump_pipes(
+/// What a run tells its log task.
+enum LogCmd {
+    /// A system line.
+    Note(String),
+    /// The run is over: read the pipes to EOF, then seal the log.
+    Finish,
+    /// Stop reading before EOF. `held` when descendants keep the pipes open.
+    ClosePipes { held: bool },
+    /// Answered at once unless the task is blocked.
+    Ask(oneshot::Sender<()>),
+}
+
+struct LogCmds {
+    rx: mpsc::UnboundedReceiver<LogCmd>,
+    finishing: bool,
+    closing: bool,
+}
+
+impl LogCmds {
+    /// Applies a command and returns the system line it asks for. `None` means
+    /// that the run dropped its [`RunLog`], so nothing else will come.
+    fn apply(&mut self, cmd: Option<LogCmd>) -> Option<String> {
+        match cmd {
+            Some(LogCmd::Note(msg)) => return Some(msg),
+            Some(LogCmd::Finish) => self.finishing = true,
+            Some(LogCmd::Ask(answer)) => {
+                let _ = answer.send(());
+            }
+            Some(LogCmd::ClosePipes { held }) => {
+                self.closing = true;
+                if held {
+                    return Some("log pipes still held by descendants; closing".to_string());
+                }
+            }
+            None => {
+                self.finishing = true;
+                self.closing = true;
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct LogEnd {
+    bytes: i64,
+    truncated: bool,
+}
+
+/// A run's side of its log. All file I/O happens in a [`RunLogTask`] on the log
+/// threads (ADR-27); nothing here blocks on the disk or waits without a limit.
+struct RunLog {
+    logs: Arc<LogStore>,
     writer: Arc<Writer>,
-    stdout_r: OwnedFd,
-    stderr_r: OwnedFd,
-    ready: Option<watch::Receiver<bool>>,
-    mut cancel_rx: oneshot::Receiver<()>,
-    err_tx: &mut Option<oneshot::Sender<String>>,
-) -> Vec<String> {
-    if let Some(mut rdy) = ready {
-        let _ = rdy.wait_for(|&r| r).await;
+    cmds: mpsc::UnboundedSender<LogCmd>,
+    pump_err: Option<oneshot::Receiver<String>>,
+    end: oneshot::Receiver<LogEnd>,
+    /// Set by `finish`, which the panic path of a run may call again.
+    ended: Option<LogEnd>,
+    /// Set until `start`.
+    task: Option<RunLogTask>,
+}
+
+impl RunLog {
+    fn new(
+        logs: Arc<LogStore>,
+        writer: Arc<Writer>,
+        #[cfg(test)] system_hook: Option<SystemLogHook>,
+    ) -> Self {
+        let (cmds_tx, cmds_rx) = mpsc::unbounded_channel();
+        let (pump_err_tx, pump_err_rx) = oneshot::channel();
+        let (end_tx, end_rx) = oneshot::channel();
+        let task = RunLogTask {
+            logs: Arc::clone(&logs),
+            writer: Arc::clone(&writer),
+            cmds: LogCmds {
+                rx: cmds_rx,
+                finishing: false,
+                closing: false,
+            },
+            pump_err: Some(pump_err_tx),
+            errs: Vec::new(),
+            failed: false,
+            end: end_tx,
+            #[cfg(test)]
+            system_hook,
+        };
+        Self {
+            logs,
+            writer,
+            cmds: cmds_tx,
+            pump_err: Some(pump_err_rx),
+            end: end_rx,
+            ended: None,
+            task: Some(task),
+        }
     }
 
-    let mut post_errs: Vec<String> = Vec::new();
-    let mut report_err = |err: String| {
-        if let Some(tx) = err_tx.take() {
-            if let Err(unsent) = tx.send(err) {
-                post_errs.push(unsent);
-            }
+    /// Creates the log with `first` as its first line, then pumps the child's
+    /// pipes into it. The returned channel yields the first pump error.
+    fn start(&mut self, first: String, pipes: Option<[OwnedFd; 2]>) -> oneshot::Receiver<String> {
+        let task = self.task.take().expect("run log started twice");
+        let io = self.logs.io();
+        if io.backlog_full() {
+            tokio::spawn(task.hold(vec![first], pipes));
         } else {
-            post_errs.push(err);
+            io.spawn(task.run(vec![first], pipes));
         }
-    };
+        self.pump_err.take().expect("run log started twice")
+    }
 
-    let mut slots: [Option<PipeSlot>; 2] = [None, None];
-    for (idx, (stream, fd)) in [
-        (logstore::STDOUT, stdout_r),
-        (logstore::STDERR, stderr_r),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut parser = writer.new_pipe_parser(stream);
-        // SAFETY: `fd` is an owned, non-blocking pipe file descriptor
-        // valid for the entire lifetime of `AsyncFd`.
-        match unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) } {
-            Ok(async_fd) => {
-                slots[idx] = Some(PipeSlot { async_fd, parser });
+    fn note(&self, message: String) {
+        let _ = self.cmds.send(LogCmd::Note(message));
+    }
+
+    /// Ends the log and waits until it is sealed. When log storage is too slow
+    /// or stalled, the log task is left behind to finish on its own and the run
+    /// is reported as truncated.
+    async fn finish(&mut self, pgid: i32) -> LogEnd {
+        if let Some(end) = self.ended {
+            return end;
+        }
+        let end = self.wait_end(pgid).await;
+        self.ended = Some(end);
+        end
+    }
+
+    async fn wait_end(&mut self, pgid: i32) -> LogEnd {
+        if self.task.take().is_some() {
+            self.logs.forget(&self.writer);
+            return LogEnd::default();
+        }
+        let io = Arc::clone(self.logs.io());
+        let _ = self.cmds.send(LogCmd::Finish);
+        let cmds = &self.cmds;
+        let ask = |answer| {
+            let _ = cmds.send(LogCmd::Ask(answer));
+        };
+        let mut waited = io.wait(&mut self.end, POST_EXIT_PIPE_DRAIN, ask).await;
+        if matches!(waited, Waited::TimedOut) {
+            if pgid > 0 {
+                kill_group(pgid, libc::SIGKILL);
             }
-            Err(e) => {
-                parser.flush_pending_on_err(&writer);
-                report_err(format!("async pipe register: {e}"));
+            let _ = self.cmds.send(LogCmd::ClosePipes { held: true });
+            waited = io.wait(&mut self.end, SEAL_TIMEOUT, ask).await;
+        }
+        let late = match waited {
+            Waited::Done(end) => return end,
+            Waited::Lost => None,
+            Waited::Stalled | Waited::TimedOut => {
+                if pgid > 0 {
+                    kill_group(pgid, libc::SIGKILL);
+                }
+                let _ = self.cmds.send(LogCmd::ClosePipes { held: false });
+                io.abandon(&mut self.end)
             }
+        };
+        late.unwrap_or_else(|| {
+            log_error!(
+                "run log was not finished in time; keeping execution status, marking logs truncated",
+                "run" => self.writer.run_id()
+            );
+            LogEnd {
+                bytes: 0,
+                truncated: true,
+            }
+        })
+    }
+}
+
+/// Owns a run's log file from creation to seal, on the log threads.
+struct RunLogTask {
+    logs: Arc<LogStore>,
+    writer: Arc<Writer>,
+    cmds: LogCmds,
+    /// Takes the first pump error, for the run to act on.
+    pump_err: Option<oneshot::Sender<String>>,
+    /// Pump errors that the run did not take.
+    errs: Vec<String>,
+    failed: bool,
+    end: oneshot::Sender<LogEnd>,
+    #[cfg(test)]
+    system_hook: Option<SystemLogHook>,
+}
+
+impl RunLogTask {
+    /// Waits out a stall that already has a full backlog, on the main runtime.
+    /// The output stays in the pipes meanwhile. A run that ends first loses it.
+    async fn hold(mut self, mut notes: Vec<String>, pipes: Option<[OwnedFd; 2]>) {
+        let io = Arc::clone(self.logs.io());
+        loop {
+            tokio::select! {
+                biased;
+                cmd = self.cmds.rx.recv() => {
+                    notes.extend(self.cmds.apply(cmd));
+                    if self.cmds.finishing {
+                        log_error!(
+                            "log storage stayed stalled; run finished with no log",
+                            "run" => self.writer.run_id()
+                        );
+                        self.logs.forget(&self.writer);
+                        let _ = self.end.send(LogEnd { bytes: 0, truncated: true });
+                        return;
+                    }
+                }
+                _ = io.recovered() => break,
+            }
+        }
+        io.spawn(self.run(notes, pipes));
+    }
+
+    async fn run(mut self, notes: Vec<String>, pipes: Option<[OwnedFd; 2]>) {
+        let pumped = CatchUnwindFuture(AssertUnwindSafe(async {
+            self.writer.start();
+            for msg in &notes {
+                self.note(msg);
+            }
+            if let Some(pipes) = pipes {
+                self.pump(pipes).await;
+            }
+        }))
+        .await;
+        if let Err(panic_msg) = pumped {
+            self.pump_failed(format!("panic: {panic_msg}"));
+        }
+        for err in std::mem::take(&mut self.errs) {
+            log_error!("run log pump failed", "run" => self.writer.run_id(), "error" => &err);
+            self.note(&format!("log pump error: {err}"));
+        }
+        while !self.cmds.finishing {
+            let cmd = self.cmds.rx.recv().await;
+            if let Some(msg) = self.cmds.apply(cmd) {
+                self.note(&msg);
+            }
+        }
+
+        let (bytes, mut truncated) = self.writer.stats();
+        truncated |= self.failed;
+        let sealed = fault::call(|| self.logs.seal(self.writer.run_id()));
+        let seal_err = match sealed {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err.to_string()),
+            Err(panic_err) => Some(panic_err.to_string()),
+        };
+        if let Some(err) = seal_err {
+            // ADR-8 2A: log-storage failure never changes execution status.
+            log_error!(
+                "finalizing run logs failed; keeping execution status, marking logs truncated",
+                "run" => self.writer.run_id(),
+                "error" => err
+            );
+            truncated = true;
+        }
+        if self.end.send(LogEnd { bytes, truncated }).is_err() {
+            self.logs.io().unstuck();
         }
     }
 
-    let mut next_first: usize = 0;
-    while slots[0].is_some() || slots[1].is_some() {
-        let action = std::future::poll_fn(|cx| {
-            // Check force-close first (biased): sender fire or drop both exit cleanly.
-            if Pin::new(&mut cancel_rx).poll(cx).is_ready() {
-                return Poll::Ready(PumpAction::Cancelled);
+    fn note(&self, message: &str) {
+        #[cfg(test)]
+        if let Some(hook) = &self.system_hook {
+            hook(&self.writer, self.writer.run_id(), message);
+            return;
+        }
+        write_system(&self.writer, self.writer.run_id(), message);
+    }
+
+    /// Hands the first error to the run while it is still listening, which
+    /// makes it stop the process.
+    fn pump_failed(&mut self, err: String) {
+        self.failed = true;
+        let unsent = match self.pump_err.take() {
+            Some(tx) => tx.send(err).err(),
+            None => Some(err),
+        };
+        self.errs.extend(unsent);
+    }
+
+    /// Pumps both pipes, multiplexing them and the run's commands via a single
+    /// `poll_fn` without per-read future churn.
+    async fn pump(&mut self, pipes: [OwnedFd; 2]) {
+        let mut slots: [Option<PipeSlot>; 2] = [None, None];
+        for (idx, fd) in pipes.into_iter().enumerate() {
+            let stream = [logstore::STDOUT, logstore::STDERR][idx];
+            let mut parser = self.writer.new_pipe_parser(stream);
+            // SAFETY: `fd` is an owned, non-blocking pipe file descriptor
+            // valid for the entire lifetime of `AsyncFd`.
+            match unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) } {
+                Ok(async_fd) => {
+                    slots[idx] = Some(PipeSlot { async_fd, parser });
+                }
+                Err(e) => {
+                    parser.flush_pending_on_err(&self.writer);
+                    self.pump_failed(format!("async pipe register: {e}"));
+                }
             }
+        }
 
-            let mut turns: usize = 0;
-            while turns < MAX_PIPE_CHUNKS_PER_TURN {
-                let mut progressed = false;
-                let first = next_first;
-                next_first ^= 1;
-
-                for offset in 0..2 {
-                    if turns >= MAX_PIPE_CHUNKS_PER_TURN {
+        let mut next_first: usize = 0;
+        while slots[0].is_some() || slots[1].is_some() {
+            let action = std::future::poll_fn(|cx| {
+                // Commands first: notes keep their place between output lines.
+                while !self.cmds.closing {
+                    let Poll::Ready(cmd) = self.cmds.rx.poll_recv(cx) else {
                         break;
-                    }
-                    let idx = first ^ offset;
-                    let Some(slot) = slots[idx].as_mut() else {
-                        continue;
                     };
-                    match slot.async_fd.poll_read_ready(cx) {
-                        Poll::Pending => continue,
-                        Poll::Ready(Err(e)) => {
-                            slot.parser.flush_pending_on_err(&writer);
-                            slots[idx] = None;
-                            report_err(e.to_string());
-                            progressed = true;
+                    if let Some(msg) = self.cmds.apply(cmd) {
+                        self.note(&msg);
+                    }
+                }
+                if self.cmds.closing {
+                    return Poll::Ready(PumpAction::Close);
+                }
+
+                let mut turns: usize = 0;
+                while turns < MAX_PIPE_CHUNKS_PER_TURN {
+                    let mut progressed = false;
+                    let first = next_first;
+                    next_first ^= 1;
+
+                    for offset in 0..2 {
+                        if turns >= MAX_PIPE_CHUNKS_PER_TURN {
+                            break;
                         }
-                        Poll::Ready(Ok(mut guard)) => {
-                            let fd = guard.get_inner().as_raw_fd();
-                            let budget = MAX_PIPE_CHUNKS_PER_TURN - turns;
-                            let (outcome, chunks) =
-                                drain_pipe_turn(fd, &writer, &mut slot.parser, budget);
-                            turns += chunks;
-                            match outcome {
-                                DrainTurn::WouldBlock => {
-                                    guard.clear_ready();
-                                    drop(guard);
-                                    // Re-poll so `cx.waker()` is registered with
-                                    // Tokio's `ScheduledIo` (or catches a racing edge).
-                                    if let Poll::Ready(ready_res) =
-                                        slot.async_fd.poll_read_ready(cx)
-                                    {
-                                        match ready_res {
-                                            Ok(mut g2) => {
-                                                g2.retain_ready();
-                                                turns += 1;
-                                                progressed = true;
-                                            }
-                                            Err(e) => {
-                                                slot.parser.flush_pending_on_err(&writer);
-                                                slots[idx] = None;
-                                                report_err(e.to_string());
-                                                progressed = true;
+                        let idx = first ^ offset;
+                        let Some(slot) = slots[idx].as_mut() else {
+                            continue;
+                        };
+                        match slot.async_fd.poll_read_ready(cx) {
+                            Poll::Pending => continue,
+                            Poll::Ready(Err(e)) => {
+                                slot.parser.flush_pending_on_err(&self.writer);
+                                slots[idx] = None;
+                                self.pump_failed(e.to_string());
+                                progressed = true;
+                            }
+                            Poll::Ready(Ok(mut guard)) => {
+                                let fd = guard.get_inner().as_raw_fd();
+                                let budget = MAX_PIPE_CHUNKS_PER_TURN - turns;
+                                let (outcome, chunks) =
+                                    drain_pipe_turn(fd, &self.writer, &mut slot.parser, budget);
+                                turns += chunks;
+                                match outcome {
+                                    DrainTurn::WouldBlock => {
+                                        guard.clear_ready();
+                                        drop(guard);
+                                        // Re-poll so `cx.waker()` is registered with
+                                        // Tokio's `ScheduledIo` (or catches a racing edge).
+                                        if let Poll::Ready(ready_res) =
+                                            slot.async_fd.poll_read_ready(cx)
+                                        {
+                                            match ready_res {
+                                                Ok(mut g2) => {
+                                                    g2.retain_ready();
+                                                    turns += 1;
+                                                    progressed = true;
+                                                }
+                                                Err(e) => {
+                                                    slot.parser.flush_pending_on_err(&self.writer);
+                                                    slots[idx] = None;
+                                                    self.pump_failed(e.to_string());
+                                                    progressed = true;
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                DrainTurn::More => {
-                                    guard.retain_ready();
-                                    progressed = true;
-                                }
-                                DrainTurn::Eof => {
-                                    drop(guard);
-                                    slots[idx] = None;
-                                    progressed = true;
-                                }
-                                DrainTurn::Err(e) => {
-                                    drop(guard);
-                                    slots[idx] = None;
-                                    report_err(e);
-                                    progressed = true;
+                                    DrainTurn::More => {
+                                        guard.retain_ready();
+                                        progressed = true;
+                                    }
+                                    DrainTurn::Eof => {
+                                        drop(guard);
+                                        slots[idx] = None;
+                                        progressed = true;
+                                    }
+                                    DrainTurn::Err(e) => {
+                                        drop(guard);
+                                        slots[idx] = None;
+                                        self.pump_failed(e);
+                                        progressed = true;
+                                    }
                                 }
                             }
                         }
                     }
+
+                    if slots[0].is_none() && slots[1].is_none() {
+                        return Poll::Ready(PumpAction::Done);
+                    }
+                    if !progressed {
+                        return Poll::Pending;
+                    }
                 }
 
-                if slots[0].is_none() && slots[1].is_none() {
-                    return Poll::Ready(PumpAction::Done);
-                }
-                if !progressed {
-                    return Poll::Pending;
-                }
-            }
+                Poll::Ready(PumpAction::Yield)
+            })
+            .await;
 
-            Poll::Ready(PumpAction::Yield)
-        })
-        .await;
-
-        match action {
-            PumpAction::Cancelled => {
-                for slot in slots.iter_mut().flatten() {
-                    slot.parser.flush_pending_on_err(&writer);
+            match action {
+                PumpAction::Close => {
+                    // Reads directly: after a stall, output can be waiting that
+                    // the I/O driver has not reported yet.
+                    for slot in slots.iter_mut().flatten() {
+                        let fd = slot.async_fd.get_ref().as_raw_fd();
+                        let (last, _) = drain_pipe_turn(
+                            fd,
+                            &self.writer,
+                            &mut slot.parser,
+                            CLOSE_DRAIN_CHUNKS,
+                        );
+                        if let DrainTurn::Err(e) = last {
+                            self.pump_failed(e);
+                        } else if !matches!(last, DrainTurn::Eof) {
+                            slot.parser.flush_pending_on_err(&self.writer);
+                        }
+                    }
+                    return;
                 }
-                return post_errs;
-            }
-            PumpAction::Done => return post_errs,
-            PumpAction::Yield => {
-                tokio::task::yield_now().await;
+                PumpAction::Done => return,
+                PumpAction::Yield => tokio::task::yield_now().await,
             }
         }
     }
-
-    post_errs
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -5491,11 +5522,14 @@ struct ExitResult {
 fn open_pidfd(pid: i32) -> Option<OwnedFd> {
     #[cfg(target_os = "linux")]
     {
+        // No `PIDFD_NONBLOCK`: it needs Linux 5.10 while pidfds exist since 5.3,
+        // and it only affects `waitid(P_PIDFD)`. Here the descriptor is polled
+        // for readiness and the child is reaped with `wait4(WNOHANG)`.
         let fd = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_open,
                 pid as libc::c_int,
-                libc::PIDFD_NONBLOCK as libc::c_uint,
+                0 as libc::c_uint,
             )
         };
         if fd >= 0 {
@@ -5517,7 +5551,7 @@ enum ChildWaiter<'a> {
         reaped: &'a AtomicBool,
     },
     Blocking {
-        handle: tokio::task::JoinHandle<Result<ExitResult, io::Error>>,
+        exit: oneshot::Receiver<Result<ExitResult, io::Error>>,
         _marker: std::marker::PhantomData<&'a AtomicBool>,
     },
 }
@@ -5540,8 +5574,8 @@ impl<'a> ChildWaiter<'a> {
 
         #[cfg(target_os = "linux")]
         if let Some(fd) = open_pidfd(pid) {
-            // SAFETY: `fd` is an owned, non-blocking pidfd valid for the entire
-            // lifetime of `AsyncFd`.
+            // SAFETY: `fd` is an owned pidfd valid for the entire lifetime of
+            // `AsyncFd`, and it is only polled, never read.
             if let Ok(async_fd) = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
             {
                 return ChildWaiter::Pidfd {
@@ -5552,11 +5586,35 @@ impl<'a> ChildWaiter<'a> {
             }
         }
 
-        // Fallback: background blocking `wait4` owns reaping `pid`, so mark
-        // `reaped` to prevent panic cleanup from double-waiting on `pid`.
+        ChildWaiter::on_thread(pid, reaped)
+    }
+
+    /// Fallback without a usable pidfd: a blocking `wait4` owns reaping `pid`,
+    /// so mark `reaped` to prevent panic cleanup from double-waiting on `pid`.
+    fn on_thread(pid: i32, reaped: &'a AtomicBool) -> Self {
         reaped.store(true, Ordering::Release);
+        let (tx, rx) = oneshot::channel();
+        // Not `spawn_blocking`: this lasts as long as the child, and a few such
+        // waits would fill the runtime's small blocking pool and stall every
+        // database call.
+        let thread = std::thread::Builder::new()
+            .name("child-wait".to_string())
+            .stack_size(128 << 10)
+            .spawn(move || {
+                let _ = tx.send(reap_wait4(pid));
+            });
+        let exit = match thread {
+            Ok(_) => rx,
+            Err(_) => {
+                let (tx, rx) = oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let _ = tx.send(reap_wait4(pid));
+                });
+                rx
+            }
+        };
         ChildWaiter::Blocking {
-            handle: tokio::task::spawn_blocking(move || reap_wait4(pid)),
+            exit,
             _marker: std::marker::PhantomData,
         }
     }
@@ -5596,9 +5654,9 @@ impl<'a> ChildWaiter<'a> {
                 })
                 .await
             }
-            ChildWaiter::Blocking { handle, .. } => handle
+            ChildWaiter::Blocking { exit, .. } => exit
                 .await
-                .map_err(|e| io::Error::other(format!("wait4 task failed: {e}")))?,
+                .map_err(|_| io::Error::other("wait4 thread failed"))?,
         }
     }
 }
@@ -5768,9 +5826,12 @@ fn group_has_live_member(pgid: i32) -> bool {
         {
             continue;
         }
-        let Ok(stat) = fs::read_to_string(format!("/proc/{name_str}/stat")) else {
+        // The process name in this file can be any bytes, so it is not read as
+        // UTF-8: an unreadable entry would count as a process that is gone.
+        let Ok(stat) = fs::read(format!("/proc/{name_str}/stat")) else {
             continue;
         };
+        let stat = String::from_utf8_lossy(&stat);
         let Some((_, rest)) = stat.rsplit_once(')') else {
             continue;
         };
@@ -6096,38 +6157,305 @@ mod tests {
         svc.shutdown(Duration::from_secs(5)).await.expect("shutdown");
     }
 
-    #[tokio::test]
-    async fn test_stalled_startup_log_releases_output_gate() {
-        let (_dir, st, logs, svc) = test_service(2, QueueOptions::default());
-        let unblock = Arc::new(std::sync::Mutex::new(Some(
-            std::sync::mpsc::channel::<()>().0,
-        )));
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        *unblock.lock().unwrap() = Some(tx);
-        let rx = Arc::new(std::sync::Mutex::new(rx));
-        *svc.system_log_hook.lock() = Some(Arc::new(move |_w, _id, _msg| {
-            let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
-        }));
-        *svc.system_write_join_override.lock() = Some(Duration::from_millis(50));
+    /// Runs `test` on its own runtime thread, so that a frozen runtime fails the
+    /// test instead of hanging it.
+    fn on_runtime<F: Future<Output = ()>>(multi: bool, test: impl FnOnce() -> F + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut builder = if multi {
+                tokio::runtime::Builder::new_multi_thread()
+            } else {
+                tokio::runtime::Builder::new_current_thread()
+            };
+            let rt = builder.enable_all().max_blocking_threads(6).build().unwrap();
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| rt.block_on(test())));
+            rt.shutdown_timeout(Duration::from_secs(1));
+            let _ = tx.send(res);
+        });
+        match rx.recv_timeout(Duration::from_secs(40)) {
+            Ok(Ok(())) => {}
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(_) => panic!("the runtime froze"),
+        }
+    }
 
+    /// A pipe whose write end blocks, like a stalled disk, until the read end is
+    /// dropped (the write then fails).
+    fn full_pipe() -> (OwnedFd, OwnedFd) {
+        let (read_fd, write_fd) = make_pipe().unwrap();
+        let fd = write_fd.as_raw_fd();
+        let page = [0u8; 4096];
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
+            while libc::write(fd, page.as_ptr().cast(), page.len()) > 0 {}
+            while libc::write(fd, page.as_ptr().cast(), 1) > 0 {}
+            libc::fcntl(fd, libc::F_SETFL, 0);
+        }
+        (read_fd, write_fd)
+    }
+
+    /// Makes the run's next log write block until the returned pipe end is
+    /// dropped.
+    async fn stall_log(logs: &LogStore, run_id: &str) -> OwnedFd {
+        let (read_fd, write_fd) = full_pipe();
+        let mut file = Some(File::from(write_fd));
+        assert!(
+            eventually(Duration::from_secs(5), || {
+                let w = logs.active(run_id).expect("active writer");
+                w.sequence() > 0 && w.replace_file(file.take().unwrap())
+            })
+            .await
+        );
+        // `quick_log_io` has one thread: nothing else runs there now.
+        assert!(
+            eventually(Duration::from_secs(5), || {
+                let sign = logs.io().spawn(async {});
+                std::thread::sleep(Duration::from_millis(20));
+                !sign.is_finished()
+            })
+            .await,
+            "the log thread is not blocked"
+        );
+        read_fd
+    }
+
+    fn quick_log_io() -> Arc<crate::logio::LogIo> {
+        crate::logio::LogIo::with(1, Duration::from_millis(100), Duration::from_millis(200))
+    }
+
+    fn sh(name: &str, command: &str) -> Definition {
+        Definition {
+            name: name.into(),
+            command: command.into(),
+            grace: 1,
+            stop_signal: "SIGTERM".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn run_on_a_stalled_log_disk() {
+        let (_dir, st, logs, svc) = test_service(8, QueueOptions::default());
+        logs.set_io(quick_log_io());
+        let (def, hash) = put_def(&st, sh("chatty", "while :; do echo x; sleep 0.02; done"));
+        let chatty = svc.trigger(def, hash, "manual", None).await.expect("trigger");
+        let stall = stall_log(&logs, &chatty.id).await;
+
+        // Timers keep time.
+        let start = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+
+        // A live viewer's checks do not wait for the writer.
+        assert!(logs.active(&chatty.id).expect("active").sequence() > 0);
+
+        // New runs start, finish and keep their result.
+        let start = Instant::now();
+        let (def, hash) = put_def(&st, sh("quick", "echo hi; exit 0"));
+        let quick = svc.trigger(def, hash, "manual", None).await.expect("trigger");
+        svc.wait_run(&quick.id).await;
+        let got = st.run(&quick.id).unwrap();
+        assert_eq!((got.status.as_str(), got.exit_code), ("succeeded", Some(0)));
+        assert!(got.log_truncated);
+
+        // Timeouts and stops are on time.
         let (def, hash) = put_def(
             &st,
             Definition {
-                name: "stalled-start".into(),
-                command: "echo out; echo err >&2".into(),
-                ..Default::default()
+                timeout: 1,
+                ..sh("slow", "sleep 60")
             },
+        );
+        let slow = svc.trigger(def, hash, "manual", None).await.expect("trigger");
+        svc.wait_run(&slow.id).await;
+        assert_eq!(st.run(&slow.id).unwrap().status, "timeout");
+        svc.stop(&chatty.id).await.expect("stop");
+        svc.wait_run(&chatty.id).await;
+        assert_eq!(st.run(&chatty.id).unwrap().status, "stopped");
+        assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+
+        // The disk comes back: logs left behind are completed and sealed.
+        drop(stall);
+        assert!(
+            eventually(Duration::from_secs(5), || {
+                [&chatty.id, &quick.id, &slow.id]
+                    .iter()
+                    .all(|id| logs.active(id).is_none())
+            })
+            .await,
+            "logs were not sealed after the stall"
+        );
+        assert_eq!(log_lines(&logs, &quick.id)[1..], ["hi"]);
+        assert_eq!(log_lines(&logs, &slow.id)[1..], ["timeout reached, stopping"]);
+
+        let (def, hash) = put_def(&st, sh("after", "echo back"));
+        let after = svc.trigger(def, hash, "manual", None).await.expect("trigger");
+        svc.wait_run(&after.id).await;
+        assert!(!st.run(&after.id).unwrap().log_truncated);
+        assert_eq!(log_lines(&logs, &after.id)[1..], ["back"]);
+        svc.shutdown(Duration::from_secs(5)).await.expect("shutdown");
+    }
+
+    fn log_lines(logs: &LogStore, run_id: &str) -> Vec<String> {
+        let frames = logs.read(run_id, 0, 100, None).expect("read logs");
+        frames
+            .iter()
+            .map(|f| String::from_utf8_lossy(&f.payload).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn test_stalled_log_disk_does_not_stop_execution() {
+        on_runtime(true, run_on_a_stalled_log_disk);
+    }
+
+    #[test]
+    fn test_stalled_log_disk_does_not_stop_execution_on_one_cpu() {
+        on_runtime(false, run_on_a_stalled_log_disk);
+    }
+
+    #[test]
+    fn test_shutdown_ends_during_a_log_stall() {
+        on_runtime(true, || async {
+            let (_dir, st, logs, svc) = test_service(8, QueueOptions::default());
+            logs.set_io(quick_log_io());
+            let (def, hash) = put_def(&st, sh("chatty", "while :; do echo x; sleep 0.02; done"));
+            let run = svc.trigger(def, hash, "manual", None).await.expect("trigger");
+            let _stall = stall_log(&logs, &run.id).await;
+            let start = Instant::now();
+            svc.shutdown(Duration::from_secs(10)).await.expect("shutdown");
+            assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        });
+    }
+
+    #[test]
+    fn test_one_stuck_log_leaves_the_others_alone() {
+        on_runtime(true, || async {
+            let (_dir, st, logs, svc) = test_service(8, QueueOptions::default());
+            let (wait, ask) = (Duration::from_millis(100), Duration::from_millis(200));
+            logs.set_io(crate::logio::LogIo::with(2, wait, ask));
+            let (def, hash) = put_def(&st, sh("chatty", "while :; do echo x; sleep 0.02; done"));
+            let stuck = svc.trigger(def, hash, "manual", None).await.expect("trigger");
+            let (read_fd, write_fd) = full_pipe();
+            let w = logs.active(&stuck.id).expect("active");
+            assert!(eventually(Duration::from_secs(5), || w.sequence() > 0).await);
+            assert!(w.replace_file(File::from(write_fd)));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let (def, hash) = put_def(&st, sh("other", "echo fine"));
+            let other = svc.trigger(def, hash, "manual", None).await.expect("trigger");
+            svc.wait_run(&other.id).await;
+            assert!(!st.run(&other.id).unwrap().log_truncated);
+            assert_eq!(log_lines(&logs, &other.id)[1..], ["fine"]);
+
+            // Gives up on its own log well before the drain limit.
+            let start = Instant::now();
+            svc.stop(&stuck.id).await.expect("stop");
+            svc.wait_run(&stuck.id).await;
+            assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+            assert!(st.run(&stuck.id).unwrap().log_truncated);
+            assert!(!logs.io().is_stalled());
+            drop(read_fd);
+            svc.shutdown(Duration::from_secs(5)).await.expect("shutdown");
+        });
+    }
+
+    #[test]
+    fn test_long_log_stall_holds_new_logs_back() {
+        on_runtime(true, || async {
+            let (_dir, st, logs, svc) = test_service(8, QueueOptions::default());
+            logs.set_io(quick_log_io());
+            let (def, hash) = put_def(&st, sh("chatty", "while :; do echo x; sleep 0.02; done"));
+            let chatty = svc.trigger(def, hash, "manual", None).await.expect("trigger");
+            let stall = stall_log(&logs, &chatty.id).await;
+            svc.stop(&chatty.id).await.expect("stop");
+            svc.wait_run(&chatty.id).await;
+            assert!(logs.io().is_stalled());
+            logs.io().fill_backlog();
+
+            // Leaves nothing behind when it ends before the disk is back.
+            let (def, hash) = put_def(&st, sh("lost", "echo lost"));
+            let lost = svc.trigger(def, hash, "manual", None).await.expect("trigger");
+            svc.wait_run(&lost.id).await;
+            let got = st.run(&lost.id).unwrap();
+            assert_eq!((got.status.as_str(), got.log_truncated), ("succeeded", true));
+            assert!(logs.active(&lost.id).is_none());
+
+            // Gets its whole log when it is still running then.
+            let (def, hash) = put_def(&st, sh("kept", "echo early; sleep 1; echo late"));
+            let kept = svc.trigger(def, hash, "manual", None).await.expect("trigger");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(stall);
+            svc.wait_run(&kept.id).await;
+            assert!(!st.run(&kept.id).unwrap().log_truncated);
+            assert_eq!(log_lines(&logs, &kept.id)[1..], ["early", "late"]);
+            svc.shutdown(Duration::from_secs(5)).await.expect("shutdown");
+        });
+    }
+
+    #[tokio::test]
+    async fn test_stalled_startup_line_does_not_hold_the_run() {
+        let (_dir, st, logs, svc) = test_service(2, QueueOptions::default());
+        logs.set_io(quick_log_io());
+        let (unblock, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        *svc.system_log_hook.lock() = Some(Arc::new(move |_w, _id, _msg| {
+            let _ = blocked.lock().unwrap().recv();
+        }));
+        let (def, hash) = put_def(&st, sh("stalled-start", "echo out; echo err >&2"));
+        let r = svc.trigger(def, hash, "manual", None).await.expect("trigger");
+        svc.wait_run(&r.id).await;
+        let got = st.run(&r.id).expect("read run");
+        assert_eq!((got.status.as_str(), got.log_truncated), ("succeeded", true));
+
+        // The output waited in the pipes and is stored once the line gets through.
+        drop(unblock);
+        assert!(eventually(Duration::from_secs(5), || logs.active(&r.id).is_none()).await);
+        let mut lines = log_lines(&logs, &r.id);
+        lines.sort();
+        assert_eq!(lines, ["err", "out"]);
+        svc.shutdown(Duration::from_secs(5)).await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn test_run_log_can_be_finished_twice() {
+        let (_dir, _st, logs, _svc) = test_service(2, QueueOptions::default());
+        let open = |id: &str| {
+            let w = logs.open_deferred(id, "j", model::KIND_JOB, WriterOptions::default());
+            RunLog::new(Arc::clone(&logs), w, None)
+        };
+        let mut log = open("twice");
+        log.start("line".to_string(), None);
+        let end = log.finish(0).await;
+        assert!(end.bytes > 0 && !end.truncated, "{end:?}");
+        assert_eq!(log.finish(0).await, end);
+        assert_eq!(log_lines(&logs, "twice"), ["line"]);
+
+        // A run that never got to its log leaves nothing registered.
+        let mut unused = open("unused");
+        assert_eq!(unused.finish(0).await, LogEnd::default());
+        assert!(logs.active("unused").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_pipes_held_by_a_descendant_are_closed() {
+        let (dir, st, logs, svc) = test_service(2, QueueOptions::default());
+        let pid_file = dir.path().join("pid");
+        let (def, hash) = put_def(
+            &st,
+            sh(
+                "holder",
+                &format!("setsid sleep 60 & echo $! > {}; echo tail", pid_file.display()),
+            ),
         );
         let r = svc.trigger(def, hash, "manual", None).await.expect("trigger");
         svc.wait_run(&r.id).await;
-
-        let got = st.run(&r.id).expect("read run");
-        assert_eq!(got.status, "succeeded");
-        let frames = logs.read(&r.id, 0, 100, None).expect("read logs");
-        assert_eq!(frames.len(), 2, "frames={frames:?}");
-        assert!(logs.active(&r.id).is_none());
-
-        drop(unblock);
+        assert_eq!(st.run(&r.id).unwrap().status, "succeeded");
+        assert_eq!(
+            log_lines(&logs, &r.id)[1..],
+            ["tail", "log pipes still held by descendants; closing"]
+        );
+        let pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        unsafe { libc::kill(pid, libc::SIGKILL) };
         svc.shutdown(Duration::from_secs(5)).await.expect("shutdown");
     }
 
@@ -7417,5 +7745,243 @@ mod tests {
         assert!(*rx_late.borrow());
 
         svc.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// Holds SQLite's write lock from a second connection until dropped.
+    fn lock_database(dir: &tempfile::TempDir) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(dir.path().join("minicrond.db")).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn
+    }
+
+    /// A drain pass that fails to start an item gives its slot back without
+    /// waking the queue: a wake would end the loop's own backoff at once and
+    /// spin against a failing database.
+    #[tokio::test]
+    async fn test_failed_drain_step_leaves_no_wake_behind() {
+        let (dir, st, _logs, svc) = test_service(1, QueueOptions::default());
+        let (def, hash) = put_def(
+            &st,
+            Definition {
+                name: "drain-fails".into(),
+                command: "exit 0".into(),
+                ..Default::default()
+            },
+        );
+        let queued = Run {
+            id: uuid::Uuid::now_v7().to_string(),
+            definition_id: def.id,
+            job: def.name.clone(),
+            kind: def.kind.clone(),
+            revision: def.revision,
+            definition_hash: hash,
+            status: "queued".into(),
+            trigger: "manual".into(),
+            attempt: 1,
+            queued_at: Utc::now(),
+            ..Default::default()
+        };
+        st.enqueue_run(&queued, None, &svc.queue_limits(), false)
+            .unwrap();
+        svc.queue.depth.store(1, Ordering::Release);
+
+        let conn = rusqlite::Connection::open(dir.path().join("minicrond.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_dequeue BEFORE UPDATE OF status ON runs
+             WHEN OLD.status='queued' BEGIN SELECT RAISE(ABORT,'disk full'); END",
+        )
+        .unwrap();
+
+        let err = svc
+            .drain_step(&mut HashMap::new(), &mut 0, &mut None)
+            .await
+            .err()
+            .expect("dequeue must fail");
+        assert!(err.contains("disk full"), "err={err}");
+        assert_eq!(svc.capacity.available_permits(), 1, "slot not returned");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), svc.queue.wake.notified())
+                .await
+                .is_err(),
+            "a failed drain step woke the queue loop"
+        );
+
+        svc.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// An enqueue the caller was told had failed must not commit afterwards:
+    /// nothing counts or wakes the queue for such a run, and a retry of the
+    /// trigger would run the job twice.
+    #[tokio::test]
+    async fn test_timed_out_enqueue_leaves_no_queued_run() {
+        let (dir, st, _logs, svc) = test_service(1, QueueOptions::default());
+        let (hold, hold_hash) = put_def(
+            &st,
+            Definition {
+                name: "hold".into(),
+                command: "sleep 30".into(),
+                ..Default::default()
+            },
+        );
+        let (late, late_hash) = put_def(
+            &st,
+            Definition {
+                name: "late".into(),
+                command: "exit 0".into(),
+                ..Default::default()
+            },
+        );
+        let running = svc.trigger(hold, hold_hash, "manual", None).await.unwrap();
+        assert!(
+            eventually(Duration::from_secs(3), || {
+                st.run(&running.id).is_ok_and(|r| r.status == "running")
+            })
+            .await
+        );
+
+        let lock = lock_database(&dir);
+        let err = svc
+            .trigger(late, late_hash, "manual", None)
+            .await
+            .expect_err("enqueue must time out");
+        assert!(matches!(err, ExecutorError::QueueUnavailable), "err={err:?}");
+        lock.execute_batch("ROLLBACK").unwrap();
+
+        // The abandoned write gets the lock now; give it time to finish.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let runs = st.runs("late", 5).unwrap();
+        assert!(
+            runs.iter().all(|r| r.status != "queued"),
+            "a rejected trigger was queued: {runs:?}"
+        );
+        assert_eq!(st.queue_stats().unwrap().depth, 0);
+
+        svc.stop(&running.id).await.unwrap();
+        svc.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// The kernel cuts process names at 15 bytes, which can split a multi-byte
+    /// character, so `/proc/<pid>/stat` is not always valid UTF-8.
+    #[test]
+    fn test_group_member_with_non_utf8_name_is_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join(OsStr::from_bytes(b"x\xc3"));
+        fs::copy(fs::canonicalize("/bin/sh").unwrap(), &shell).unwrap();
+        let mut child = Command::new(&shell)
+            .args(["-c", "read line; :"])
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id() as i32;
+        let alive = group_has_live_member(pgid);
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(alive, "a running process was reported as gone");
+    }
+
+    /// Env and secret files are bytes: a value that is not UTF-8 must reach the
+    /// child unchanged.
+    #[test]
+    fn test_env_and_secret_files_keep_non_utf8_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        fs::write(&secret, b"p\xe9ss\xff\n").unwrap();
+        let env_file = dir.path().join("env");
+        fs::write(&env_file, b"LATIN=caf\xe9\n").unwrap();
+        let d = Definition {
+            name: "bytes".into(),
+            shell: "/bin/sh".into(),
+            command: "true".into(),
+            env_file: env_file.to_string_lossy().into_owned(),
+            secret_env: Some(BTreeMap::from([(
+                "SECRET".to_string(),
+                format!("file:{}", secret.display()),
+            )])),
+            ..Default::default()
+        };
+        let r = Run::default();
+        let spec = build_command_spec_inner(&d, &r, None, None).unwrap();
+        let value = |name: &str| {
+            spec.env
+                .iter()
+                .find(|(k, _)| &**k == OsStr::new(name))
+                .map(|(_, v)| v.as_bytes().to_vec())
+        };
+        assert_eq!(value("SECRET").as_deref(), Some(&b"p\xe9ss\xff"[..]));
+        assert_eq!(value("LATIN").as_deref(), Some(&b"caf\xe9"[..]));
+    }
+
+    /// Without a usable pidfd each child is waited for on a thread. Those waits
+    /// last as long as the child, so they must not occupy the runtime's small
+    /// blocking pool, which every database call needs.
+    #[test]
+    fn test_child_wait_without_pidfd_leaves_blocking_pool_free() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "read line; exit 7"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let reaped = AtomicBool::new(false);
+            let mut waiter = ChildWaiter::on_thread(child.id() as i32, &reaped);
+            let pool = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::task::spawn_blocking(|| ()),
+            )
+            .await;
+            drop(child.stdin.take());
+            let exit = waiter.wait().await.unwrap();
+            assert_eq!(libc::WEXITSTATUS(exit.status), 7);
+            assert!(exit.usage.is_some());
+            assert!(pool.is_ok(), "a running child occupied the blocking pool");
+        });
+    }
+
+    /// Like Go, a `run_as` job enters its directory as the target user. Needs
+    /// root; run it with `sudo <test binary> run_as_enters`.
+    #[test]
+    fn test_run_as_enters_working_dir_as_target_user() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let mut d = Definition {
+            name: "as-nobody".into(),
+            shell: "/bin/sh".into(),
+            command: "id -u; id -g; pwd".into(),
+            run_as: "nobody".into(),
+            working_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let r = Run::default();
+        let run = |d: &Definition| {
+            let spec = build_command_spec_inner(d, &r, None, None).unwrap();
+            let (mut out, stdout_w) = io::pipe().unwrap();
+            let child = build_std_command(&spec, None, stdout_w.into(), File::open("/dev/null").unwrap().into())
+                .spawn();
+            let mut text = String::new();
+            child.map(|mut c| {
+                out.read_to_string(&mut text).unwrap();
+                c.wait().unwrap();
+                text
+            })
+        };
+
+        let err = run(&d).expect_err("nobody cannot enter root's private directory");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        d.working_dir = dir.path().to_string_lossy().into_owned();
+        let out = run(&d).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_ne!(lines[0], "0", "{out}");
+        assert_eq!(lines[2], d.working_dir, "{out}");
     }
 }

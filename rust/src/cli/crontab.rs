@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::{write_out, Client};
 use crate::model::{self, Definition, KIND_JOB};
+use crate::tz::Zone;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CronEntry {
@@ -405,6 +406,7 @@ pub(crate) fn parse_crontab(content: &[u8]) -> Result<Vec<CronEntry>, String> {
     let mut entries = Vec::new();
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     let mut shell = "/bin/sh".to_string();
+    let timezone = Zone::local_name();
 
     for (i, raw) in trimmed_text.split('\n').enumerate() {
         let line_no = i + 1;
@@ -486,7 +488,7 @@ pub(crate) fn parse_crontab(content: &[u8]) -> Result<Vec<CronEntry>, String> {
             schedule,
             command,
             shell: shell.clone(),
-            timezone: "Local".to_string(),
+            timezone: timezone.clone(),
             env: if env.is_empty() {
                 None
             } else {
@@ -557,7 +559,7 @@ mod tests {
         assert_eq!(entries[0].job.schedule, "0 2 * * *");
         assert_eq!(entries[0].job.command, "echo hello  world");
         assert_eq!(entries[0].job.shell, "/bin/bash");
-        assert_eq!(entries[0].job.timezone, "Local");
+        assert_eq!(entries[0].job.timezone, Zone::local_name());
         assert_eq!(
             entries[0]
                 .job

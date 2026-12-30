@@ -2,13 +2,12 @@
 //! schedule evaluator ported from Go (`internal/config/config.go`,
 //! `internal/scheduler/scheduler.go`, and `robfig/cron/v3`).
 
-use std::str::FromStr;
-
 use chrono::{
     DateTime, Datelike, Duration, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, NaiveTime,
     Offset, TimeZone, Timelike, Utc,
 };
-use chrono_tz::{GapInfo, Tz, TzOffset};
+
+use crate::tz::{Zone, ZoneOffset};
 
 /// Top bit set in a field bitmask when the field contains an unstepped wildcard
 /// (`*`, `?`, or `*/1`), matching `robfig/cron/v3`'s `starBit`.
@@ -158,56 +157,17 @@ pub fn parse_go_duration(s: &str) -> Result<std::time::Duration, String> {
     Ok(std::time::Duration::from_nanos(total_ns as u64))
 }
 
-/// Parses an IANA timezone name into a [`chrono_tz::Tz`].
+/// Resolves a timezone name.
 ///
-/// Matches Go's `time.LoadLocation`: accepts `""` and `"UTC"` as [`Tz::UTC`],
-/// `"Local"` by inspecting the system's local timezone configuration, and all
-/// standard case-sensitive IANA timezone names (e.g. `"Etc/UTC"`,
-/// `"America/New_York"`, `"Europe/Berlin"`, `"Australia/Lord_Howe"`).
-pub fn parse_timezone(tz: &str) -> Result<Tz, String> {
-    if tz.is_empty() || tz == "UTC" {
-        return Ok(Tz::UTC);
-    }
+/// Matches Go's `time.LoadLocation`: `""` and `"UTC"` are UTC, `"Local"` is the
+/// host's zone, and any other name is a case-sensitive IANA name (e.g.
+/// `"America/New_York"`) read from the system's zoneinfo, or from the rules
+/// compiled into the binary when the host has none.
+pub fn parse_timezone(tz: &str) -> Result<Zone, String> {
     if tz == "Local" {
-        return resolve_local_timezone();
+        return Ok(Zone::local());
     }
-    Tz::from_str(tz).map_err(|_| format!("unknown time zone {tz}"))
-}
-
-fn resolve_local_timezone() -> Result<Tz, String> {
-    // 1. Check TZ environment variable.
-    if let Ok(env_tz) = std::env::var("TZ") {
-        let trimmed = env_tz.strip_prefix(':').unwrap_or(&env_tz);
-        if !trimmed.is_empty() {
-            if let Ok(parsed) = Tz::from_str(trimmed) {
-                return Ok(parsed);
-            }
-        }
-    }
-
-    // 2. Check /etc/localtime symlink target (e.g. /usr/share/zoneinfo/America/New_York).
-    if let Ok(target) = std::fs::read_link("/etc/localtime") {
-        if let Some(target_str) = target.to_str() {
-            if let Some((_, name)) = target_str.rsplit_once("zoneinfo/") {
-                if let Ok(parsed) = Tz::from_str(name) {
-                    return Ok(parsed);
-                }
-            }
-        }
-    }
-
-    // 3. Check /etc/timezone (Debian/Ubuntu).
-    if let Ok(contents) = std::fs::read_to_string("/etc/timezone") {
-        let name = contents.trim();
-        if !name.is_empty() {
-            if let Ok(parsed) = Tz::from_str(name) {
-                return Ok(parsed);
-            }
-        }
-    }
-
-    // 4. Fallback to UTC when local timezone is unidentifiable (e.g. minimal container).
-    Ok(Tz::UTC)
+    Zone::load(tz).ok_or_else(|| format!("unknown time zone {tz}"))
 }
 
 /// Validates a schedule expression (`@every <dur>`, descriptor, or 5-field cron).
@@ -433,7 +393,7 @@ struct CronSpec {
     dom: u64,
     month: u64,
     dow: u64,
-    tz_override: Option<Tz>,
+    tz_override: Option<Zone>,
 }
 
 fn parse_cron_spec(raw: &str) -> Result<CronSpec, String> {
@@ -543,7 +503,7 @@ impl CronSpec {
     /// Evaluates the next matching instant strictly after `after` in an IANA
     /// timezone `tz`, matching `robfig/cron/v3`'s `SpecSchedule.Next` semantics
     /// (5-year search cap, nonexistent wall times skipped).
-    fn next_in_tz(&self, after: DateTime<Tz>) -> Option<DateTime<Tz>> {
+    fn next_in_tz(&self, after: DateTime<Zone>) -> Option<DateTime<Zone>> {
         let tz = after.timezone();
         let nanos = after.timestamp_subsec_nanos().min(999_999_999);
         let mut t = after + Duration::nanoseconds(1_000_000_000 - i64::from(nanos));
@@ -579,7 +539,14 @@ impl CronSpec {
                     t = make_local_tz(tz, t.year(), t.month(), t.day(), 0, 0, 0)?;
                 }
                 let next_date = t.date_naive().succ_opt()?;
-                t = make_local_tz(tz, next_date.year(), next_date.month(), next_date.day(), 0, 0, 0)?;
+                let mut midnight =
+                    make_local_tz(tz, next_date.year(), next_date.month(), next_date.day(), 0, 0, 0)?;
+                if midnight <= t {
+                    // A fold that starts after midnight goes back to the day
+                    // before: this midnight has passed once, take the second.
+                    midnight = tz.from_local_datetime(&next_date.and_time(NaiveTime::MIN)).latest()?;
+                }
+                t = midnight;
                 if t.day() == 1 {
                     continue 'wrap;
                 }
@@ -728,20 +695,20 @@ impl CronSpec {
     }
 }
 
-/// Constructs a local `DateTime<Tz>`, matching Go's `time.Date` semantics:
+/// Constructs a local `DateTime<Zone>`, matching Go's `time.Date` semantics:
 /// - Unique local time -> `Single`.
 /// - Ambiguous (fall-back) -> earliest (first) occurrence.
 /// - Nonexistent (spring-forward gap) -> applies pre-transition offset (lands
 ///   at the gap end shifted by the offset delta).
 fn make_local_tz(
-    tz: Tz,
+    tz: Zone,
     year: i32,
     month: u32,
     day: u32,
     hour: u32,
     minute: u32,
     second: u32,
-) -> Option<DateTime<Tz>> {
+) -> Option<DateTime<Zone>> {
     let date = NaiveDate::from_ymd_opt(year, month, day)?;
     let time = NaiveTime::from_hms_opt(hour, minute, second)?;
     let naive = NaiveDateTime::new(date, time);
@@ -749,32 +716,24 @@ fn make_local_tz(
         LocalResult::Single(dt) => Some(dt),
         LocalResult::Ambiguous(earliest, _) => Some(earliest),
         LocalResult::None => {
-            if let Some(gap) = GapInfo::new(&naive, &tz) {
-                if let Some((_, pre_offset)) = gap.begin {
-                    let pre_secs = i64::from(pre_offset.fix().local_minus_utc());
-                    let utc = naive.and_utc() - Duration::seconds(pre_secs);
-                    return Some(utc.with_timezone(&tz));
-                }
-                if let Some(end) = gap.end {
-                    return Some(end);
-                }
-            }
-            None
+            let pre = tz.offset_before_gap(&naive)?;
+            let utc = naive.and_utc() - Duration::seconds(i64::from(pre.local_minus_utc()));
+            Some(utc.with_timezone(&tz))
         }
     }
 }
 
-/// Constructs a local `DateTime<Tz>` only when that wall clock time actually
+/// Constructs a local `DateTime<Zone>` only when that wall clock time actually
 /// exists (unique or ambiguous, never inside a spring-forward gap).
 fn make_local_tz_exact(
-    tz: Tz,
+    tz: Zone,
     year: i32,
     month: u32,
     day: u32,
     hour: u32,
     minute: u32,
     second: u32,
-) -> Option<DateTime<Tz>> {
+) -> Option<DateTime<Zone>> {
     let date = NaiveDate::from_ymd_opt(year, month, day)?;
     let time = NaiveTime::from_hms_opt(hour, minute, second)?;
     let naive = NaiveDateTime::new(date, time);
@@ -800,19 +759,12 @@ fn make_local_fixed(
     fixed.from_local_datetime(&naive).single()
 }
 
-fn offset_at_ts(tz: Tz, ts: i64) -> Option<TzOffset> {
+fn offset_at_ts(tz: Zone, ts: i64) -> Option<ZoneOffset> {
     DateTime::<Utc>::from_timestamp(ts, 0).map(|u| tz.offset_from_utc_datetime(&u.naive_utc()))
 }
 
-fn offset_secs_at_ts(tz: Tz, ts: i64) -> Option<i32> {
+fn offset_secs_at_ts(tz: Zone, ts: i64) -> Option<i32> {
     offset_at_ts(tz, ts).map(|o| o.fix().local_minus_utc())
-}
-
-fn is_fixed_utc_zone(tz: Tz) -> bool {
-    matches!(
-        tz,
-        Tz::UTC | Tz::Etc__UTC | Tz::GMT | Tz::Etc__GMT | Tz::Etc__GMT0 | Tz::Etc__Universal | Tz::Etc__Zulu | Tz::Universal | Tz::Zulu
-    )
 }
 
 /// Returns the `(start, end)` UTC bounds of the timezone offset span in effect
@@ -821,9 +773,9 @@ fn is_fixed_utc_zone(tz: Tz) -> bool {
 ///   and `offset(start - 1s) != cur`), or `None` if it extends back indefinitely.
 /// - `end`: exact UTC instant when the next zone span begins (`offset(end - 1s) == cur`
 ///   and `offset(end) != cur`), or `None` if it extends forward indefinitely.
-pub fn zone_bounds(dt: DateTime<Tz>) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+pub fn zone_bounds(dt: DateTime<Zone>) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
     let tz = dt.timezone();
-    if is_fixed_utc_zone(tz) {
+    if tz.is_fixed_utc() {
         return (None, None);
     }
 
@@ -835,7 +787,7 @@ pub fn zone_bounds(dt: DateTime<Tz>) -> (Option<DateTime<Utc>>, Option<DateTime<
     (start, end)
 }
 
-fn find_prev_zone_bound(tz: Tz, ts: i64, cur: TzOffset) -> Option<DateTime<Utc>> {
+fn find_prev_zone_bound(tz: Zone, ts: i64, cur: ZoneOffset) -> Option<DateTime<Utc>> {
     const DAY: i64 = 86_400;
     const WEEK: i64 = 7 * DAY;
     const MONTH: i64 = 30 * DAY;
@@ -888,7 +840,7 @@ fn find_prev_zone_bound(tz: Tz, ts: i64, cur: TzOffset) -> Option<DateTime<Utc>>
     DateTime::<Utc>::from_timestamp(hi, 0)
 }
 
-fn find_next_zone_bound(tz: Tz, ts: i64, cur: TzOffset) -> Option<DateTime<Utc>> {
+fn find_next_zone_bound(tz: Zone, ts: i64, cur: ZoneOffset) -> Option<DateTime<Utc>> {
     const DAY: i64 = 86_400;
     const WEEK: i64 = 7 * DAY;
     const MONTH: i64 = 30 * DAY;
@@ -940,9 +892,9 @@ fn find_next_zone_bound(tz: Tz, ts: i64, cur: TzOffset) -> Option<DateTime<Utc>>
 /// repeated by a backward offset transition (a DST "fall back" of any size,
 /// including 30-minute folds like `Australia/Lord_Howe`) and returns the exact
 /// UTC instant that second copy ends.
-fn second_fold_end(dt: DateTime<Tz>) -> Option<DateTime<Utc>> {
+fn second_fold_end(dt: DateTime<Zone>) -> Option<DateTime<Utc>> {
     let tz = dt.timezone();
-    if is_fixed_utc_zone(tz) {
+    if tz.is_fixed_utc() {
         return None;
     }
 
@@ -1011,8 +963,8 @@ fn second_fold_end(dt: DateTime<Tz>) -> Option<DateTime<Utc>> {
 
 /// Searches `(start, end]` for the first forward offset transition ("spring
 /// forward") in `tz`, returning `(transition_utc, old_offset_secs, new_offset_secs)`.
-fn forward_transition(start: DateTime<Utc>, end: DateTime<Utc>, tz: Tz) -> Option<(DateTime<Utc>, i32, i32)> {
-    if end <= start || is_fixed_utc_zone(tz) {
+fn forward_transition(start: DateTime<Utc>, end: DateTime<Utc>, tz: Zone) -> Option<(DateTime<Utc>, i32, i32)> {
+    if end <= start || tz.is_fixed_utc() {
         return None;
     }
 
@@ -1064,7 +1016,7 @@ fn truncate_to_minute_fixed(dt: DateTime<FixedOffset>) -> DateTime<FixedOffset> 
 pub struct CompiledSchedule {
     raw: String,
     interval: Option<Duration>,
-    tz: Tz,
+    tz: Zone,
     cron: Option<CronSpec>,
 }
 
@@ -1081,7 +1033,7 @@ impl CompiledSchedule {
             return Ok(Self {
                 raw: schedule.to_string(),
                 interval: Some(chrono_dur),
-                tz: Tz::UTC,
+                tz: Zone::UTC,
                 cron: None,
             });
         }
@@ -1097,8 +1049,8 @@ impl CompiledSchedule {
         })
     }
 
-    /// Parses an IANA timezone name into a [`chrono_tz::Tz`].
-    pub fn parse_timezone(tz: &str) -> Result<Tz, String> {
+    /// Parses an IANA timezone name into a [`Zone`].
+    pub fn parse_timezone(tz: &str) -> Result<Zone, String> {
         parse_timezone(tz)
     }
 
@@ -1113,7 +1065,7 @@ impl CompiledSchedule {
     }
 
     /// Returns the effective timezone for this schedule.
-    pub fn timezone(&self) -> Tz {
+    pub fn timezone(&self) -> Zone {
         self.tz
     }
 
@@ -1230,13 +1182,14 @@ impl CompiledSchedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono_tz::Tz;
     use std::collections::HashMap;
 
     fn utc(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, m, d, h, min, s).unwrap()
     }
 
-    fn local(tz: Tz, y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
+    fn local(tz: Zone, y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
         make_local_tz(tz, y, m, d, h, min, s)
             .unwrap()
             .with_timezone(&Utc)
@@ -1401,18 +1354,29 @@ mod tests {
         }
     }
 
+    /// Newfoundland used to turn its clocks back at 00:01, to 23:01 of the day
+    /// before, so midnight came twice.
+    #[test]
+    fn fold_across_midnight_terminates() {
+        let after = utc(2007, 11, 3, 22, 32, 48);
+        let c = CompiledSchedule::compile("30 0 4 * *", "America/St_Johns").unwrap();
+        assert_eq!(c.next_fire(after, after), Some(utc(2007, 11, 4, 4, 0, 0)));
+        let c = CompiledSchedule::compile("0 0 4 * *", "America/St_Johns").unwrap();
+        assert_eq!(c.next_fire(after, after), Some(utc(2007, 11, 4, 2, 30, 0)));
+    }
+
     #[test]
     fn parse_timezone_cases() {
-        assert_eq!(parse_timezone("").unwrap(), Tz::UTC);
-        assert_eq!(parse_timezone("UTC").unwrap(), Tz::UTC);
-        assert_eq!(parse_timezone("Etc/UTC").unwrap(), Tz::Etc__UTC);
+        assert_eq!(parse_timezone("").unwrap(), Zone::UTC);
+        assert_eq!(parse_timezone("UTC").unwrap(), Zone::UTC);
+        assert!(parse_timezone("Etc/UTC").unwrap().is_fixed_utc());
         assert_eq!(
-            CompiledSchedule::parse_timezone("America/New_York").unwrap(),
-            Tz::America__New_York
+            CompiledSchedule::parse_timezone("America/New_York").unwrap().to_string(),
+            "America/New_York"
         );
         assert_eq!(
-            parse_timezone("Australia/Lord_Howe").unwrap(),
-            Tz::Australia__Lord_Howe
+            parse_timezone("Australia/Lord_Howe").unwrap().to_string(),
+            "Australia/Lord_Howe"
         );
         assert!(parse_timezone("Local").is_ok());
         assert!(parse_timezone("Invalid/Zone").is_err());
@@ -1579,7 +1543,7 @@ mod tests {
             let s = CompiledSchedule {
                 raw: format!("@every {interval_ns}ns"),
                 interval: Some(Duration::nanoseconds(interval_ns)),
-                tz: Tz::UTC,
+                tz: Zone::UTC,
                 cron: None,
             };
             assert_eq!(
@@ -1601,7 +1565,7 @@ mod tests {
     fn sampled_forward_transition(
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-        tz: Tz,
+        tz: Zone,
     ) -> Option<(DateTime<Utc>, i32, i32)> {
         if end <= start {
             return None;
@@ -1637,12 +1601,12 @@ mod tests {
     #[test]
     fn forward_transition_matches_sampled_search() {
         let zones = [
-            Tz::UTC,
-            Tz::America__New_York,
-            Tz::Europe__Berlin,
-            Tz::Australia__Lord_Howe,
-            Tz::Africa__Casablanca,
-            Tz::Pacific__Apia,
+            Zone::UTC,
+            Zone::Compiled(Tz::America__New_York),
+            Zone::Compiled(Tz::Europe__Berlin),
+            Zone::Compiled(Tz::Australia__Lord_Howe),
+            Zone::Compiled(Tz::Africa__Casablanca),
+            Zone::Compiled(Tz::Pacific__Apia),
         ];
         for tz in zones {
             for year in 2023..=2027 {
@@ -1660,23 +1624,23 @@ mod tests {
     #[test]
     fn zone_bounds_exact_on_dst_zones() {
         // UTC has unbounded (None, None).
-        let (s, e) = zone_bounds(utc(2026, 6, 1, 0, 0, 0).with_timezone(&Tz::UTC));
+        let (s, e) = zone_bounds(utc(2026, 6, 1, 0, 0, 0).with_timezone(&Zone::UTC));
         assert_eq!((s, e), (None, None));
 
         // America/New_York summer 2026: EDT starts 2026-03-08T07:00Z, ends 2026-11-01T06:00Z.
-        let mid_summer = utc(2026, 7, 1, 12, 0, 0).with_timezone(&Tz::America__New_York);
+        let mid_summer = utc(2026, 7, 1, 12, 0, 0).with_timezone(&Zone::Compiled(Tz::America__New_York));
         let (s, e) = zone_bounds(mid_summer);
         assert_eq!(s, Some(utc(2026, 3, 8, 7, 0, 0)));
         assert_eq!(e, Some(utc(2026, 11, 1, 6, 0, 0)));
 
         // Exact transition boundary: at 2026-11-01T06:00:00Z (EST starts).
-        let at_fall = utc(2026, 11, 1, 6, 0, 0).with_timezone(&Tz::America__New_York);
+        let at_fall = utc(2026, 11, 1, 6, 0, 0).with_timezone(&Zone::Compiled(Tz::America__New_York));
         let (s, e) = zone_bounds(at_fall);
         assert_eq!(s, Some(utc(2026, 11, 1, 6, 0, 0)));
         assert_eq!(e, Some(utc(2027, 3, 14, 7, 0, 0)));
 
         // Australia/Lord_Howe 30-min DST fold on 2026-04-05 (15:00Z on Apr 4).
-        let lh = utc(2026, 4, 4, 15, 10, 0).with_timezone(&Tz::Australia__Lord_Howe);
+        let lh = utc(2026, 4, 4, 15, 10, 0).with_timezone(&Zone::Compiled(Tz::Australia__Lord_Howe));
         let (s, e) = zone_bounds(lh);
         assert_eq!(s, Some(utc(2026, 4, 4, 15, 0, 0)));
         assert_eq!(e, Some(utc(2026, 10, 3, 15, 30, 0)));
@@ -1689,7 +1653,7 @@ mod tests {
     #[test]
     fn dst_spring_forward_gap_coalesces_once_at_transition() {
         // America/New_York: 2026-03-08 02:00..02:59 does not exist -> transition 07:00Z (03:00 EDT).
-        let ny = Tz::America__New_York;
+        let ny = Zone::Compiled(Tz::America__New_York);
         let after = local(ny, 2026, 3, 7, 12, 0, 0);
 
         let c_0200 = CompiledSchedule::compile("0 2 * * *", "America/New_York").unwrap();
@@ -1717,7 +1681,7 @@ mod tests {
         );
 
         // Europe/Berlin: 2026-03-29 02:00..02:59 does not exist -> transition 01:00Z (03:00 CEST).
-        let berlin = Tz::Europe__Berlin;
+        let berlin = Zone::Compiled(Tz::Europe__Berlin);
         let after_b = local(berlin, 2026, 3, 28, 12, 0, 0);
         let cb = CompiledSchedule::compile("30 2 * * *", "Europe/Berlin").unwrap();
         let want_b = utc(2026, 3, 29, 1, 0, 0); // 03:00 CEST
@@ -1729,7 +1693,7 @@ mod tests {
 
         // Australia/Lord_Howe (Southern Hemisphere, 30-min spring forward):
         // 2026-10-04 02:00..02:29 does not exist -> transition 2026-10-03T15:30Z (02:30 +11:00).
-        let lh = Tz::Australia__Lord_Howe;
+        let lh = Zone::Compiled(Tz::Australia__Lord_Howe);
         let after_lh = local(lh, 2026, 10, 3, 12, 0, 0);
         let want_lh = utc(2026, 10, 3, 15, 30, 0); // 2026-10-04 02:30 +11:00
         let clh_15 = CompiledSchedule::compile("15 2 * * *", "Australia/Lord_Howe").unwrap();
@@ -1753,7 +1717,7 @@ mod tests {
         );
 
         // Midnight DST spring-forward: America/Havana on 2026-03-08 (00:00 CST -> 01:00 CDT at 05:00Z).
-        let havana = Tz::America__Havana;
+        let havana = Zone::Compiled(Tz::America__Havana);
         let after_hav = local(havana, 2026, 3, 7, 12, 0, 0);
         let want_hav = utc(2026, 3, 8, 5, 0, 0); // 2026-03-08 01:00 CDT
         let chav = CompiledSchedule::compile("0 0 * * *", "America/Havana").unwrap();
@@ -1775,7 +1739,7 @@ mod tests {
     #[test]
     fn second_fold_end_exact_boundaries() {
         // America/New_York fall-back: 2026-11-01T06:00:00Z..07:00:00Z (1h fold).
-        let ny = Tz::America__New_York;
+        let ny = Zone::Compiled(Tz::America__New_York);
         assert_eq!(
             second_fold_end(utc(2026, 11, 1, 5, 59, 59).with_timezone(&ny)),
             None
@@ -1794,7 +1758,7 @@ mod tests {
         );
 
         // Australia/Lord_Howe fall-back: 2026-04-04T15:00:00Z..15:30:00Z (30m fold).
-        let lh = Tz::Australia__Lord_Howe;
+        let lh = Zone::Compiled(Tz::Australia__Lord_Howe);
         assert_eq!(
             second_fold_end(utc(2026, 4, 4, 14, 59, 59).with_timezone(&lh)),
             None
@@ -1832,7 +1796,7 @@ mod tests {
         panic!("too many fires");
     }
 
-    fn assert_once_per_wall_minute(fires: &[DateTime<Utc>], tz: Tz) {
+    fn assert_once_per_wall_minute(fires: &[DateTime<Utc>], tz: Zone) {
         let mut seen: HashMap<String, DateTime<Utc>> = HashMap::new();
         for &f in fires {
             let key = f.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string();
@@ -1845,7 +1809,7 @@ mod tests {
 
     struct FoldCase {
         zone: &'static str,
-        tz: Tz,
+        tz: Zone,
         day: (i32, u32, u32),
         size_mins: i64,
     }
@@ -1853,19 +1817,19 @@ mod tests {
     const FOLD_CASES: [FoldCase; 3] = [
         FoldCase {
             zone: "America/New_York",
-            tz: Tz::America__New_York,
+            tz: Zone::Compiled(Tz::America__New_York),
             day: (2026, 11, 1),
             size_mins: 60,
         },
         FoldCase {
             zone: "Europe/Berlin",
-            tz: Tz::Europe__Berlin,
+            tz: Zone::Compiled(Tz::Europe__Berlin),
             day: (2026, 10, 25),
             size_mins: 60,
         },
         FoldCase {
             zone: "Australia/Lord_Howe",
-            tz: Tz::Australia__Lord_Howe,
+            tz: Zone::Compiled(Tz::Australia__Lord_Howe),
             day: (2026, 4, 5),
             size_mins: 30,
         },
@@ -1895,7 +1859,7 @@ mod tests {
 
     #[test]
     fn fold_multi_fire_schedule_does_not_repeat() {
-        let ny = Tz::America__New_York;
+        let ny = Zone::Compiled(Tz::America__New_York);
         let c = CompiledSchedule::compile("*/15 1 * * *", "America/New_York").unwrap();
         let last = utc(2026, 11, 1, 5, 45, 0); // 01:45 EDT
         let want = local(ny, 2026, 11, 2, 1, 0, 0);
@@ -1929,7 +1893,7 @@ mod tests {
 
     #[test]
     fn fold_preserved_across_restart_in_second_copy() {
-        let ny = Tz::America__New_York;
+        let ny = Zone::Compiled(Tz::America__New_York);
         let second_copy = utc(2026, 11, 1, 6, 10, 0); // 01:10 EST
         let last = utc(2026, 11, 1, 5, 45, 0); // 01:45 EDT
 
@@ -1961,11 +1925,11 @@ mod tests {
     #[test]
     fn next_fire_matches_sampled_gap_search_across_timezones() {
         let zones = [
-            ("UTC", Tz::UTC),
-            ("America/New_York", Tz::America__New_York),
-            ("Europe/Berlin", Tz::Europe__Berlin),
-            ("Australia/Lord_Howe", Tz::Australia__Lord_Howe),
-            ("Africa/Casablanca", Tz::Africa__Casablanca),
+            "UTC",
+            "America/New_York",
+            "Europe/Berlin",
+            "Australia/Lord_Howe",
+            "Africa/Casablanca",
         ];
         let exprs = [
             "0 2 * * *",
@@ -1975,7 +1939,8 @@ mod tests {
             "0 0 1 1 *",
             "0 3 * * 1",
         ];
-        for (zone_name, tz) in zones {
+        for zone_name in zones {
+            let tz = parse_timezone(zone_name).unwrap();
             for expr in exprs {
                 let c = CompiledSchedule::compile(expr, zone_name).unwrap();
                 let spec = c.cron.unwrap();

@@ -29,7 +29,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::header::{
     AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE,
 };
-use axum::http::{HeaderName, HeaderValue, Request, StatusCode, Uri};
+use axum::http::{HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::Router;
@@ -68,6 +68,12 @@ pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// local Unix domain socket peer (`LocalPeer(true)`) or TCP (`LocalPeer(false)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalPeer(pub bool);
+
+/// Request extension on state-changing requests, cancelled when the client
+/// disconnects. Handlers keep running; only a wait that exists for the client's
+/// sake (`trigger?wait=true`) ends early.
+#[derive(Clone, Debug)]
+pub(crate) struct ClientGone(pub(crate) CancellationToken);
 
 /// Errors returned by [`ServerHooks::save_alert_channel`] and
 /// [`ServerHooks::delete_alert_channel`].
@@ -858,7 +864,9 @@ impl Server {
         let drain_res = state.tracker.drain(timeout).await;
 
         if let Some(path) = state.bound_socket {
-            let _ = std::fs::remove_file(path);
+            // Off the runtime and bounded: the data directory may be stalled.
+            let unlink = tokio::task::spawn_blocking(move || std::fs::remove_file(path));
+            let _ = tokio::time::timeout(Duration::from_secs(1), unlink).await;
         }
 
         drain_res
@@ -1022,11 +1030,29 @@ impl Server {
             .get()
             .expect("router initialized in Server::new")
             .clone();
-        let resp = match router.oneshot(req).await {
-            Ok(r) => r,
-            Err(never) => match never {},
-        };
+        let changes_state = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+        if !changes_state {
+            let Ok(resp) = router.oneshot(req).await;
+            return (resp, is_api);
+        }
 
+        // Hyper drops this future as soon as the client disconnects. Go runs a
+        // handler to its end regardless, and a state change needs that: dropped
+        // halfway, a saved job is never scheduled, an admitted run is never
+        // launched, and a reload leaves the workers it stopped down. The
+        // handler learns about the disconnect from `ClientGone` instead.
+        let gone = CancellationToken::new();
+        let _signal_disconnect = gone.clone().drop_guard();
+        req.extensions_mut().insert(ClientGone(gone));
+        let resp = match tokio::spawn(router.oneshot(req)).await {
+            Ok(Ok(resp)) => resp,
+            Err(err) => match err.try_into_panic() {
+                // Reported by the panic boundary in `handle_request`.
+                Ok(payload) => std::panic::resume_unwind(payload),
+                // Only a runtime that is shutting down cancels the task.
+                Err(_) => std::future::pending().await,
+            },
+        };
         (resp, is_api)
     }
 }
@@ -1406,6 +1432,77 @@ async fn serve_unix_loop(
     }
 }
 
+/// How long a client may accept no response bytes, or leave a request body
+/// unfinished. A stalled client would otherwise keep its read slot forever.
+const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Connection IO that fails when writes make no progress for
+/// [`RESPONSE_WRITE_TIMEOUT`]. The timer exists only while a write is blocked,
+/// so idle streams and clients that keep up never arm one.
+struct WriteDeadline<I> {
+    io: I,
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<I> WriteDeadline<I> {
+    fn check<T>(&mut self, cx: &mut Context<'_>, res: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if res.is_ready() {
+            self.timer = None;
+            return res;
+        }
+        self.timer
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(RESPONSE_WRITE_TIMEOUT)))
+            .as_mut()
+            .poll(cx)
+            .map(|()| Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl<I: hyper::rt::Read + Unpin> hyper::rt::Read for WriteDeadline<I> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<I: hyper::rt::Write + Unpin> hyper::rt::Write for WriteDeadline<I> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.check(cx, res)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.check(cx, res)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let res = Pin::new(&mut self.io).poll_flush(cx);
+        self.check(cx, res)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let res = Pin::new(&mut self.io).poll_shutdown(cx);
+        self.check(cx, res)
+    }
+}
+
 async fn serve_http1_connection<I>(
     srv: Arc<Server>,
     io: I,
@@ -1429,7 +1526,7 @@ async fn serve_http1_connection<I>(
         .header_read_timeout(Duration::from_secs(5))
         .max_buf_size(64 * 1024);
 
-    let conn = builder.serve_connection(io, svc);
+    let conn = builder.serve_connection(WriteDeadline { io, timer: None }, svc);
     tokio::pin!(conn);
 
     tokio::select! {
@@ -2992,5 +3089,292 @@ mod tests {
         drop(held);
 
         env.exec.shutdown(Duration::from_secs(2)).await.unwrap();
+    }
+
+    /// Sends one request on the Unix socket and hangs up without reading the
+    /// response, while `minicrond.db` is locked so the request cannot finish.
+    /// Returns once the lock is released again.
+    async fn request_then_hang_up(env: &TestEnv, sock: &std::path::Path, raw: &str) {
+        let lock = rusqlite::Connection::open(env._dir.path().join("minicrond.db")).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut stream = UnixStream::connect(sock).await.unwrap();
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        lock.execute_batch("ROLLBACK").unwrap();
+    }
+
+    async fn eventually(mut pred: impl FnMut() -> bool) -> bool {
+        for _ in 0..150 {
+            if pred() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        pred()
+    }
+
+    /// Hyper drops a handler when its client disconnects. An edit that commits
+    /// must still reach the scheduler, or a saved job never fires (and a
+    /// deleted one keeps firing) until the next reload.
+    #[tokio::test]
+    async fn edit_is_reconciled_after_client_disconnect() {
+        let reconciles = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&reconciles);
+        let env = setup_with_hooks(ServerHooks {
+            reconcile: Some(Arc::new(move || {
+                let count = Arc::clone(&count);
+                Box::pin(async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            })),
+            ..Default::default()
+        });
+        env.server.set_ready(true);
+        let sock = env._dir.path().join("minicrond.sock");
+        env.server.start("127.0.0.1:0", Some(&sock)).expect("start");
+
+        let body = r#"{"kind":"job","command":"true","schedule":"* * * * *"}"#;
+        let raw = format!(
+            "PUT /api/v1/jobs/gone HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        request_then_hang_up(&env, &sock, &raw).await;
+
+        assert!(
+            eventually(|| env.store.definition("gone").is_ok()).await,
+            "definition was not committed"
+        );
+        assert!(
+            eventually(|| reconciles.load(Ordering::SeqCst) == 1).await,
+            "committed edit was never reconciled"
+        );
+
+        env.server.shutdown(Duration::from_secs(2)).await.unwrap();
+        env.exec.shutdown(Duration::from_secs(2)).await.unwrap();
+    }
+
+    /// A run whose row was committed must be launched even if the client that
+    /// triggered it is gone; otherwise it stays `pending` and its idempotency
+    /// key answers for a run that never happened.
+    #[tokio::test]
+    async fn triggered_run_is_launched_after_client_disconnect() {
+        let env = setup();
+        env.server.set_ready(true);
+        let sock = env._dir.path().join("minicrond.sock");
+        env.server.start("127.0.0.1:0", Some(&sock)).expect("start");
+        let (st, _, body) = call(
+            &env.server,
+            true,
+            "PUT",
+            "/api/v1/jobs/fire",
+            "",
+            r#"{"kind":"job","command":"true"}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+        request_then_hang_up(
+            &env,
+            &sock,
+            "POST /api/v1/jobs/fire/trigger HTTP/1.1\r\nHost: localhost\r\nIdempotency-Key: k1\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+
+        assert!(
+            eventually(|| env
+                .store
+                .runs("fire", 5)
+                .is_ok_and(|runs| runs.len() == 1 && runs[0].status == "succeeded"))
+            .await,
+            "run was not launched: {:?}",
+            env.store.runs("fire", 5)
+        );
+
+        env.server.shutdown(Duration::from_secs(2)).await.unwrap();
+        env.exec.shutdown(Duration::from_secs(2)).await.unwrap();
+    }
+
+    /// Replacing a worker waits for the old process, which may take longer than
+    /// any fixed bound. Giving up in the middle would leave the worker stopped.
+    #[tokio::test(start_paused = true)]
+    async fn slow_reconcile_is_never_abandoned() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let (s, f) = (Arc::clone(&started), Arc::clone(&finished));
+        let env = setup_with_hooks(ServerHooks {
+            reconcile: Some(Arc::new(move || {
+                let (s, f) = (Arc::clone(&s), Arc::clone(&f));
+                Box::pin(async move {
+                    s.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(90)).await;
+                    f.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            })),
+            ..Default::default()
+        });
+        handlers::reconcile_committed(Arc::clone(&env.server))
+            .await
+            .expect("reconcile");
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert_eq!(finished.load(Ordering::SeqCst), 1);
+    }
+
+    fn finished_run_with_log(env: &TestEnv, lines: usize) -> String {
+        let def = Definition {
+            name: "big".into(),
+            kind: KIND_JOB.into(),
+            command: "true".into(),
+            ..Default::default()
+        };
+        let def = env.store.create_definition(def, "test").unwrap();
+        let run_id = uuid::Uuid::now_v7().to_string();
+        env.store
+            .create_run(&crate::model::Run {
+                id: run_id.clone(),
+                definition_id: def.id,
+                job: def.name,
+                kind: KIND_JOB.into(),
+                status: "succeeded".into(),
+                trigger: "manual".into(),
+                attempt: 1,
+                queued_at: chrono::Utc::now(),
+                ..Default::default()
+            })
+            .unwrap();
+        let writer = env
+            .logs
+            .open(&run_id, "big", KIND_JOB, WriterOptions::default())
+            .unwrap();
+        for _ in 0..lines {
+            writer.write(STDOUT, &[b'x'; 200], 0).unwrap();
+        }
+        env.logs.close(&run_id).unwrap();
+        run_id
+    }
+
+    /// A client that stops reading holds a read slot only for a while.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_readers_are_disconnected() {
+        let env = setup();
+        env.logs.io().hold_paused_clock();
+        env.server.set_ready(true);
+        let run_id = finished_run_with_log(&env, 5000);
+        let mut clients = Vec::new();
+        let mut conns = Vec::new();
+        for _ in 0..3 {
+            let (mut client, server_io) = tokio::io::duplex(1024);
+            conns.push(tokio::spawn(serve_http1_connection(
+                Arc::clone(&env.server),
+                TokioIo::new(server_io),
+                true,
+                CancellationToken::new(),
+            )));
+            let req = format!("GET /api/v1/runs/{run_id}/log/raw HTTP/1.1\r\nHost: x\r\n\r\n");
+            client.write_all(req.as_bytes()).await.unwrap();
+            clients.push(client);
+        }
+        for conn in conns {
+            tokio::time::timeout(Duration::from_secs(120), conn)
+                .await
+                .expect("a stalled client is still connected")
+                .unwrap();
+        }
+        let path = format!("/api/v1/runs/{run_id}/log/raw");
+        let (st, _, body) = call(&env.server, true, "GET", &path, "", "", &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body.len(), 5000 * 201);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_reader_gets_the_whole_log() {
+        let env = setup();
+        env.logs.io().hold_paused_clock();
+        env.server.set_ready(true);
+        let run_id = finished_run_with_log(&env, 200);
+        let (mut client, server_io) = tokio::io::duplex(1024);
+        tokio::spawn(serve_http1_connection(
+            Arc::clone(&env.server),
+            TokioIo::new(server_io),
+            true,
+            CancellationToken::new(),
+        ));
+        let req = format!(
+            "GET /api/v1/runs/{run_id}/log/raw HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let (mut got, mut buf) = (Vec::new(), [0u8; 1024]);
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let n = client.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        let head = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert_eq!(got[head..].iter().filter(|&&b| b == b'x').count(), 200 * 200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_request_body_times_out() {
+        let env = setup();
+        env.server.set_ready(true);
+        let (mut client, server_io) = tokio::io::duplex(4096);
+        tokio::spawn(serve_http1_connection(
+            Arc::clone(&env.server),
+            TokioIo::new(server_io),
+            true,
+            CancellationToken::new(),
+        ));
+        client
+            .write_all(b"POST /api/v1/jobs HTTP/1.1\r\nHost: x\r\nContent-Length: 500\r\n\r\n{")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(60), client.read_to_end(&mut resp))
+            .await
+            .expect("no answer")
+            .unwrap();
+        let resp = String::from_utf8_lossy(&resp);
+        assert!(resp.starts_with("HTTP/1.1 422"), "resp={resp}");
+    }
+
+    /// A key that cannot be used must not turn into "no key": the caller relies
+    /// on it to run the job once.
+    #[tokio::test]
+    async fn non_ascii_idempotency_key_is_honored() {
+        let env = setup();
+        env.server.set_ready(true);
+        let job = r#"{"name":"once","command":"true"}"#;
+        call(&env.server, true, "POST", "/api/v1/jobs", "", job, &[]).await;
+        let trigger = |key: &[u8]| {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/jobs/once/trigger")
+                .header("Idempotency-Key", HeaderValue::from_bytes(key).unwrap())
+                .body(Body::empty())
+                .unwrap();
+            let server = Arc::clone(&env.server);
+            async move {
+                let resp = server.handle_request(req, true).await;
+                let status = resp.status();
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                (status, json)
+            }
+        };
+        let (_, first) = trigger("kéy".as_bytes()).await;
+        let (_, again) = trigger("kéy".as_bytes()).await;
+        assert!(first["run_id"].is_string(), "first={first}");
+        assert_eq!(first["run_id"], again["run_id"]);
+        let (st, body) = trigger(b"k\xe9y").await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "body={body}");
+        env.exec.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 }

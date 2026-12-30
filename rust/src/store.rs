@@ -3080,6 +3080,20 @@ impl Store {
         lim: &QueueLimits,
         unique: bool,
     ) -> Result<Option<String>, StoreError> {
+        self.enqueue_run_if(r, idem, lim, unique, || true)
+    }
+
+    /// [`Store::enqueue_run`] for a caller that may stop waiting: `may_commit`
+    /// is asked once, right before the commit, and `false` rolls the whole
+    /// transaction back.
+    pub(crate) fn enqueue_run_if(
+        &self,
+        r: &Run,
+        idem: Option<&Idempotency>,
+        lim: &QueueLimits,
+        unique: bool,
+        may_commit: impl FnOnce() -> bool,
+    ) -> Result<Option<String>, StoreError> {
         self.backend.with_writer(|conn| {
             let tx = begin_immediate(conn)?;
             if let Some(idem) = idem {
@@ -3149,6 +3163,12 @@ impl Store {
                         ],
                     )?;
                 }
+            }
+            if !may_commit() {
+                return Err(StoreError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "enqueue abandoned by its caller",
+                )));
             }
             tx.commit()?;
             Ok(None)

@@ -585,12 +585,15 @@ impl LogDb {
     ///
     /// Chunks for which `protect(run_id, number)` returns `true` are skipped
     /// and never counted toward `want_bytes`.
+    ///
+    /// Batches commit on their own, so an error comes with what was already
+    /// deleted: the caller must still compact and account for it.
     pub fn prune_oldest(
         &self,
         want_bytes: i64,
         protect: impl Fn(&str, i32) -> bool,
         cancel: Option<&CancellationToken>,
-    ) -> Result<PruneResult, LogDbError> {
+    ) -> (PruneResult, Option<LogDbError>) {
         let mut res = PruneResult::default();
         // Keyset cursor visits each protected row at most once per pass.
         let mut cursor_us: i64 = i64::MIN / 2;
@@ -598,9 +601,9 @@ impl LogDb {
 
         while res.bytes < want_bytes {
             if is_canceled(cancel) {
-                return Err(LogDbError::Canceled);
+                return (res, Some(LogDbError::Canceled));
             }
-            let (batch, scanned, next_us, next_row, gone) = self.write_tx(cancel, |tx| {
+            let step = self.write_tx(cancel, |tx| {
                 let mut scanned: usize = 0;
                 let mut next_us = cursor_us;
                 let mut next_row = cursor_row;
@@ -657,7 +660,11 @@ impl LogDb {
                     next_row,
                     gone,
                 ))
-            })?;
+            });
+            let (batch, scanned, next_us, next_row, gone) = match step {
+                Ok(step) => step,
+                Err(err) => return (res, Some(err)),
+            };
 
             self.remove_files(&gone);
             cursor_us = next_us;
@@ -670,7 +677,7 @@ impl LogDb {
             }
         }
 
-        Ok(res)
+        (res, None)
     }
 
     /// Returns `(number, ok)` where `number` is the lowest chunk number of
@@ -716,16 +723,7 @@ impl LogDb {
             if is_canceled(cancel) {
                 return Err(LogDbError::Canceled);
             }
-            more = self.write_conn(cancel, |conn| {
-                let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-                if free == 0 {
-                    return Ok(false);
-                }
-                conn.execute_batch("PRAGMA incremental_vacuum(1024);")?;
-                let after: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-                // No progress means auto_vacuum is off for this file.
-                Ok(after > 0 && after < free)
-            })?;
+            more = self.write_conn(cancel, |conn| vacuum_step(conn))?;
         }
         if is_canceled(cancel) {
             return Err(LogDbError::Canceled);
@@ -994,6 +992,25 @@ fn init_schema(db: &WriterPool) -> Result<(), LogDbError> {
         }
         Ok(())
     })
+}
+
+/// Runs one incremental vacuum step and reports whether another one can free
+/// more pages.
+fn vacuum_step(conn: &Connection) -> Result<bool, LogDbError> {
+    let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    if free == 0 {
+        return Ok(false);
+    }
+    {
+        // The pragma frees one page per step, and `execute_batch` steps a
+        // statement once: run it to its end.
+        let mut stmt = conn.prepare("PRAGMA incremental_vacuum(1024)")?;
+        let mut rows = stmt.query([])?;
+        while rows.next()?.is_some() {}
+    }
+    let after: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    // No progress means auto_vacuum is off for this file.
+    Ok(after > 0 && after < free)
 }
 
 fn put_chunks_in_tx(
@@ -1485,7 +1502,7 @@ mod tests {
         put_run(&ldb, "a-oldest", base - ChronoDuration::hours(3), 2, 1000);
         put_run(&ldb, "b-middle", base - ChronoDuration::hours(1), 2, 1000);
 
-        let res = ldb.prune_oldest(2500, |_, _| false, None).unwrap();
+        let res = prune_oldest_ok(&ldb, 2500, |_, _| false);
         assert_eq!(
             res,
             PruneResult {
@@ -1501,9 +1518,7 @@ mod tests {
         let old = Utc::now() - ChronoDuration::hours(100);
         put_run(&ldb2, "protected", old, 3 * PRUNE_BATCH, 10);
         put_run(&ldb2, "eligible", old + ChronoDuration::hours(1), 4, 10);
-        let res2 = ldb2
-            .prune_oldest(1 << 20, |id, _| id == "protected", None)
-            .unwrap();
+        let res2 = prune_oldest_ok(&ldb2, 1 << 20, |id, _| id == "protected");
         assert_eq!(res2.chunks, 4);
         assert_eq!(res2.runs, 1);
         assert_eq!(ldb2.stats().unwrap().chunks, (3 * PRUNE_BATCH) as i64);
@@ -1526,6 +1541,55 @@ mod tests {
         }
         let (_, ok) = ldb.tail_start("missing", 1000, None).unwrap();
         assert!(!ok);
+    }
+
+    fn prune_oldest_ok(
+        ldb: &LogDb,
+        want: i64,
+        protect: impl Fn(&str, i32) -> bool,
+    ) -> PruneResult {
+        let (res, err) = ldb.prune_oldest(want, protect, None);
+        assert!(err.is_none(), "err={err:?}");
+        res
+    }
+
+    /// Batches commit one by one, so a later failure must not hide what is
+    /// already gone: the caller compacts and accounts for it.
+    #[test]
+    fn prune_oldest_reports_committed_batches_with_the_error() {
+        let (dir, ldb) = open_test();
+        let base = Utc::now();
+        let old = PRUNE_BATCH + 10;
+        put_run(&ldb, "old", base - ChronoDuration::hours(2), old, 100);
+        put_run(&ldb, "poison", base, 1, 100);
+        Connection::open(dir.path().join("minicrond-logs.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_delete BEFORE DELETE ON log_chunks
+                 WHEN OLD.run_id='poison' BEGIN SELECT RAISE(ABORT,'disk I/O error'); END",
+            )
+            .unwrap();
+
+        let (res, err) = ldb.prune_oldest(1 << 30, |_, _| false, None);
+        assert!(err.is_some_and(|e| e.to_string().contains("disk I/O error")));
+        assert_eq!(res.chunks, PRUNE_BATCH as i64);
+        assert_eq!(res.bytes, PRUNE_BATCH as i64 * 100);
+    }
+
+    /// Each step is a transaction with its own fsync, so a step has to free its
+    /// whole share of pages and not a single one.
+    #[test]
+    fn vacuum_step_frees_all_its_pages() {
+        let (_dir, ldb) = open_test();
+        let data = vec![7u8; 64 << 10];
+        let chunks: Vec<Chunk> = (1..=16).map(|c| make_chunk(c, c as u64, c as u64, &data)).collect();
+        let old = Utc::now() - ChronoDuration::hours(48);
+        ldb.put_chunks_at("r", "job", "job", old, &chunks, None).unwrap();
+        ldb.prune(Utc::now(), None).unwrap();
+        let free = pragma_i64(&ldb, "freelist_count");
+        assert!((100..1024).contains(&free), "free={free}");
+        let more = ldb.write_conn(None, |conn| vacuum_step(conn)).unwrap();
+        assert!(!more, "one step left {} free pages", pragma_i64(&ldb, "freelist_count"));
     }
 
     #[test]
@@ -1595,7 +1659,8 @@ mod tests {
         assert!(ldb.compact(Some(&cancel)).unwrap_err().is_canceled());
         assert!(ldb
             .prune_oldest(100, |_, _| false, Some(&cancel))
-            .unwrap_err()
+                    .1
+                    .unwrap()
             .is_canceled());
 
         // Release external lock: normal writes succeed and busy_timeout is back to 5000.
@@ -1791,7 +1856,8 @@ mod tests {
                 "prune_to_size" => ldb.prune_to_size(1, Some(&cancel)).unwrap_err(),
                 "prune_oldest" => ldb
                     .prune_oldest(1024, |_, _| false, Some(&cancel))
-                    .unwrap_err(),
+                    .1
+                    .unwrap(),
                 "compact" => ldb.compact(Some(&cancel)).unwrap_err(),
                 _ => unreachable!(),
             };
@@ -1811,7 +1877,7 @@ mod tests {
     fn delete_runs_handles_more_than_128_runs_and_prune_oldest_empty_and_files() {
         let (_dir, ldb) = open_test();
         assert_eq!(
-            ldb.prune_oldest(1000, |_, _| false, None).unwrap(),
+            prune_oldest_ok(&ldb, 1000, |_, _| false),
             PruneResult::default()
         );
 
@@ -1828,7 +1894,7 @@ mod tests {
         let old = now - ChronoDuration::hours(24);
         put_file_chunk(&ldb, "f-old", 1, 4000, old);
         put_file_chunk(&ldb, "f-new", 1, 4000, now);
-        let res = ldb.prune_oldest(3000, |_, _| false, None).unwrap();
+        let res = prune_oldest_ok(&ldb, 3000, |_, _| false);
         assert_eq!(
             res,
             PruneResult {

@@ -23,7 +23,6 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, FixedOffset, LocalResult, NaiveDate, Offset, TimeZone, Utc};
-use chrono_tz::Tz;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -41,6 +40,7 @@ use crate::sqlite;
 use crate::store::{AlertUpdate, RetentionCandidate, Store};
 use crate::supervisor::Supervisor;
 use crate::{log_error, log_info, log_warn};
+use crate::tz::Zone;
 
 // ============================================================================
 // Constants
@@ -65,6 +65,19 @@ const DEFAULT_EXECUTOR_SHUTDOWN_BUDGET: Duration = Duration::from_secs(15);
 
 /// Cooldown between log disk-budget passes.
 const DEFAULT_DISK_CHECK_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Bound on waiting for the reload lock and reading the definitions in one
+/// post-commit reconcile attempt (Go's `reconcileAttemptTimeout`).
+const RECONCILE_PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on closing each database at exit. A stalled disk must not keep the
+/// daemon from exiting.
+const STORE_CLOSE_BUDGET: Duration = Duration::from_secs(10);
+
+/// What the archiver may take past its own deadline at exit.
+const ARCHIVER_STOP_SLACK: Duration = Duration::from_secs(2);
+
+/// Wait at exit for blocking calls that outlived the staged shutdown.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Maximum alert delivery observations parked while awaiting deferred run rows (ADR-16).
 const MAX_PARKED_ALERTS: usize = 256;
@@ -102,7 +115,11 @@ pub fn run_daemon_cli(config_path: PathBuf, data_dir: PathBuf) -> Result<(), Str
             .map_err(|e| format!("build tokio runtime: {e}"))?
     };
 
-    rt.block_on(run_daemon_with_signals(config_path, data_dir))
+    let res = rt.block_on(run_daemon_with_signals(config_path, data_dir));
+    // Dropping the runtime waits without limit for blocking calls. One that is
+    // stuck in a stalled disk has used up the shutdown budget already.
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    res
 }
 
 async fn run_daemon_with_signals(config_path: PathBuf, data_dir: PathBuf) -> Result<(), String> {
@@ -779,15 +796,17 @@ impl Daemon {
             .await;
 
         let close_res = if maintenance_stuck.load(Ordering::Acquire) {
-            log_error!("not closing the metadata database: a maintenance loop is still running; SQLite recovers at the next start");
+            log_error!("not closing the metadata database: a maintenance or shutdown step is still running; SQLite recovers at the next start");
             Ok(())
         } else {
             let st_close = Arc::clone(&st);
-            match tokio::task::spawn_blocking(move || st_close.close()).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(err)) => Err(err.to_string()),
-                Err(err) => Err(format!("close metadata store task: {err}")),
-            }
+            teardown_step(
+                "close metadata store",
+                STORE_CLOSE_BUDGET,
+                &maintenance_stuck,
+                move || st_close.close().map_err(|err| err.to_string()),
+            )
+            .await
         };
 
         join_results(inner_res, close_res)
@@ -918,32 +937,42 @@ impl Daemon {
                 }
             });
             let logs_stop = Arc::clone(&logs);
-            let stop_res = tokio::task::spawn_blocking(move || {
-                logs_stop.stop_archiver(Some(&archive_cancel))
-            })
+            let stop_res = teardown_step(
+                "stop log archiver",
+                archive_dur + ARCHIVER_STOP_SLACK,
+                &maintenance_stuck,
+                move || {
+                    logs_stop
+                        .stop_archiver(Some(&archive_cancel))
+                        .map_err(|err| err.to_string())
+                },
+            )
             .await;
             timer_done.cancel();
             let _ = timer_handle.await;
-            match stop_res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    log_warn!(
-                        "log archival interrupted at shutdown; the next start will finish it",
-                        "error" => err
-                    );
-                }
-                Err(err) => {
-                    log_warn!("log archival task failed at shutdown", "error" => err);
-                }
+            if let Err(err) = stop_res {
+                log_warn!(
+                    "log archival interrupted at shutdown; the next start will finish it",
+                    "error" => err
+                );
             }
         }
 
         // Step 11a: close logdb if maintenance did not stick.
         if let Some(db) = ldb {
             if maintenance_stuck.load(Ordering::Acquire) {
-                log_error!("not closing the log database: a maintenance loop is still running; SQLite recovers at the next start");
+                log_error!("not closing the log database: a maintenance or shutdown step is still running; SQLite recovers at the next start");
             } else {
-                let _ = tokio::task::spawn_blocking(move || db.close()).await;
+                let _ = teardown_step(
+                    "close log database",
+                    STORE_CLOSE_BUDGET,
+                    &maintenance_stuck,
+                    move || {
+                        db.close();
+                        Ok(())
+                    },
+                )
+                .await;
             }
         }
 
@@ -1771,10 +1800,20 @@ impl Daemon {
 
     /// Refreshes scheduler and worker supervisor from the authoritative
     /// registry without resetting unchanged workers (ADR-25).
+    ///
+    /// Only the preparation is bounded. Applying the definitions must not be
+    /// abandoned: it stops changed workers before it starts their replacements.
     pub async fn reconcile(&self) -> Result<(), String> {
-        let _guard = self.reload_mu.lock().await;
-        let _ = self.ready_config()?;
-        self.reconcile_locked(false).await
+        let prepare = async {
+            let guard = self.reload_mu.lock().await;
+            let _ = self.ready_config()?;
+            let defs = self.stored_definitions().await?;
+            Ok::<_, String>((guard, defs))
+        };
+        let (_guard, defs) = tokio::time::timeout(RECONCILE_PREPARE_TIMEOUT, prepare)
+            .await
+            .map_err(|_| "reconcile timed out".to_string())??;
+        self.apply_definitions(defs, false).await
     }
 
     /// Persists an alert channel and atomically reloads the live alert registry.
@@ -1891,13 +1930,29 @@ impl Daemon {
 
     /// Called with `reload_mu` held and `self.mu` released.
     async fn reconcile_locked(&self, reload: bool) -> Result<(), String> {
-        let (st, sched, superv) = {
+        let defs = self.stored_definitions().await?;
+        self.apply_definitions(defs, reload).await
+    }
+
+    async fn stored_definitions(&self) -> Result<Vec<Definition>, String> {
+        let st = self
+            .mu
+            .lock()
+            .store
+            .clone()
+            .ok_or_else(|| "daemon is not ready".to_string())?;
+        tokio::task::spawn_blocking(move || st.definitions())
+            .await
+            .map_err(|e| format!("read definitions task: {e}"))?
+            .map_err(|e| e.to_string())
+    }
+
+    /// Hands `defs` to the scheduler and the supervisor. Called with
+    /// `reload_mu` held and `self.mu` released.
+    async fn apply_definitions(&self, defs: Vec<Definition>, reload: bool) -> Result<(), String> {
+        let (sched, superv) = {
             let guard = self.mu.lock();
             (
-                guard
-                    .store
-                    .clone()
-                    .ok_or_else(|| "daemon is not ready".to_string())?,
                 guard
                     .sched
                     .clone()
@@ -1908,12 +1963,6 @@ impl Daemon {
                     .ok_or_else(|| "daemon is not ready".to_string())?,
             )
         };
-
-        let defs = tokio::task::spawn_blocking(move || st.definitions())
-            .await
-            .map_err(|e| format!("read definitions task: {e}"))?
-            .map_err(|e| e.to_string())?;
-
         sched
             .reload(defs.clone())
             .await
@@ -2097,7 +2146,7 @@ impl Daemon {
                 let logs_c = Arc::clone(&logs);
                 let c_del = cancel.clone();
                 let ids_for_logs = ids.clone();
-                let (deletable, del_err) = match tokio::task::spawn_blocking(move || {
+                let (deletable, del_err) = match logs.io().spawn_blocking(move || {
                     logs_c.delete_runs(&ids_for_logs, Some(&c_del))
                 })
                 .await
@@ -2188,14 +2237,18 @@ impl Daemon {
                     let start = Instant::now();
                     let logs_c = Arc::clone(&logs);
                     let c1 = cancel.clone();
-                    match tokio::task::spawn_blocking(move || logs_c.flush_active(Some(&c1))).await {
+                    match logs.io().spawn_blocking(move || logs_c.flush_active(Some(&c1))).await {
                         Ok(Ok(())) => {}
+                        // `supervise_maintenance` restarts the loop.
+                        Err(err) if err.is_panic() => {
+                            std::panic::resume_unwind(err.into_panic())
+                        }
                         Ok(Err(_)) | Err(_) => return,
                     }
                     let logs_c = Arc::clone(&logs);
                     let c2 = cancel.clone();
                     if let Ok(Err(err)) =
-                        tokio::task::spawn_blocking(move || logs_c.archive_orphans(Some(&c2))).await
+                        logs.io().spawn_blocking(move || logs_c.archive_orphans(Some(&c2))).await
                     {
                         if !cancel.is_cancelled() {
                             log_error!("orphaned log retry failed", "error" => err);
@@ -2249,9 +2302,9 @@ impl Daemon {
                 _ => return,
             }
         };
-        let _timed = TimedGuard::new(logs, "log_prune");
+        let _timed = TimedGuard::new(Arc::clone(&logs), "log_prune");
         let c = cancel.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = logs.io().spawn_blocking(move || {
             struct CompactGuard {
                 ldb: Arc<LogDb>,
                 cancel: CancellationToken,
@@ -2337,8 +2390,9 @@ impl Daemon {
         }
         let _timed = TimedGuard::new(Arc::clone(&logs), "quarantine_purge");
         let c = cancel.clone();
-        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
-            logs.purge_quarantine(policy, SystemTime::now(), Some(&c))
+        let logs_c = Arc::clone(&logs);
+        if let Ok(Err(err)) = logs.io().spawn_blocking(move || {
+            logs_c.purge_quarantine(policy, SystemTime::now(), Some(&c))
         })
         .await
         {
@@ -2381,7 +2435,7 @@ impl Daemon {
         let start = Instant::now();
         let logs_c = Arc::clone(&logs);
         let c = cancel.clone();
-        let res = tokio::task::spawn_blocking(move || logs_c.enforce_disk_budget(Some(&c))).await;
+        let res = logs.io().spawn_blocking(move || logs_c.enforce_disk_budget(Some(&c))).await;
         if let Ok((st, err)) = res {
             if let Some(err) = err {
                 if !cancel.is_cancelled() {
@@ -2488,7 +2542,7 @@ fn validate_alert_references(
 /// Returns the next occurrence of the `"HH:MM"` local wall-clock time in
 /// `tz_name` strictly after `now`, preserving wall-clock time across DST.
 fn next_daily(now: DateTime<Utc>, clock: &str, tz_name: &str) -> DateTime<Utc> {
-    let tz = cron::parse_timezone(tz_name).unwrap_or(Tz::UTC);
+    let tz = cron::parse_timezone(tz_name).unwrap_or(Zone::UTC);
     let (mut hour, mut minute) = (3u32, 30u32);
     if let Some((hh, mm)) = clock.split_once(':') {
         if let Ok(h) = hh.parse::<u32>() {
@@ -2513,7 +2567,7 @@ fn next_daily(now: DateTime<Utc>, clock: &str, tz_name: &str) -> DateTime<Utc> {
     }
 }
 
-fn date_in_tz(date: NaiveDate, hour: u32, minute: u32, tz: Tz) -> DateTime<Utc> {
+fn date_in_tz(date: NaiveDate, hour: u32, minute: u32, tz: Zone) -> DateTime<Utc> {
     let naive = date.and_hms_opt(hour, minute, 0).expect("valid HH:MM");
     match tz.from_local_datetime(&naive) {
         LocalResult::Single(dt) => dt.with_timezone(&Utc),
@@ -2532,6 +2586,29 @@ fn date_in_tz(date: NaiveDate, hour: u32, minute: u32, tz: Tz) -> DateTime<Utc> 
                 .earliest()
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|| Utc.from_utc_datetime(&naive))
+        }
+    }
+}
+
+/// Runs a blocking teardown step and leaves it behind after `limit`. That sets
+/// `stuck`, so later steps do not wait for the same disk. The files it would
+/// have closed are recovered at the next start.
+async fn teardown_step(
+    what: &str,
+    limit: Duration,
+    stuck: &AtomicBool,
+    step: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    match tokio::time::timeout(limit, tokio::task::spawn_blocking(step)).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => Err(format!("{what} task: {err}")),
+        Err(_) => {
+            log_error!(
+                "shutdown step did not finish in time; exiting without it, the next start recovers",
+                "step" => what
+            );
+            stuck.store(true, Ordering::Release);
+            Err(format!("{what}: timed out"))
         }
     }
 }
@@ -2669,7 +2746,7 @@ mod tests {
 
     #[test]
     fn test_next_daily_preserves_wall_clock_across_dst() {
-        let tz: Tz = "America/New_York".parse().unwrap();
+        let tz = Zone::load("America/New_York").unwrap();
         for (y, m, d, ny, nm, nd) in [
             (2026, 3, 7, 2026, 3, 8),   // spring forward
             (2026, 10, 31, 2026, 11, 1), // fall back
