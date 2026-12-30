@@ -1,0 +1,985 @@
+namespace minicrond.logdb
+
+pub const APPLICATION_ID: i64 = 1296257612
+pub const SCHEMA_VERSION: i64 = 1
+pub const FILES_DIR_NAME: str = "log-archive"
+pub const DB_FILE_NAME: str = "minicrond-logs.db"
+
+priv const PRUNE_BATCH: i64 = 256
+
+@derive(Show)
+pub struct LogDbError {
+    pub message: str
+    pub is_busy: bool = false
+}
+
+pub struct Chunk {
+    pub number: i64
+    pub first_seq: u64
+    pub last_seq: u64
+    pub raw_bytes: i64
+    pub archived_us: i64 = 0
+    pub blob: Vec<u8> = []
+    pub file_bytes: i64 = 0
+}
+
+pub struct RunBatch {
+    pub run_id: str
+    pub job: str = ""
+    pub kind: str = ""
+    pub created_us: i64 = 0
+    pub updated_us: i64 = 0
+    pub chunks: Vec<Chunk> = []
+}
+
+@derive(Copy, Eq)
+pub struct LogDbStats {
+    pub runs: i64 = 0
+    pub chunks: i64 = 0
+    pub blob_bytes: i64 = 0
+    pub file_bytes: i64 = 0
+    pub db_bytes: i64 = 0
+    pub wal_bytes: i64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct PruneResult {
+    pub chunks: i64 = 0
+    pub bytes: i64 = 0
+    pub runs: i64 = 0
+}
+
+priv struct FileRef {
+    run_id: str
+    number: i64
+}
+
+pub linear struct LogDb {
+    priv writer: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>
+    priv reader: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>
+    pub db_path: str
+    pub files_dir: str
+}
+
+priv fn db_err(op: str, e: bsqlite.Error) -> LogDbError {
+    let busy = match e {
+        bsqlite.Error.Busy => true,
+        _ => false,
+    }
+    let detail = match e {
+        bsqlite.Error.Io => "io error",
+        bsqlite.Error.Truncated => "truncated",
+        bsqlite.Error.Corrupt => "corrupt database",
+        bsqlite.Error.InvalidHeader => "invalid database header",
+        bsqlite.Error.Unsupported => "unsupported operation",
+        bsqlite.Error.Sql { at } => "sql error at $at",
+        bsqlite.Error.NotFound => "not found",
+        bsqlite.Error.Usage => "usage error",
+        bsqlite.Error.Ambiguous => "ambiguous",
+        bsqlite.Error.IntegerOverflow => "integer overflow",
+        bsqlite.Error.ResourceLimit => "resource limit",
+        bsqlite.Error.Full => "database full",
+        bsqlite.Error.BrokenPipe => "broken pipe",
+        bsqlite.Error.Busy => "database is locked",
+        bsqlite.Error.Constraint => "constraint violation",
+        bsqlite.Error.Mismatch => "type mismatch",
+        bsqlite.Error.Transaction => "transaction error",
+    }
+    LogDbError { message: "$op: $detail", is_busy: busy }
+}
+
+priv fn io_err(op: str, e: std.sys.IoError) -> LogDbError {
+    let msg = e.kind.message()
+    LogDbError { message: "$op (${e.path}): $msg", is_busy: false }
+}
+
+pub fn format_chunk_number(number: i64) -> str {
+    let s = "$number"
+    if s.len() >= 6u64 {
+        return s
+    }
+    let b = std.bytes.Bytes.with_capacity(6u64)
+    let pad = 6u64 - s.len()
+    for _ in 0u64..pad {
+        b.push_byte('0')
+    }
+    b.push_str(s)
+    b.to_str() ?? s
+}
+
+pub fn valid_run_id(run_id: str) -> bool {
+    minicrond.model.is_valid_run_id(run_id)
+}
+
+priv fn placeholders(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n * 2u64)
+    for i in 0u64..n {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        b.push_byte('?')
+    }
+    b.to_str() ?? ""
+}
+
+priv fn exec_sql(mut conn: bsqlite.Database, op: str, sql: str) needs { std.sys.Fs } fails { LogDbError } {
+    let _ = conn.exec(sql) catch { e => fail db_err(op, e) }
+}
+
+priv fn query_single_i64(mut conn: bsqlite.Database, op: str, sql: str) -> i64 needs { std.sys.Fs } fails { LogDbError } {
+    let rs = conn.query(sql) catch { e => fail db_err(op, e) }
+    if rs.is_empty() {
+        return 0
+    }
+    match rs.cell(0u64, 0u64) {
+        .Some(v) => v.as_i64() ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn init_schema(mut conn: bsqlite.Database, sync_mode: str) needs { std.sys.Fs } fails { LogDbError } {
+    exec_sql(mut conn, "pragma journal_mode", "PRAGMA journal_mode=WAL")?
+    exec_sql(mut conn, "pragma foreign_keys", "PRAGMA foreign_keys=ON")?
+    let sync_sql = if sync_mode == "normal" || sync_mode == "NORMAL" {
+        "PRAGMA synchronous=NORMAL"
+    } else {
+        "PRAGMA synchronous=FULL"
+    }
+    exec_sql(mut conn, "pragma synchronous", sync_sql)?
+    exec_sql(mut conn, "pragma busy_timeout", "PRAGMA busy_timeout=5000")?
+
+    let app_id = query_single_i64(mut conn, "read application_id", "PRAGMA application_id")?
+    let user_ver = query_single_i64(mut conn, "read user_version", "PRAGMA user_version")?
+    let table_count = query_single_i64(
+        mut conn,
+        "check schema tables",
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='log_runs'",
+    )?
+
+    if table_count == 0 {
+        if app_id != 0 && app_id != APPLICATION_ID {
+            fail LogDbError { message: "unexpected log database application_id: $app_id" }
+        }
+        exec_sql(
+            mut conn,
+            "create log_runs",
+            "CREATE TABLE log_runs (run_id TEXT PRIMARY KEY, job TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '', created_us INTEGER NOT NULL, updated_us INTEGER NOT NULL)",
+        )?
+        exec_sql(
+            mut conn,
+            "create log_chunks",
+            "CREATE TABLE log_chunks (run_id TEXT NOT NULL REFERENCES log_runs(run_id) ON DELETE CASCADE, number INTEGER NOT NULL, first_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL, raw_bytes INTEGER NOT NULL, archived_us INTEGER NOT NULL, blob BLOB NOT NULL, file_bytes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run_id, number))",
+        )?
+        exec_sql(mut conn, "create idx_log_chunks_seq", "CREATE INDEX idx_log_chunks_seq ON log_chunks(run_id, last_seq)")?
+        exec_sql(mut conn, "create idx_log_chunks_archived", "CREATE INDEX idx_log_chunks_archived ON log_chunks(archived_us)")?
+        exec_sql(mut conn, "create idx_log_chunks_files", "CREATE INDEX idx_log_chunks_files ON log_chunks(run_id, number, file_bytes) WHERE file_bytes>0")?
+        exec_sql(mut conn, "set application_id", "PRAGMA application_id=1296257612")?
+        exec_sql(mut conn, "set user_version", "PRAGMA user_version=1")?
+    } else {
+        if app_id != 0 && app_id != APPLICATION_ID {
+            fail LogDbError { message: "log database application_id mismatch: got $app_id" }
+        }
+        if user_ver != 0 && user_ver != SCHEMA_VERSION {
+            fail LogDbError { message: "unsupported log database schema version: $user_ver" }
+        }
+        if app_id == 0 {
+            exec_sql(mut conn, "set application_id", "PRAGMA application_id=1296257612")?
+        }
+        if user_ver == 0 {
+            exec_sql(mut conn, "set user_version", "PRAGMA user_version=1")?
+        }
+    }
+
+    let _ = try conn.exec("DROP INDEX IF EXISTS idx_log_runs_time")
+}
+
+pub fn LogDb.open(data_dir: str, sync_mode: str = "full") -> LogDb needs { std.sys.Fs, minicrond.posix.Raw } fails { LogDbError } {
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_err("create log database directory", e) }
+    let _ = try minicrond.posix.chmod_path(data_dir, 0o700u32)
+
+    let db_path = std.path.join(data_dir, DB_FILE_NAME)
+    let files_dir = std.path.join(data_dir, FILES_DIR_NAME)
+
+    let wdb = bsqlite.Database.open_rw(db_path) catch { e => fail db_err("open log database writer", e) }
+    let init_res = try { init_schema(mut wdb, sync_mode)? }
+    if init_res is .Err(err) {
+        bsqlite.Database.close(move wdb)
+        fail err
+    }
+
+    let rdb_res = try { bsqlite.Database.open(db_path)? }
+    let rdb = match move rdb_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            bsqlite.Database.close(move wdb)
+            fail db_err("open log database reader", e)
+        },
+    }
+    let _ = try rdb.exec("PRAGMA busy_timeout=5000")
+
+    let _ = try minicrond.posix.chmod_path(db_path, 0o600u32)
+    let _ = try minicrond.posix.chmod_path("$db_path-wal", 0o600u32)
+    let _ = try minicrond.posix.chmod_path("$db_path-shm", 0o600u32)
+
+    LogDb {
+        writer: std.sync.Shared.new_mutex(move wdb),
+        reader: std.sync.Shared.new_mutex(move rdb),
+        db_path,
+        files_dir,
+    }
+}
+
+pub fn LogDb.share(db: LogDb) -> LogDb {
+    LogDb {
+        writer: db.writer.share(),
+        reader: db.reader.share(),
+        db_path: db.db_path.clone(),
+        files_dir: db.files_dir.clone(),
+    }
+}
+
+pub fn LogDb.close(move db: LogDb) needs { std.sys.Fs } {
+    let LogDb { writer, reader, .. } = move db
+    std.sync.Shared.release_mutex_with(move reader, { move conn => bsqlite.Database.close(move conn) })
+    std.sync.Shared.release_mutex_with(move writer, { move conn => bsqlite.Database.close(move conn) })
+}
+
+pub fn LogDb.files_dir_path(db: LogDb) -> str {
+    db.files_dir.clone()
+}
+
+pub fn LogDb.run_files_dir(db: LogDb, run_id: str) -> str {
+    std.path.join(db.files_dir, run_id)
+}
+
+pub fn LogDb.chunk_path(db: LogDb, run_id: str, number: i64) -> str {
+    let dir = std.path.join(db.files_dir, run_id)
+    let num = format_chunk_number(number)
+    std.path.join(dir, "$num.zst")
+}
+
+pub fn LogDb.ping(db: LogDb) needs { std.sys.Fs } fails { LogDbError } {
+    db.writer.with_mutex({ conn =>
+        let _ = conn.query("SELECT 1") catch { e => fail db_err("ping log database", e) }
+    })
+}
+
+priv fn put_run_and_chunks_in_tx(
+    mut conn: bsqlite.Database,
+    run_id: str,
+    job: str,
+    kind: str,
+    created_us: i64,
+    updated_us: i64,
+    chunks: [Chunk],
+) needs { std.sys.Fs } fails { LogDbError } {
+    if chunks.len == 0u64 {
+        return
+    }
+    let run_params = [
+        bsqlite.OwnedVal.Text(std.bytes.of_str(run_id)),
+        bsqlite.OwnedVal.Text(std.bytes.of_str(job)),
+        bsqlite.OwnedVal.Text(std.bytes.of_str(kind)),
+        bsqlite.OwnedVal.Int(created_us),
+        bsqlite.OwnedVal.Int(updated_us),
+    ]
+    let _ = conn.exec_params(
+        "INSERT INTO log_runs(run_id,job,kind,created_us,updated_us) VALUES(?,?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET job=COALESCE(NULLIF(excluded.job,''),log_runs.job), kind=COALESCE(NULLIF(excluded.kind,''),log_runs.kind), updated_us=excluded.updated_us",
+        run_params,
+    ) catch { e => fail db_err("upsert log_runs", e) }
+
+    for i in 0u64..chunks.len {
+        let c = chunks[i]
+        let arch_us = if c.archived_us != 0 { c.archived_us } else { updated_us }
+        let chunk_params = [
+            bsqlite.OwnedVal.Text(std.bytes.of_str(run_id)),
+            bsqlite.OwnedVal.Int(c.number),
+            bsqlite.OwnedVal.Int(c.first_seq.to_i64()),
+            bsqlite.OwnedVal.Int(c.last_seq.to_i64()),
+            bsqlite.OwnedVal.Int(c.raw_bytes),
+            bsqlite.OwnedVal.Int(arch_us),
+            bsqlite.OwnedVal.Blob(c.blob.clone()),
+            bsqlite.OwnedVal.Int(c.file_bytes),
+        ]
+        let _ = conn.exec_params(
+            "INSERT INTO log_chunks(run_id,number,first_seq,last_seq,raw_bytes,archived_us,blob,file_bytes) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(run_id,number) DO UPDATE SET first_seq=excluded.first_seq,last_seq=excluded.last_seq,raw_bytes=excluded.raw_bytes,blob=excluded.blob,file_bytes=excluded.file_bytes",
+            chunk_params,
+        ) catch { e => fail db_err("upsert log_chunks", e) }
+    }
+}
+
+pub fn LogDb.put_chunks(
+    db: LogDb,
+    run_id: str,
+    job: str,
+    kind: str,
+    created_us: i64,
+    updated_us: i64,
+    chunks: [Chunk],
+) needs { std.sys.Fs } fails { LogDbError } {
+    if chunks.len == 0u64 {
+        return
+    }
+    db.writer.with_mutex({ conn =>
+        conn.transaction_immediate({ tx =>
+            put_run_and_chunks_in_tx(mut tx, run_id, job, kind, created_us, updated_us, chunks)?
+        }) catch {
+            LogDbError { message, is_busy } => fail LogDbError { message, is_busy },
+            e => fail db_err("put_chunks tx", e),
+        }
+    })
+}
+
+pub fn LogDb.put_runs(db: LogDb, batches: [RunBatch]) needs { std.sys.Fs } fails { LogDbError } {
+    let any = false
+    for i in 0u64..batches.len {
+        if !batches[i].chunks.is_empty() {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return
+    }
+    db.writer.with_mutex({ conn =>
+        conn.transaction_immediate({ tx =>
+            for i in 0u64..batches.len {
+                let b = batches[i]
+                if !b.chunks.is_empty() {
+                    put_run_and_chunks_in_tx(mut tx, b.run_id, b.job, b.kind, b.created_us, b.updated_us, b.chunks.view_of())?
+                }
+            }
+        }) catch {
+            LogDbError { message, is_busy } => fail LogDbError { message, is_busy },
+            e => fail db_err("put_runs tx", e),
+        }
+    })
+}
+
+priv fn decode_chunk_row(rs: bsqlite.RowSet, row_idx: u64) -> Chunk {
+    let number = match rs.cell(row_idx, 0u64) {
+        .Some(v) => v.as_i64() ?? 0,
+        .None => 0,
+    }
+    let first_seq = match rs.cell(row_idx, 1u64) {
+        .Some(v) => (v.as_i64() ?? 0).to_u64(),
+        .None => 0u64,
+    }
+    let last_seq = match rs.cell(row_idx, 2u64) {
+        .Some(v) => (v.as_i64() ?? 0).to_u64(),
+        .None => 0u64,
+    }
+    let raw_bytes = match rs.cell(row_idx, 3u64) {
+        .Some(v) => v.as_i64() ?? 0,
+        .None => 0,
+    }
+    let archived_us = match rs.cell(row_idx, 4u64) {
+        .Some(v) => v.as_i64() ?? 0,
+        .None => 0,
+    }
+    let blob: Vec<u8> = match rs.cell(row_idx, 5u64) {
+        .Some(v) => match v.as_blob() {
+            .Some(sl) => {
+                let b = std.bytes.Bytes.with_capacity(sl.len)
+                b.push_bytes(sl)
+                std.bytes.Bytes.into_vec(move b)
+            },
+            .None => [],
+        },
+        .None => [],
+    }
+    let file_bytes = match rs.cell(row_idx, 6u64) {
+        .Some(v) => v.as_i64() ?? 0,
+        .None => 0,
+    }
+    Chunk { number, first_seq, last_seq, raw_bytes, archived_us, blob, file_bytes }
+}
+
+priv fn read_external_chunk(db: LogDb, run_id: str, number: i64, buffer_base: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { LogDbError } {
+    let arch_path = db.chunk_path(run_id, number)
+    let res1 = try { std.sys.Fs.read(arch_path)? }
+    match move res1 {
+        .Ok(data) => return .Some(data),
+        .Err(e) => match e.kind {
+            std.sys.IoKind.NotFound => {},
+            _ => fail io_err("read archived file chunk", e),
+        },
+    }
+    if !buffer_base.is_empty() {
+        let num = format_chunk_number(number)
+        let buf_path = "$buffer_base.$num.zst"
+        let res2 = try { std.sys.Fs.read(buf_path)? }
+        match move res2 {
+            .Ok(data) => return .Some(data),
+            .Err(e) => match e.kind {
+                std.sys.IoKind.NotFound => return .None,
+                _ => fail io_err("read fallback buffer file chunk", e),
+            },
+        }
+    }
+    .None
+}
+
+// Single-row sequence-oriented seek (matches Go's EachChunk) so paged reads
+// never prefetch hundreds of MiB for a small page.
+pub fn LogDb.next_chunk_after(db: LogDb, run_id: str, after_seq: u64) -> Option<Chunk> needs { std.sys.Fs } fails { LogDbError } {
+    let params = [
+        bsqlite.OwnedVal.Text(std.bytes.of_str(run_id)),
+        bsqlite.OwnedVal.Int(after_seq.to_i64()),
+    ]
+    let rs = db.reader.with_mutex({ conn =>
+        conn.query_params(
+            "SELECT number,first_seq,last_seq,raw_bytes,archived_us,blob,file_bytes FROM log_chunks WHERE run_id=? AND last_seq>? ORDER BY last_seq LIMIT 1",
+            params,
+        ) catch { e => fail db_err("query next_chunk_after", e) }
+    })
+    if rs.is_empty() {
+        return .None
+    }
+    .Some(decode_chunk_row(rs, 0u64))
+}
+
+pub fn LogDb.chunks_after(db: LogDb, run_id: str, after_seq: u64, buffer_base: str = "") -> Vec<Chunk> needs { std.sys.Fs } fails { LogDbError } {
+    let params = [
+        bsqlite.OwnedVal.Text(std.bytes.of_str(run_id)),
+        bsqlite.OwnedVal.Int(after_seq.to_i64()),
+    ]
+    let rs = db.reader.with_mutex({ conn =>
+        conn.query_params(
+            "SELECT number,first_seq,last_seq,raw_bytes,archived_us,blob,file_bytes FROM log_chunks WHERE run_id=? AND last_seq>? ORDER BY last_seq",
+            params,
+        ) catch { e => fail db_err("query chunks_after", e) }
+    })
+    let out: Vec<Chunk> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        let c = decode_chunk_row(rs, i)
+        if c.file_bytes > 0 {
+            match read_external_chunk(db, run_id, c.number, buffer_base)? {
+                .Some(data) => {
+                    c.blob = data
+                    out.push(move c)
+                },
+                .None => {},
+            }
+        } else {
+            out.push(move c)
+        }
+    }
+    out
+}
+
+pub fn LogDb.file_chunks(db: LogDb, run_id: str) -> Vec<i64> needs { std.sys.Fs } fails { LogDbError } {
+    let params = [bsqlite.OwnedVal.Text(std.bytes.of_str(run_id))]
+    let rs = db.reader.with_mutex({ conn =>
+        conn.query_params(
+            "SELECT number FROM log_chunks WHERE run_id=? AND file_bytes>0 ORDER BY number",
+            params,
+        ) catch { e => fail db_err("query file_chunks", e) }
+    })
+    let out: Vec<i64> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        match rs.cell(i, 0u64) {
+            .Some(v) => {
+                let n = v.as_i64() ?? 0
+                out.push(n)
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn remove_files(db: LogDb, gone: [FileRef]) needs { std.sys.Fs } {
+    if gone.len == 0u64 {
+        return
+    }
+    let dirs: Map<str, bool> = Map.new()
+    for i in 0u64..gone.len {
+        let f = gone[i]
+        remove_file_quiet(db.chunk_path(f.run_id, f.number))
+        dirs.insert(f.run_id.clone(), true)
+    }
+    for run_id in dirs.keys_view() {
+        remove_file_quiet(db.run_files_dir(run_id.clone()))
+    }
+}
+
+priv fn delete_emptied_runs_in_tx(mut tx: bsqlite.Database, touched_runs: [str]) -> i64 needs { std.sys.Fs } fails { LogDbError } {
+    if touched_runs.len == 0u64 {
+        return 0
+    }
+    let total: i64 = 0
+    let start: u64 = 0
+    while start < touched_runs.len {
+        let end = std.num.min(start + 128u64, touched_runs.len)
+        let count = end - start
+        let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(count)
+        for i in start..end {
+            params.push(bsqlite.OwnedVal.Text(std.bytes.of_str(touched_runs[i])))
+        }
+        let ph = placeholders(count)
+        let sql = "DELETE FROM log_runs WHERE run_id IN ($ph) AND NOT EXISTS (SELECT 1 FROM log_chunks WHERE log_chunks.run_id=log_runs.run_id)"
+        let deleted = tx.exec_params(sql, params.view_of()) catch { e => fail db_err("delete emptied log_runs", e) }
+        total = total + deleted
+        start = end
+    }
+    total
+}
+
+pub fn LogDb.delete_run(db: LogDb, run_id: str) needs { std.sys.Fs } fails { LogDbError } {
+    let ids = [run_id.clone()]
+    db.delete_runs(ids)?
+}
+
+pub fn LogDb.delete_runs(db: LogDb, run_ids: [str]) needs { std.sys.Fs } fails { LogDbError } {
+    if run_ids.len == 0u64 {
+        return
+    }
+    for i in 0u64..run_ids.len {
+        if !valid_run_id(run_ids[i]) {
+            let bad = run_ids[i]
+            fail LogDbError { message: "invalid run id $bad" }
+        }
+    }
+    let file_runs: Vec<str> = db.writer.with_mutex({ conn =>
+        conn.transaction_immediate({ tx =>
+            let has_files: Map<str, bool> = Map.new()
+            let runs_with_files: Vec<str> = []
+            let start: u64 = 0
+            while start < run_ids.len {
+                let end = std.num.min(start + 128u64, run_ids.len)
+                let count = end - start
+                let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(count)
+                for i in start..end {
+                    params.push(bsqlite.OwnedVal.Text(std.bytes.of_str(run_ids[i])))
+                }
+                let ph = placeholders(count)
+                let rs = tx.query_params(
+                    "SELECT DISTINCT run_id FROM log_chunks WHERE run_id IN ($ph) AND file_bytes>0",
+                    params.view_of(),
+                ) catch { e => fail db_err("select file chunks for delete", e) }
+                for r in 0u64..rs.len() {
+                    match rs.cell(r, 0u64) {
+                        .Some(v) => match v.as_str() {
+                            .Some(id) => {
+                                if valid_run_id(id) && !has_files.contains(id) {
+                                    has_files.insert(id.clone(), true)
+                                    runs_with_files.push(id)
+                                }
+                            },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                }
+                let _ = tx.exec_params("DELETE FROM log_chunks WHERE run_id IN ($ph)", params.view_of()) catch { e => fail db_err("delete log_chunks", e) }
+                let _ = tx.exec_params("DELETE FROM log_runs WHERE run_id IN ($ph)", params.view_of()) catch { e => fail db_err("delete log_runs", e) }
+                start = end
+            }
+            runs_with_files
+        }) catch {
+            LogDbError { message, is_busy } => fail LogDbError { message, is_busy },
+            e => fail db_err("delete_runs tx", e),
+        }
+    })
+
+    for i in 0u64..file_runs.len() {
+        let dir = db.run_files_dir(file_runs[i])
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+priv fn delete_chunk_rowids_in_tx(
+    mut tx: bsqlite.Database,
+    rowids: [i64],
+    mut gone: Vec<FileRef>,
+    mut touched: Vec<str>,
+) -> i64 needs { std.sys.Fs } fails { LogDbError } {
+    if rowids.len == 0u64 {
+        return 0
+    }
+    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(rowids.len)
+    for i in 0u64..rowids.len {
+        params.push(bsqlite.OwnedVal.Int(rowids[i]))
+    }
+    let ph = placeholders(rowids.len)
+    let rs = tx.query_params(
+        "SELECT run_id, number, file_bytes FROM log_chunks WHERE rowid IN ($ph)",
+        params.view_of(),
+    ) catch { e => fail db_err("select chunks before delete", e) }
+
+    let seen: Map<str, bool> = Map.new()
+    for i in 0u64..rs.len() {
+        let run_id = match rs.cell(i, 0u64) {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let number = match rs.cell(i, 1u64) {
+            .Some(v) => v.as_i64() ?? 0,
+            .None => 0,
+        }
+        let fbytes = match rs.cell(i, 2u64) {
+            .Some(v) => v.as_i64() ?? 0,
+            .None => 0,
+        }
+        if fbytes > 0 {
+            gone.push(FileRef { run_id: run_id.clone(), number })
+        }
+        if !run_id.is_empty() && !seen.contains(run_id) {
+            seen.insert(run_id.clone(), true)
+            touched.push(run_id)
+        }
+    }
+    let deleted = tx.exec_params("DELETE FROM log_chunks WHERE rowid IN ($ph)", params.view_of()) catch { e => fail db_err("delete log_chunks by rowid", e) }
+    deleted
+}
+
+pub fn LogDb.prune_before(db: LogDb, cutoff_us: i64) -> i64 needs { std.sys.Fs } fails { LogDbError } {
+    let total_runs: i64 = 0
+    loop {
+        let (deleted_chunks, deleted_runs, gone) = db.writer.with_mutex({ conn =>
+            conn.transaction_immediate({ tx =>
+                let params = [bsqlite.OwnedVal.Int(cutoff_us), bsqlite.OwnedVal.Int(PRUNE_BATCH)]
+                let rs = tx.query_params(
+                    "SELECT rowid FROM log_chunks WHERE archived_us<? LIMIT ?",
+                    params,
+                ) catch { e => fail db_err("select prune_before batch", e) }
+                let rowids: Vec<i64> = Vec.with_capacity(rs.len())
+                for i in 0u64..rs.len() {
+                    match rs.cell(i, 0u64) {
+                        .Some(v) => rowids.push(v.as_i64() ?? 0),
+                        .None => {},
+                    }
+                }
+                let gone_batch: Vec<FileRef> = []
+                let touched: Vec<str> = []
+                let n = delete_chunk_rowids_in_tx(mut tx, rowids.view_of(), mut gone_batch, mut touched)?
+                let emptied = delete_emptied_runs_in_tx(mut tx, touched.view_of())?
+                (n, emptied, gone_batch)
+            }) catch {
+                LogDbError { message, is_busy } => fail LogDbError { message, is_busy },
+                e => fail db_err("prune_before tx", e),
+            }
+        })
+        remove_files(db, gone.view_of())
+        total_runs = total_runs + deleted_runs
+        if deleted_chunks < PRUNE_BATCH {
+            break
+        }
+    }
+    let swept = db.writer.with_mutex({ conn =>
+        conn.transaction_immediate({ tx =>
+            let empty_params: Vec<bsqlite.OwnedVal> = []
+            tx.exec_params(
+                "DELETE FROM log_runs WHERE NOT EXISTS (SELECT 1 FROM log_chunks WHERE log_chunks.run_id=log_runs.run_id)",
+                empty_params.view_of(),
+            ) catch { e => fail db_err("sweep empty log_runs", e) }
+        }) catch {
+            LogDbError { message, is_busy } => fail LogDbError { message, is_busy },
+            e => fail db_err("sweep empty log_runs tx", e),
+        }
+    })
+    total_runs + swept
+}
+
+priv fn used_db_and_file_bytes(mut conn: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { LogDbError } {
+    let page_count = query_single_i64(mut conn, "pragma page_count", "PRAGMA page_count")?
+    let freelist = query_single_i64(mut conn, "pragma freelist_count", "PRAGMA freelist_count")?
+    let page_size = query_single_i64(mut conn, "pragma page_size", "PRAGMA page_size")?
+    let used_pages = if page_count > freelist { page_count - freelist } else { 0 }
+    let db_used = used_pages * page_size
+    let file_sum = query_single_i64(
+        mut conn,
+        "sum file_bytes",
+        "SELECT COALESCE(SUM(file_bytes),0) FROM log_chunks WHERE file_bytes>0",
+    )?
+    db_used + file_sum
+}
+
+pub fn LogDb.prune_to_size(db: LogDb, max_bytes: i64) -> i64 needs { std.sys.Fs } fails { LogDbError } {
+    let total_runs: i64 = 0
+    loop {
+        let used = db.writer.with_mutex({ conn => used_db_and_file_bytes(mut conn)? })
+        if used <= max_bytes {
+            break
+        }
+        let excess = used - max_bytes
+        let (deleted_chunks, deleted_runs, gone) = db.writer.with_mutex({ conn =>
+            conn.transaction_immediate({ tx =>
+                let params = [bsqlite.OwnedVal.Int(PRUNE_BATCH)]
+                let rs = tx.query_params(
+                    "SELECT rowid, LENGTH(blob)+file_bytes FROM log_chunks ORDER BY archived_us, rowid LIMIT ?",
+                    params,
+                ) catch { e => fail db_err("select prune_to_size batch", e) }
+                let rowids: Vec<i64> = []
+                let freed: i64 = 0
+                for i in 0u64..rs.len() {
+                    if freed >= excess {
+                        break
+                    }
+                    let id = match rs.cell(i, 0u64) {
+                        .Some(v) => v.as_i64() ?? 0,
+                        .None => 0,
+                    }
+                    let sz = match rs.cell(i, 1u64) {
+                        .Some(v) => v.as_i64() ?? 0,
+                        .None => 0,
+                    }
+                    rowids.push(id)
+                    freed = freed + sz
+                }
+                let gone_batch: Vec<FileRef> = []
+                let touched: Vec<str> = []
+                let n = delete_chunk_rowids_in_tx(mut tx, rowids.view_of(), mut gone_batch, mut touched)?
+                let emptied = delete_emptied_runs_in_tx(mut tx, touched.view_of())?
+                (n, emptied, gone_batch)
+            }) catch {
+                LogDbError { message, is_busy } => fail LogDbError { message, is_busy },
+                e => fail db_err("prune_to_size tx", e),
+            }
+        })
+        remove_files(db, gone.view_of())
+        total_runs = total_runs + deleted_runs
+        if deleted_chunks == 0 {
+            break
+        }
+    }
+    total_runs
+}
+
+priv fn is_chunk_protected(protected_runs: Map<str, i64>, run_id: str, number: i64) -> bool {
+    match protected_runs.get_view(run_id) {
+        .Some(min_keep) => {
+            if min_keep <= 0 {
+                true
+            } else {
+                number >= min_keep
+            }
+        },
+        .None => false,
+    }
+}
+
+pub fn LogDb.prune_oldest_detailed(
+    db: LogDb,
+    want_bytes: i64,
+    protected_runs: Map<str, i64>,
+) -> PruneResult needs { std.sys.Fs } fails { LogDbError } {
+    let res = PruneResult {}
+    if want_bytes <= 0 {
+        return res
+    }
+    let cursor_us: i64 = -4611686018427387904
+    let cursor_row: i64 = -4611686018427387904
+    while res.bytes < want_bytes {
+        let remaining = want_bytes - res.bytes
+        let (batch_res, scanned, next_us, next_row, gone) = db.writer.with_mutex({ conn =>
+            conn.transaction_immediate({ tx =>
+                let params = [
+                    bsqlite.OwnedVal.Int(cursor_us),
+                    bsqlite.OwnedVal.Int(cursor_us),
+                    bsqlite.OwnedVal.Int(cursor_row),
+                    bsqlite.OwnedVal.Int(PRUNE_BATCH),
+                ]
+                let rs = tx.query_params(
+                    "SELECT rowid, archived_us, run_id, number, LENGTH(blob)+file_bytes FROM log_chunks WHERE archived_us>? OR (archived_us=? AND rowid>?) ORDER BY archived_us, rowid LIMIT ?",
+                    params,
+                ) catch { e => fail db_err("select prune_oldest batch", e) }
+                let rowids: Vec<i64> = []
+                let batch_bytes: i64 = 0
+                let n_scanned: u64 = 0
+                let last_us = cursor_us
+                let last_row = cursor_row
+                for i in 0u64..rs.len() {
+                    let rowid = match rs.cell(i, 0u64) {
+                        .Some(v) => v.as_i64() ?? 0,
+                        .None => 0,
+                    }
+                    let us = match rs.cell(i, 1u64) {
+                        .Some(v) => v.as_i64() ?? 0,
+                        .None => 0,
+                    }
+                    let run_id = match rs.cell(i, 2u64) {
+                        .Some(v) => v.as_str() ?? "",
+                        .None => "",
+                    }
+                    let number = match rs.cell(i, 3u64) {
+                        .Some(v) => v.as_i64() ?? 0,
+                        .None => 0,
+                    }
+                    let sz = match rs.cell(i, 4u64) {
+                        .Some(v) => v.as_i64() ?? 0,
+                        .None => 0,
+                    }
+                    n_scanned = n_scanned + 1u64
+                    last_us = us
+                    last_row = rowid
+                    if is_chunk_protected(protected_runs, run_id, number) {
+                        continue
+                    }
+                    if batch_bytes >= remaining {
+                        break
+                    }
+                    rowids.push(rowid)
+                    batch_bytes = batch_bytes + sz
+                }
+                let gone_batch: Vec<FileRef> = []
+                let touched: Vec<str> = []
+                let deleted_chunks = delete_chunk_rowids_in_tx(mut tx, rowids.view_of(), mut gone_batch, mut touched)?
+                let deleted_runs = delete_emptied_runs_in_tx(mut tx, touched.view_of())?
+                (PruneResult { chunks: deleted_chunks, bytes: batch_bytes, runs: deleted_runs }, n_scanned, last_us, last_row, gone_batch)
+            }) catch {
+                LogDbError { message, is_busy } => fail LogDbError { message, is_busy },
+                e => fail db_err("prune_oldest tx", e),
+            }
+        })
+        remove_files(db, gone.view_of())
+        cursor_us = next_us
+        cursor_row = next_row
+        res.chunks = res.chunks + batch_res.chunks
+        res.bytes = res.bytes + batch_res.bytes
+        res.runs = res.runs + batch_res.runs
+        if scanned == 0u64 {
+            break
+        }
+    }
+    res
+}
+
+pub fn LogDb.prune_oldest(
+    db: LogDb,
+    want_bytes: i64,
+    protected_runs: Map<str, i64>,
+) -> i64 needs { std.sys.Fs } fails { LogDbError } {
+    let res = db.prune_oldest_detailed(want_bytes, protected_runs)?
+    res.bytes
+}
+
+pub fn LogDb.tail_start(db: LogDb, run_id: str, keep_bytes: i64) -> Option<i64> needs { std.sys.Fs } fails { LogDbError } {
+    let params = [bsqlite.OwnedVal.Text(std.bytes.of_str(run_id))]
+    let rs = db.reader.with_mutex({ conn =>
+        conn.query_params(
+            "SELECT number, LENGTH(blob)+file_bytes FROM log_chunks WHERE run_id=? ORDER BY number DESC",
+            params,
+        ) catch { e => fail db_err("query tail_start", e) }
+    })
+    if rs.is_empty() {
+        return .None
+    }
+    let kept: i64 = 0
+    let start_num: i64 = 0
+    for i in 0u64..rs.len() {
+        let num = match rs.cell(i, 0u64) {
+            .Some(v) => v.as_i64() ?? 0,
+            .None => 0,
+        }
+        let sz = match rs.cell(i, 1u64) {
+            .Some(v) => v.as_i64() ?? 0,
+            .None => 0,
+        }
+        start_num = num
+        kept = kept + sz
+        if kept >= keep_bytes {
+            break
+        }
+    }
+    .Some(start_num)
+}
+
+pub fn LogDb.compact(db: LogDb) needs { std.sys.Fs } fails { LogDbError } {
+    let need_vacuum = db.writer.with_mutex({ conn =>
+        let free = query_single_i64(mut conn, "pragma freelist_count", "PRAGMA freelist_count")?
+        free > 0
+    })
+    if need_vacuum {
+        db.writer.with_mutex({ conn =>
+            let _ = conn.exec("VACUUM") catch { e => fail db_err("vacuum log database", e) }
+        })
+    }
+    db.writer.with_mutex({ conn =>
+        let _ = try conn.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+    })
+}
+
+pub fn LogDb.file_bytes(db: LogDb) -> (i64, i64) needs { std.sys.Fs } fails { LogDbError } {
+    let st = std.sys.Fs.stat(db.db_path) catch { e => fail io_err("stat log database", e) }
+    let db_size = st.len.to_i64()
+    let wal_path = "${db.db_path}-wal"
+    let wal_size: i64 = match (try { std.sys.Fs.stat(wal_path)? }) {
+        .Ok(wst) => wst.len.to_i64(),
+        .Err(e) => match e.kind {
+            std.sys.IoKind.NotFound => 0,
+            _ => fail io_err("stat log database wal", e),
+        },
+    }
+    (db_size, wal_size)
+}
+
+pub fn LogDb.chunk_file_bytes(db: LogDb) -> i64 needs { std.sys.Fs } {
+    let entries = match (try { std.sys.Fs.list(db.files_dir)? }) {
+        .Ok(list) => list,
+        .Err(_) => return 0,
+    }
+    let total: i64 = 0
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        match e.kind {
+            std.sys.FileKind.Dir => {
+                let run_dir = std.path.join(db.files_dir, e.name)
+                let files = match (try { std.sys.Fs.list(run_dir)? }) {
+                    .Ok(fl) => fl,
+                    .Err(_) => continue,
+                }
+                for j in 0u64..files.len() {
+                    let fe = files[j]
+                    match fe.kind {
+                        std.sys.FileKind.File => {
+                            let fp = std.path.join(run_dir, fe.name)
+                            if (try { std.sys.Fs.stat(fp)? }) is .Ok(st) {
+                                total = total + st.len.to_i64()
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    total
+}
+
+pub fn LogDb.disk_bytes(db: LogDb) -> i64 needs { std.sys.Fs } {
+    let (db_sz, wal_sz): (i64, i64) = db.file_bytes() catch { _ => (0, 0) }
+    db_sz + wal_sz + db.chunk_file_bytes()
+}
+
+pub fn LogDb.stats(db: LogDb) -> LogDbStats needs { std.sys.Fs } fails { LogDbError } {
+    let (runs, chunks, blob_bytes, file_bytes_sql): (i64, i64, i64, i64) = db.reader.with_mutex({ conn =>
+        let rs = conn.query(
+            "SELECT (SELECT COUNT(*) FROM log_runs), COUNT(*), COALESCE(SUM(LENGTH(blob)),0), COALESCE(SUM(file_bytes),0) FROM log_chunks",
+        ) catch { e => fail db_err("query logdb stats", e) }
+        if rs.is_empty() {
+            (0, 0, 0, 0)
+        } else {
+            let r = match rs.cell(0u64, 0u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+            let c = match rs.cell(0u64, 1u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+            let b = match rs.cell(0u64, 2u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+            let f = match rs.cell(0u64, 3u64) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+            (r, c, b, f)
+        }
+    })
+    let (db_sz, wal_sz): (i64, i64) = db.file_bytes() catch { _ => (0, 0) }
+    LogDbStats {
+        runs,
+        chunks,
+        blob_bytes,
+        file_bytes: file_bytes_sql,
+        db_bytes: db_sz,
+        wal_bytes: wal_sz,
+    }
+}

@@ -1,0 +1,1765 @@
+namespace minicrond.config
+
+pub const DEFAULT_DISK_MIN_FREE_MIB: i64 = 512
+// 1 PiB in MiB (1 << 30)
+pub const MAX_DB_MAX_SIZE_MIB: i64 = 1073741824
+
+priv const NS_PER_SECOND: i64 = 1_000_000_000
+priv const NS_PER_MINUTE: i64 = 60_000_000_000
+priv const NS_PER_HOUR: i64 = 3_600_000_000_000
+priv const NS_PER_DAY: i64 = 86_400_000_000_000
+priv const MAX_MIB_FOR_I64: i64 = 8796093022207 // std.i64.MAX >> 20
+priv const MAX_LOG_MAX_MIB: i64 = 1048576 // 1 << 20
+
+@derive(Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+@derive(Copy, Eq)
+pub struct ExplicitFlags {
+    pub timeout: bool = false
+    pub retries: bool = false
+}
+
+@derive(Eq)
+pub struct ServerConfig {
+    pub bind: str = ""
+    pub tcp_enabled: Option<bool> = .None
+    pub unix_socket: Option<bool> = .None
+    pub allow_insecure_remote: bool = false
+}
+
+pub fn ServerConfig.tcp_on(s: ServerConfig) -> bool {
+    match s.tcp_enabled {
+        .None => true,
+        .Some(v) => v,
+    }
+}
+
+pub fn ServerConfig.unix_on(s: ServerConfig) -> bool {
+    match s.unix_socket {
+        .None => true,
+        .Some(v) => v,
+    }
+}
+
+@derive(Eq)
+pub struct SchedulerConfig {
+    pub trusted_path: Option<Vec<str>> = .None
+    pub timezone: str = ""
+    pub max_concurrent_runs: i64 = 0
+    pub shutdown_grace: i64 = 0
+}
+
+@derive(Eq)
+pub struct QueueConfig {
+    pub enabled: Option<bool> = .None
+    pub max_items: i64 = 0
+    pub max_per_job: i64 = 0
+    pub max_bytes: i64 = 0
+    pub max_age: i64 = 0
+    pub drain_rate: i64 = 0
+    pub max_pending_retries: i64 = 0
+}
+
+pub fn QueueConfig.is_on(q: QueueConfig) -> bool {
+    match q.enabled {
+        .None => true,
+        .Some(v) => v,
+    }
+}
+
+@derive(Eq)
+pub struct StorageConfig {
+    pub keep_runs_default: i64 = 0
+    pub keep_for_default: i64 = 0
+    pub audit_keep: i64 = 0
+    pub synchronous: str = ""
+}
+
+@derive(Eq)
+pub struct LogsConfig {
+    pub backend: str = ""
+    pub max_line: i64 = 0
+    pub worker_flush_interval: i64 = 0
+    pub db_keep_for: i64 = 0
+    pub db_prune_at: str = ""
+    pub db_max_size: i64 = 0
+    pub durability: str = ""
+    pub sync_interval: i64 = 0
+    pub sync_max_dirty: i64 = 0
+    pub disk_budget: i64 = 0
+    pub disk_min_free: Option<i64> = .None
+    pub quarantine_keep_for: i64 = 0
+    pub quarantine_max_size: i64 = 0
+}
+
+priv fn mebibytes(v: i64) -> i64 {
+    if v <= 0 {
+        return 0
+    }
+    if v > MAX_MIB_FOR_I64 {
+        return std.i64.MAX
+    }
+    v << 20
+}
+
+pub fn LogsConfig.max_size_bytes(l: LogsConfig) -> i64 {
+    mebibytes(l.db_max_size)
+}
+
+pub fn LogsConfig.disk_budget_bytes(l: LogsConfig) -> i64 {
+    mebibytes(l.disk_budget)
+}
+
+pub fn LogsConfig.disk_min_free_bytes(l: LogsConfig) -> i64 {
+    match l.disk_min_free {
+        .None => mebibytes(DEFAULT_DISK_MIN_FREE_MIB),
+        .Some(v) => mebibytes(v),
+    }
+}
+
+pub fn LogsConfig.quarantine_max_bytes(l: LogsConfig) -> i64 {
+    mebibytes(l.quarantine_max_size)
+}
+
+pub fn LogsConfig.quarantine_keep_secs(l: LogsConfig) -> i64 {
+    if l.quarantine_keep_for <= 0 {
+        return 0
+    }
+    let max_days = std.i64.MAX / 86400
+    if l.quarantine_keep_for > max_days {
+        return std.i64.MAX
+    }
+    l.quarantine_keep_for * 86400
+}
+
+@derive(Copy, Eq)
+pub struct ReadsConfig {
+    pub slots: i64 = 0
+    pub budget: i64 = 0
+    pub work_timeout: i64 = 0
+}
+
+@derive(Eq)
+pub struct Config {
+    pub server: ServerConfig = ServerConfig {}
+    pub scheduler: SchedulerConfig = SchedulerConfig {}
+    pub queue: QueueConfig = QueueConfig {}
+    pub storage: StorageConfig = StorageConfig {}
+    pub logs: LogsConfig = LogsConfig {}
+    pub reads: ReadsConfig = ReadsConfig {}
+    pub defaults: minicrond.model.Definition = minicrond.model.Definition {}
+    pub init_defs: Vec<minicrond.model.Definition> = []
+    pub job_defs: Vec<minicrond.model.Definition> = []
+    pub worker_defs: Vec<minicrond.model.Definition> = []
+}
+
+pub fn Config.all_definitions(c: Config) -> Vec<minicrond.model.Definition> {
+    let out: Vec<minicrond.model.Definition> = Vec.with_capacity(c.init_defs.len() + c.job_defs.len() + c.worker_defs.len())
+    for d in c.init_defs {
+        out.push(d.clone())
+    }
+    for d in c.job_defs {
+        out.push(d.clone())
+    }
+    for d in c.worker_defs {
+        out.push(d.clone())
+    }
+    out
+}
+
+pub fn effective_job_defaults(cfg: Config) -> minicrond.model.Definition {
+    let d = cfg.defaults.clone()
+    if d.timezone.is_empty() {
+        if !cfg.scheduler.timezone.is_empty() {
+            d.timezone = cfg.scheduler.timezone.clone()
+        } else {
+            d.timezone = "UTC"
+        }
+    }
+    d
+}
+
+pub fn editable_input_json(d: minicrond.model.Definition, job_defaults: minicrond.model.Definition) -> str {
+    let explicit_timeout: Option<i64> = if d.timeout != 0 || job_defaults.timeout != 0 {
+        .Some(d.timeout)
+    } else {
+        .None
+    }
+    let explicit_retries: Option<i64> = if d.kind == minicrond.model.KIND_JOB && (d.retries != 0 || job_defaults.retries != 0) {
+        .Some(d.retries)
+    } else {
+        .None
+    }
+    minicrond.model.encode_definition_json(d, explicit_timeout, explicit_retries)
+}
+
+pub fn load(path: str) -> Config needs { std.sys.Fs, minicrond.posix.Raw } fails { ConfigError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "$path: failed to read file" },
+        std.Malformed { .. } => fail ConfigError { message: "$path: invalid utf-8" },
+    }
+    parse_config_toml(raw) catch {
+        ConfigError { message } => fail ConfigError { message: "$path: $message" }
+    }
+}
+
+pub fn parse_config_toml(content: str) -> Config needs { std.sys.Fs, minicrond.posix.Raw } fails { ConfigError } {
+    let doc = toml.parse(content) catch {
+        toml.Error { line, col, msg, .. } => {
+            fail ConfigError { message: "toml parse error at $line:$col: $msg" }
+        }
+    }
+    let cfg = Config {}
+    let init_flags: Vec<ExplicitFlags> = []
+    let job_flags: Vec<ExplicitFlags> = []
+    let worker_flags: Vec<ExplicitFlags> = []
+
+    match doc {
+        toml.Value.Table { entries } => {
+            for entry in entries {
+                match entry.key {
+                    "server" => cfg.server = decode_server_toml(entry.value)?,
+                    "scheduler" => cfg.scheduler = decode_scheduler_toml(entry.value)?,
+                    "queue" => cfg.queue = decode_queue_toml(entry.value)?,
+                    "storage" => cfg.storage = decode_storage_toml(entry.value)?,
+                    "logs" => cfg.logs = decode_logs_toml(entry.value)?,
+                    "reads" => cfg.reads = decode_reads_toml(entry.value)?,
+                    "defaults" => {
+                        let (def, _) = decode_definition_toml(entry.value, "defaults")?
+                        cfg.defaults = def
+                    },
+                    "init" => {
+                        let (defs, flags) = decode_definition_array_toml(entry.value, "init")?
+                        cfg.init_defs = defs
+                        init_flags = flags
+                    },
+                    "job" => {
+                        let (defs, flags) = decode_definition_array_toml(entry.value, "job")?
+                        cfg.job_defs = defs
+                        job_flags = flags
+                    },
+                    "worker" => {
+                        let (defs, flags) = decode_definition_array_toml(entry.value, "worker")?
+                        cfg.worker_defs = defs
+                        worker_flags = flags
+                    },
+                    _ => fail ConfigError { message: "unknown configuration section \"${entry.key}\"" },
+                }
+            }
+        },
+        _ => fail ConfigError { message: "root TOML document must be a table" },
+    }
+
+    apply_config_defaults(mut cfg)
+    validate_config(cfg)?
+
+    for i in 0u64..cfg.init_defs.len() {
+        if !cfg.init_defs[i].schedule.is_empty() {
+            fail ConfigError { message: "init ${cfg.init_defs[i].name} cannot have schedule" }
+        }
+        if cfg.init_defs[i].retries != 0 {
+            fail ConfigError { message: "init ${cfg.init_defs[i].name} cannot have retries" }
+        }
+        cfg.init_defs[i].kind = minicrond.model.KIND_JOB
+        cfg.init_defs[i].source = "config"
+        cfg.init_defs[i].run_on_start = true
+        apply_definition_defaults(mut cfg.init_defs[i], cfg.defaults, init_flags[i])
+        cfg.init_defs[i].retries = 0
+    }
+
+    for i in 0u64..cfg.job_defs.len() {
+        if cfg.job_defs[i].run_on_start {
+            fail ConfigError { message: "job ${cfg.job_defs[i].name}: use [[init]] for startup tasks" }
+        }
+        if cfg.job_defs[i].schedule.is_empty() {
+            fail ConfigError { message: "job ${cfg.job_defs[i].name}: schedule is required for config-owned jobs" }
+        }
+        cfg.job_defs[i].kind = minicrond.model.KIND_JOB
+        cfg.job_defs[i].source = "config"
+        apply_definition_defaults(mut cfg.job_defs[i], cfg.defaults, job_flags[i])
+    }
+
+    for i in 0u64..cfg.worker_defs.len() {
+        cfg.worker_defs[i].kind = minicrond.model.KIND_WORKER
+        cfg.worker_defs[i].source = "config"
+        apply_definition_defaults(mut cfg.worker_defs[i], cfg.defaults, worker_flags[i])
+    }
+
+    let all = cfg.all_definitions()
+    validate_definitions(mut all, cfg.scheduler.timezone) catch {
+        ConfigError { message } => fail ConfigError { message: "config definitions: $message" }
+    }
+
+    let init_len = cfg.init_defs.len()
+    let job_len = cfg.job_defs.len()
+    let worker_len = cfg.worker_defs.len()
+    for i in 0u64..init_len {
+        cfg.init_defs[i] = all[i].clone()
+    }
+    for i in 0u64..job_len {
+        cfg.job_defs[i] = all[init_len + i].clone()
+    }
+    for i in 0u64..worker_len {
+        cfg.worker_defs[i] = all[init_len + job_len + i].clone()
+    }
+    cfg
+}
+
+pub fn parse_import(content: str, job_defaults: minicrond.model.Definition) -> Vec<minicrond.model.Definition> needs { std.sys.Fs, minicrond.posix.Raw } fails { ConfigError } {
+    let doc = toml.parse(content) catch {
+        toml.Error { line, col, msg, .. } => {
+            fail ConfigError { message: "toml parse error at $line:$col: $msg" }
+        }
+    }
+    let bundle_defaults = minicrond.model.Definition {}
+    let jobs: Vec<minicrond.model.Definition> = []
+    let job_flags: Vec<ExplicitFlags> = []
+    let workers: Vec<minicrond.model.Definition> = []
+    let worker_flags: Vec<ExplicitFlags> = []
+
+    match doc {
+        toml.Value.Table { entries } => {
+            for entry in entries {
+                match entry.key {
+                    "defaults" => {
+                        let (def, _) = decode_definition_toml(entry.value, "defaults")?
+                        bundle_defaults = def
+                    },
+                    "job" => {
+                        let (defs, flags) = decode_definition_array_toml(entry.value, "job")?
+                        jobs = defs
+                        job_flags = flags
+                    },
+                    "worker" => {
+                        let (defs, flags) = decode_definition_array_toml(entry.value, "worker")?
+                        workers = defs
+                        worker_flags = flags
+                    },
+                    _ => fail ConfigError { message: "unknown import field \"${entry.key}\"" },
+                }
+            }
+        },
+        _ => fail ConfigError { message: "import TOML document must be a table" },
+    }
+
+    let definitions: Vec<minicrond.model.Definition> = Vec.with_capacity(jobs.len() + workers.len())
+    for i in 0u64..jobs.len() {
+        let d = jobs[i].clone()
+        let ex = job_flags[i]
+        d.kind = minicrond.model.KIND_JOB
+        merge_definition_defaults(mut d, bundle_defaults, ex)
+        apply_definition_defaults(mut d, job_defaults, ex)
+        definitions.push(move d)
+    }
+    for i in 0u64..workers.len() {
+        let d = workers[i].clone()
+        let ex = worker_flags[i]
+        d.kind = minicrond.model.KIND_WORKER
+        merge_definition_defaults(mut d, bundle_defaults, ex)
+        apply_definition_defaults(mut d, job_defaults, ex)
+        definitions.push(move d)
+    }
+
+    validate_definitions(mut definitions, "UTC")?
+    definitions
+}
+
+pub fn export_toml(defs: [minicrond.model.Definition]) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let first_block = true
+    for d in defs {
+        if d.kind != minicrond.model.KIND_WORKER {
+            if !first_block {
+                out.push_byte('\n')
+            }
+            first_block = false
+            write_exported_definition(mut out, d, "job")
+        }
+    }
+    for d in defs {
+        if d.kind == minicrond.model.KIND_WORKER {
+            if !first_block {
+                out.push_byte('\n')
+            }
+            first_block = false
+            write_exported_definition(mut out, d, "worker")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn write_exported_definition(mut out: std.bytes.Bytes, d: minicrond.model.Definition, section: str) {
+    out.push_str("[[")
+    out.push_str(section)
+    out.push_str("]]\n")
+    write_toml_kv_str(mut out, "name", d.name)
+    if d.enabled is .Some(v) {
+        write_toml_kv_bool(mut out, "enabled", v)
+    }
+    if !d.command.is_empty() {
+        write_toml_kv_str(mut out, "command", d.command)
+    }
+    if !d.argv.is_empty() {
+        write_toml_kv_str_array(mut out, "argv", d.argv.view_of())
+    }
+    if !d.shell.is_empty() {
+        write_toml_kv_str(mut out, "shell", d.shell)
+    }
+    if !d.schedule.is_empty() {
+        write_toml_kv_str(mut out, "schedule", d.schedule)
+    }
+    if !d.timezone.is_empty() {
+        write_toml_kv_str(mut out, "timezone", d.timezone)
+    }
+    if !d.catch_up.is_empty() {
+        write_toml_kv_str(mut out, "catch_up", d.catch_up)
+    }
+    if !d.on_overlap.is_empty() {
+        write_toml_kv_str(mut out, "on_overlap", d.on_overlap)
+    }
+    if !d.on_history_unavailable.is_empty() {
+        write_toml_kv_str(mut out, "on_history_unavailable", d.on_history_unavailable)
+    }
+    if section == "job" {
+        write_toml_kv_i64(mut out, "retries", d.retries)
+        if d.retry_delay != 0 {
+            write_toml_kv_i64(mut out, "retry_delay", d.retry_delay)
+        }
+    }
+    if d.run_on_start {
+        write_toml_kv_bool(mut out, "run_on_start", true)
+    }
+    if !d.run_as.is_empty() {
+        write_toml_kv_str(mut out, "run_as", d.run_as)
+    }
+    if !d.working_dir.is_empty() {
+        write_toml_kv_str(mut out, "working_dir", d.working_dir)
+    }
+    if !d.env_base.is_empty() {
+        write_toml_kv_str(mut out, "env_base", d.env_base)
+    }
+    if !d.env_file.is_empty() {
+        write_toml_kv_str(mut out, "env_file", d.env_file)
+    }
+    write_toml_kv_i64(mut out, "timeout", d.timeout)
+    if d.grace != 0 {
+        write_toml_kv_i64(mut out, "grace", d.grace)
+    }
+    if !d.stop_signal.is_empty() {
+        write_toml_kv_str(mut out, "stop_signal", d.stop_signal)
+    }
+    if !d.success_codes.is_empty() {
+        write_toml_kv_i64_array(mut out, "success_codes", d.success_codes.view_of())
+    }
+    if d.keep_runs != 0 {
+        write_toml_kv_i64(mut out, "keep_runs", d.keep_runs)
+    }
+    if d.keep_for != 0 {
+        write_toml_kv_i64(mut out, "keep_for", d.keep_for)
+    }
+    if d.log_max != 0 {
+        write_toml_kv_i64(mut out, "log_max", d.log_max)
+    }
+    if !d.log_on_full.is_empty() {
+        write_toml_kv_str(mut out, "log_on_full", d.log_on_full)
+    }
+    if !d.alerts.is_empty() {
+        write_toml_kv_str_array(mut out, "alerts", d.alerts.view_of())
+    }
+    if d.autostart is .Some(v) {
+        write_toml_kv_bool(mut out, "autostart", v)
+    }
+    if !d.restart.is_empty() {
+        write_toml_kv_str(mut out, "restart", d.restart)
+    }
+    if d.restart_delay != 0 {
+        write_toml_kv_i64(mut out, "restart_delay", d.restart_delay)
+    }
+    if d.max_restart_attempts != 0 {
+        write_toml_kv_i64(mut out, "max_restart_attempts", d.max_restart_attempts)
+    }
+    if d.restart_backoff_max != 0 {
+        write_toml_kv_i64(mut out, "restart_backoff_max", d.restart_backoff_max)
+    }
+    if d.healthy_after != 0 {
+        write_toml_kv_i64(mut out, "healthy_after", d.healthy_after)
+    }
+    if d.priority != 0 {
+        write_toml_kv_i64(mut out, "priority", d.priority)
+    }
+    if d.env.len() > 0 {
+        write_toml_subtable(mut out, section, "env", d.env)
+    }
+    if d.secret_env.len() > 0 {
+        write_toml_subtable(mut out, section, "secret_env", d.secret_env)
+    }
+    if d.labels.len() > 0 {
+        write_toml_subtable(mut out, section, "labels", d.labels)
+    }
+}
+
+priv fn write_toml_kv_str(mut out: std.bytes.Bytes, k: str, v: str) {
+    out.push_str(k)
+    out.push_str(" = ")
+    toml.write_toml_basic_str(mut out, v)
+    out.push_byte('\n')
+}
+
+priv fn write_toml_kv_i64(mut out: std.bytes.Bytes, k: str, v: i64) {
+    out.push_str(k)
+    out.push_str(" = ")
+    out.push_i64(v)
+    out.push_byte('\n')
+}
+
+priv fn write_toml_kv_bool(mut out: std.bytes.Bytes, k: str, v: bool) {
+    out.push_str(k)
+    out.push_str(" = ")
+    if v { out.push_str("true") } else { out.push_str("false") }
+    out.push_byte('\n')
+}
+
+priv fn write_toml_kv_str_array(mut out: std.bytes.Bytes, k: str, items: [str]) {
+    out.push_str(k)
+    out.push_str(" = [")
+    for i in 0u64..items.len {
+        if i > 0 { out.push_str(", ") }
+        toml.write_toml_basic_str(mut out, items[i])
+    }
+    out.push_str("]\n")
+}
+
+priv fn write_toml_kv_i64_array(mut out: std.bytes.Bytes, k: str, items: [i64]) {
+    out.push_str(k)
+    out.push_str(" = [")
+    for i in 0u64..items.len {
+        if i > 0 { out.push_str(", ") }
+        out.push_i64(items[i])
+    }
+    out.push_str("]\n")
+}
+
+priv fn write_toml_subtable(mut out: std.bytes.Bytes, section: str, name: str, m: Map<str, str>) {
+    let keys: Vec<str> = []
+    for k in m.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    out.push_str("\n[")
+    out.push_str(section)
+    out.push_byte('.')
+    out.push_str(name)
+    out.push_str("]\n")
+    for k in keys {
+        toml.write_toml_key_seg(mut out, k)
+        out.push_str(" = ")
+        let val = m.get_view(k) ?? ""
+        toml.write_toml_basic_str(mut out, val.to_owned())
+        out.push_byte('\n')
+    }
+}
+
+pub fn apply_definition_defaults(
+    mut d: minicrond.model.Definition,
+    defaults: minicrond.model.Definition,
+    ex: ExplicitFlags = ExplicitFlags {},
+) {
+    merge_definition_defaults(mut d, defaults, ex)
+    if d.shell.is_empty() { d.shell = "/bin/sh" }
+    if d.catch_up.is_empty() { d.catch_up = "none" }
+    if d.on_overlap.is_empty() { d.on_overlap = "skip" }
+    if d.kind == minicrond.model.KIND_JOB && d.retry_delay == 0 {
+        d.retry_delay = 5
+    }
+    if d.env_base.is_empty() { d.env_base = "clean" }
+    if d.grace == 0 { d.grace = 10 }
+    if d.stop_signal.is_empty() { d.stop_signal = "SIGTERM" }
+    if d.restart.is_empty() { d.restart = "always" }
+    if d.restart_delay == 0 { d.restart_delay = 5 }
+    if d.healthy_after == 0 { d.healthy_after = 30 }
+    if d.log_on_full.is_empty() { d.log_on_full = "drop_old" }
+    if d.success_codes.is_empty() {
+        d.success_codes = [0]
+        d.has_success_codes = true
+    }
+    if d.max_restart_attempts == 0 { d.max_restart_attempts = 5 }
+}
+
+pub fn merge_definition_defaults(
+    mut d: minicrond.model.Definition,
+    defaults: minicrond.model.Definition,
+    ex: ExplicitFlags = ExplicitFlags {},
+) {
+    if d.shell.is_empty() && !defaults.shell.is_empty() { d.shell = defaults.shell.clone() }
+    if d.timezone.is_empty() && !defaults.timezone.is_empty() { d.timezone = defaults.timezone.clone() }
+    if d.catch_up.is_empty() && !defaults.catch_up.is_empty() { d.catch_up = defaults.catch_up.clone() }
+    if d.on_overlap.is_empty() && !defaults.on_overlap.is_empty() { d.on_overlap = defaults.on_overlap.clone() }
+    if d.kind == minicrond.model.KIND_JOB {
+        if !ex.retries && d.retries == 0 {
+            d.retries = defaults.retries
+        }
+        if d.retry_delay == 0 { d.retry_delay = defaults.retry_delay }
+        if d.on_history_unavailable.is_empty() && !defaults.on_history_unavailable.is_empty() {
+            d.on_history_unavailable = defaults.on_history_unavailable.clone()
+        }
+    }
+    if d.run_as.is_empty() && !defaults.run_as.is_empty() { d.run_as = defaults.run_as.clone() }
+    if d.working_dir.is_empty() && !defaults.working_dir.is_empty() { d.working_dir = defaults.working_dir.clone() }
+    if d.env_base.is_empty() && !defaults.env_base.is_empty() { d.env_base = defaults.env_base.clone() }
+    if !d.has_env && d.env.len() == 0 && (defaults.has_env || defaults.env.len() > 0) {
+        d.env = defaults.env.clone()
+        d.has_env = true
+    }
+    if !d.has_secret_env && d.secret_env.len() == 0 && (defaults.has_secret_env || defaults.secret_env.len() > 0) {
+        d.secret_env = defaults.secret_env.clone()
+        d.has_secret_env = true
+    }
+    if d.env_file.is_empty() && !defaults.env_file.is_empty() { d.env_file = defaults.env_file.clone() }
+    if !ex.timeout && d.timeout == 0 {
+        d.timeout = defaults.timeout
+    }
+    if d.grace == 0 { d.grace = defaults.grace }
+    if d.stop_signal.is_empty() && !defaults.stop_signal.is_empty() { d.stop_signal = defaults.stop_signal.clone() }
+    if !d.has_success_codes && d.success_codes.is_empty() && (defaults.has_success_codes || !defaults.success_codes.is_empty()) {
+        d.success_codes = defaults.success_codes.clone()
+        d.has_success_codes = true
+    }
+    if d.keep_runs == 0 { d.keep_runs = defaults.keep_runs }
+    if d.keep_for == 0 { d.keep_for = defaults.keep_for }
+    if d.log_max == 0 { d.log_max = defaults.log_max }
+    if d.log_on_full.is_empty() && !defaults.log_on_full.is_empty() { d.log_on_full = defaults.log_on_full.clone() }
+    if !d.has_labels && d.labels.len() == 0 && (defaults.has_labels || defaults.labels.len() > 0) {
+        d.labels = defaults.labels.clone()
+        d.has_labels = true
+    }
+    if !d.has_alerts && d.alerts.is_empty() && (defaults.has_alerts || !defaults.alerts.is_empty()) {
+        d.alerts = defaults.alerts.clone()
+        d.has_alerts = true
+    }
+    if d.enabled is .None {
+        d.enabled = defaults.enabled
+    }
+    if d.kind == minicrond.model.KIND_WORKER {
+        if d.autostart is .None {
+            d.autostart = defaults.autostart
+        }
+        if d.restart.is_empty() && !defaults.restart.is_empty() { d.restart = defaults.restart.clone() }
+        if d.restart_delay == 0 { d.restart_delay = defaults.restart_delay }
+        if d.healthy_after == 0 { d.healthy_after = defaults.healthy_after }
+        if d.max_restart_attempts == 0 { d.max_restart_attempts = defaults.max_restart_attempts }
+        if d.restart_backoff_max == 0 { d.restart_backoff_max = defaults.restart_backoff_max }
+    }
+}
+
+pub fn validate_definition_input(
+    mut d: minicrond.model.Definition,
+    job_defaults: minicrond.model.Definition,
+    ex: ExplicitFlags = ExplicitFlags {},
+) needs { std.sys.Fs, minicrond.posix.Raw } fails { ConfigError } {
+    if d.kind.is_empty() {
+        d.kind = minicrond.model.KIND_JOB
+    }
+    apply_definition_defaults(mut d, job_defaults, ex)
+    validate_definition(mut d, "UTC")?
+}
+
+pub fn validate_definition(
+    mut d: minicrond.model.Definition,
+    scheduler_tz: str,
+) needs { std.sys.Fs, minicrond.posix.Raw } fails { ConfigError } {
+    if !minicrond.model.is_valid_name(d.name) {
+        fail ConfigError { message: "invalid definition name \"${d.name}\"" }
+    }
+    if d.kind != minicrond.model.KIND_JOB && d.kind != minicrond.model.KIND_WORKER {
+        fail ConfigError { message: "${d.name}.kind must be job or worker" }
+    }
+    if d.command.is_empty() == d.argv.is_empty() {
+        fail ConfigError { message: "${d.name}: exactly one of command or argv is required" }
+    }
+    if !d.argv.is_empty() && d.argv[0].is_empty() {
+        fail ConfigError { message: "${d.name}.argv[0]: executable cannot be empty" }
+    }
+    validate_seconds_field(d.name, "timeout", d.timeout, true)?
+    validate_seconds_field(d.name, "grace", d.grace, false)?
+    validate_seconds_field(d.name, "restart_delay", d.restart_delay, false)?
+    validate_seconds_field(d.name, "healthy_after", d.healthy_after, false)?
+
+    if d.env_base != "clean" && d.env_base != "inherit" {
+        fail ConfigError { message: "${d.name}.env_base must be clean or inherit" }
+    }
+    if d.restart != "always" && d.restart != "on-failure" && d.restart != "never" {
+        fail ConfigError { message: "${d.name}.restart must be always, on-failure, or never" }
+    }
+    if d.retries < 0 || d.retries > 1000 {
+        fail ConfigError { message: "${d.name}.retries must be between 0 and 1000" }
+    }
+    if d.kind == minicrond.model.KIND_JOB && (d.retry_delay < 1 || d.retry_delay > 86400) {
+        fail ConfigError { message: "${d.name}.retry_delay must be between 1 and 86400 seconds" }
+    }
+    if d.kind == minicrond.model.KIND_WORKER && d.retries != 0 {
+        fail ConfigError { message: "worker ${d.name} cannot have retries" }
+    }
+    if d.kind == minicrond.model.KIND_WORKER && d.retry_delay != 0 {
+        fail ConfigError { message: "worker ${d.name} cannot have retry_delay" }
+    }
+    if d.max_restart_attempts < 1 || d.max_restart_attempts > 1000 {
+        fail ConfigError { message: "${d.name}.max_restart_attempts must be between 1 and 1000" }
+    }
+    if d.restart_backoff_max != 0 && (d.restart_backoff_max < d.restart_delay || d.restart_backoff_max > 86400) {
+        fail ConfigError { message: "${d.name}.restart_backoff_max must be 0 or between restart_delay and 86400 seconds" }
+    }
+    for code in d.success_codes {
+        if code < 0 || code > 255 {
+            fail ConfigError { message: "${d.name}.success_codes values must be between 0 and 255" }
+        }
+    }
+    if d.keep_runs < 0 {
+        fail ConfigError { message: "${d.name}.keep_runs must be nonnegative" }
+    }
+    if d.priority != 0 {
+        fail ConfigError { message: "${d.name}.priority is not supported" }
+    }
+    if d.run_on_start && (d.source != "config" || d.kind != minicrond.model.KIND_JOB || !d.schedule.is_empty()) {
+        fail ConfigError { message: "${d.name}.run_on_start is not supported" }
+    }
+    if d.kind == minicrond.model.KIND_JOB && !d.schedule.is_empty() {
+        if !validate_schedule_syntax(d.schedule) {
+            fail ConfigError { message: "${d.name}.schedule: invalid schedule \"${d.schedule}\"" }
+        }
+    }
+    if d.timezone.is_empty() {
+        d.timezone = if scheduler_tz.is_empty() { "UTC" } else { scheduler_tz.clone() }
+    }
+    validate_timezone(d.timezone) catch {
+        ConfigError { message } => fail ConfigError { message: "${d.name}.timezone: $message" }
+    }
+    if d.catch_up != "none" && d.catch_up != "latest" {
+        fail ConfigError { message: "${d.name}.catch_up must be none or latest" }
+    }
+    if d.on_overlap != "skip" && d.on_overlap != "parallel" {
+        fail ConfigError { message: "${d.name}.on_overlap must be skip or parallel" }
+    }
+    if d.kind == minicrond.model.KIND_WORKER && !d.on_history_unavailable.is_empty() {
+        fail ConfigError { message: "worker ${d.name} cannot have on_history_unavailable" }
+    }
+    if !d.on_history_unavailable.is_empty() && d.on_history_unavailable != "run" && d.on_history_unavailable != "skip" {
+        fail ConfigError { message: "${d.name}.on_history_unavailable must be run or skip" }
+    }
+    if d.log_on_full != "drop_old" && d.log_on_full != "drop_new" {
+        fail ConfigError { message: "${d.name}.log_on_full must be drop_old or drop_new" }
+    }
+    if !valid_signal(d.stop_signal) {
+        fail ConfigError { message: "${d.name}.stop_signal must be one of INT, HUP, QUIT, USR1, USR2, TERM, KILL" }
+    }
+    if d.keep_for < 0 {
+        fail ConfigError { message: "${d.name}.keep_for must be a nonnegative number of days" }
+    }
+    validate_duration("${d.name}.keep_for", d.keep_for, NS_PER_DAY)?
+    if d.log_max < 0 || d.log_max > MAX_LOG_MAX_MIB {
+        fail ConfigError { message: "${d.name}.log_max must be between 0 and 1048576 MiB (0 uses default)" }
+    }
+    if !d.env_file.is_empty() && !d.env_file.starts_with("/") {
+        fail ConfigError { message: "${d.name}.env_file must be an absolute path" }
+    }
+    for key in d.env.keys_view() {
+        if !valid_env_key(key) {
+            fail ConfigError { message: "${d.name}.env: invalid variable name \"$key\"" }
+        }
+    }
+    for key in d.secret_env.keys_view() {
+        let ref_val = d.secret_env.get_view(key) ?? ""
+        if !valid_env_key(key) || !valid_secret_ref(ref_val.to_owned()) {
+            fail ConfigError { message: "${d.name}.secret_env.$key must be env:NAME or file:/absolute/path" }
+        }
+    }
+    if d.kind == minicrond.model.KIND_WORKER && !d.schedule.is_empty() {
+        fail ConfigError { message: "worker ${d.name} cannot have schedule" }
+    }
+    validate_run_as(d.run_as) catch {
+        ConfigError { message } => fail ConfigError { message: "${d.name}.run_as: $message" }
+    }
+}
+
+priv fn validate_definitions(
+    mut definitions: Vec<minicrond.model.Definition>,
+    scheduler_tz: str,
+) needs { std.sys.Fs, minicrond.posix.Raw } fails { ConfigError } {
+    let seen: Set<str> = Set.new()
+    for i in 0u64..definitions.len() {
+        let name = definitions[i].name.clone()
+        if !minicrond.model.is_valid_name(name) {
+            fail ConfigError { message: "invalid definition name \"$name\"" }
+        }
+        if seen.contains(name) {
+            fail ConfigError { message: "duplicate definition \"$name\"" }
+        }
+        let _ = seen.insert(move name)
+        validate_definition(mut definitions[i], scheduler_tz)?
+    }
+}
+
+priv fn apply_config_defaults(mut c: Config) {
+    if c.server.bind.is_empty() {
+        c.server.bind = "127.0.0.1:7423"
+    }
+    if c.scheduler.timezone.is_empty() {
+        c.scheduler.timezone = "UTC"
+    }
+    if c.scheduler.max_concurrent_runs == 0 {
+        c.scheduler.max_concurrent_runs = 32
+    }
+    if c.queue.max_items == 0 {
+        c.queue.max_items = 100
+    }
+    if c.queue.max_per_job == 0 {
+        c.queue.max_per_job = if c.queue.max_items < 25 { c.queue.max_items } else { 25 }
+    }
+    if c.queue.max_bytes == 0 {
+        c.queue.max_bytes = 256
+    }
+    if c.queue.max_age == 0 {
+        c.queue.max_age = 900
+    }
+    if c.queue.drain_rate == 0 {
+        c.queue.drain_rate = 5
+    }
+    if c.queue.max_pending_retries == 0 {
+        c.queue.max_pending_retries = 500
+    }
+    if c.storage.keep_runs_default == 0 {
+        c.storage.keep_runs_default = 10000
+    }
+    if c.storage.audit_keep == 0 {
+        c.storage.audit_keep = 10000
+    }
+    if c.storage.keep_for_default == 0 {
+        c.storage.keep_for_default = 7
+    }
+    if c.storage.synchronous.is_empty() {
+        c.storage.synchronous = "full"
+    }
+    if c.logs.backend.is_empty() {
+        c.logs.backend = "file"
+    }
+    if c.logs.max_line == 0 {
+        c.logs.max_line = 256
+    }
+    if c.logs.worker_flush_interval == 0 {
+        c.logs.worker_flush_interval = 15
+    }
+    if c.logs.db_keep_for == 0 {
+        c.logs.db_keep_for = 30
+    }
+    if c.logs.db_prune_at.is_empty() {
+        c.logs.db_prune_at = "03:30"
+    }
+    if c.logs.durability.is_empty() {
+        c.logs.durability = "batch"
+    }
+    if c.logs.sync_interval == 0 {
+        c.logs.sync_interval = 2000
+    }
+    if c.logs.sync_max_dirty == 0 {
+        c.logs.sync_max_dirty = 1024
+    }
+    if c.logs.disk_min_free is .None {
+        c.logs.disk_min_free = .Some(DEFAULT_DISK_MIN_FREE_MIB)
+    }
+    if c.reads.slots == 0 {
+        c.reads.slots = 4
+    }
+    if c.reads.budget == 0 {
+        c.reads.budget = 32
+    }
+    if c.reads.work_timeout == 0 {
+        c.reads.work_timeout = 20
+    }
+}
+
+priv fn validate_config(c: Config) needs { std.sys.Fs, minicrond.posix.Raw } fails { ConfigError } {
+    minicrond.trustedpath.validate(c.scheduler.trusted_path) catch {
+        minicrond.trustedpath.TrustedPathError { message, .. } => {
+            fail ConfigError { message: "scheduler.trusted_path: $message" }
+        }
+    }
+    if !c.server.tcp_on() && !c.server.unix_on() {
+        fail ConfigError { message: "server: tcp_enabled and unix_socket cannot both be false" }
+    }
+    if c.server.tcp_on() {
+        let (host, _) = split_host_port(c.server.bind) catch {
+            ConfigError { message } => fail ConfigError { message: "server.bind: $message" }
+        }
+        let host_bytes = std.bytes.of_str(host)
+        let is_loopback = host == "localhost" || minicrond.posix.Raw.is_loopback_ip(host_bytes.view_of()) != 0
+        if !c.server.allow_insecure_remote && !is_loopback {
+            fail ConfigError { message: "server.bind: non-loopback plaintext HTTP requires allow_insecure_remote=true" }
+        }
+    }
+    if c.scheduler.max_concurrent_runs < 1 || c.scheduler.max_concurrent_runs > 1024 {
+        fail ConfigError { message: "scheduler.max_concurrent_runs: must be between 1 and 1024" }
+    }
+    if c.scheduler.shutdown_grace < 0 || c.scheduler.shutdown_grace > 3600 {
+        fail ConfigError { message: "scheduler.shutdown_grace: must be between 0 and 3600" }
+    }
+    if c.queue.max_items < 1 || c.queue.max_items > 10000 {
+        fail ConfigError { message: "queue.max_items: must be between 1 and 10000" }
+    }
+    if c.queue.max_per_job < 1 || c.queue.max_per_job > c.queue.max_items {
+        fail ConfigError { message: "queue.max_per_job: must be between 1 and queue.max_items" }
+    }
+    if c.queue.max_bytes < 1 || c.queue.max_bytes > 65536 {
+        fail ConfigError { message: "queue.max_bytes: must be between 1 and 65536 KiB" }
+    }
+    if c.queue.max_age < 1 || c.queue.max_age > 604800 {
+        fail ConfigError { message: "queue.max_age: must be between 1 and 604800 seconds" }
+    }
+    if c.queue.drain_rate < 1 || c.queue.drain_rate > 1000 {
+        fail ConfigError { message: "queue.drain_rate: must be between 1 and 1000 per second" }
+    }
+    if c.queue.max_pending_retries < 1 || c.queue.max_pending_retries > 100000 {
+        fail ConfigError { message: "queue.max_pending_retries: must be between 1 and 100000" }
+    }
+    if c.storage.keep_runs_default < 1 || c.storage.audit_keep < 1 {
+        fail ConfigError { message: "storage retention counts must be positive" }
+    }
+    if c.storage.keep_for_default < 1 {
+        fail ConfigError { message: "storage.keep_for_default: must be a positive number of days" }
+    }
+    validate_duration("storage.keep_for_default", c.storage.keep_for_default, NS_PER_DAY)?
+    validate_timezone(c.scheduler.timezone) catch {
+        ConfigError { message } => fail ConfigError { message: "scheduler.timezone: $message" }
+    }
+    if c.logs.backend != "file" {
+        fail ConfigError { message: "logs.backend: only file is supported in v0.1" }
+    }
+    if c.logs.max_line < 1 || c.logs.max_line > 16384 {
+        fail ConfigError { message: "logs.max_line: must be between 1 and 16384 KiB" }
+    }
+    if c.logs.worker_flush_interval < 1 {
+        fail ConfigError { message: "logs.worker_flush_interval: must be a positive number of minutes" }
+    }
+    validate_duration("logs.worker_flush_interval", c.logs.worker_flush_interval, NS_PER_MINUTE)?
+    if c.logs.db_keep_for < 1 {
+        fail ConfigError { message: "logs.db_keep_for: must be a positive number of days" }
+    }
+    validate_duration("logs.db_keep_for", c.logs.db_keep_for, NS_PER_DAY)?
+    if !validate_clock(c.logs.db_prune_at) {
+        fail ConfigError { message: "logs.db_prune_at: must be HH:MM (00:00-23:59)" }
+    }
+    if c.logs.db_max_size < 0 || c.logs.db_max_size > MAX_DB_MAX_SIZE_MIB {
+        fail ConfigError { message: "logs.db_max_size: must be zero (no size budget) or between 1 and $MAX_DB_MAX_SIZE_MIB MiB" }
+    }
+    if c.logs.durability != "batch" && c.logs.durability != "frame" {
+        fail ConfigError { message: "logs.durability: must be \"batch\" or \"frame\"" }
+    }
+    if c.logs.sync_interval < 100 || c.logs.sync_interval > 60000 {
+        fail ConfigError { message: "logs.sync_interval: must be between 100 and 60000 milliseconds" }
+    }
+    if c.logs.sync_max_dirty < 1 || c.logs.sync_max_dirty > 65536 {
+        fail ConfigError { message: "logs.sync_max_dirty: must be between 1 and 65536 KiB" }
+    }
+    if c.logs.disk_budget < 0 || c.logs.disk_budget > MAX_DB_MAX_SIZE_MIB {
+        fail ConfigError { message: "logs.disk_budget: must be zero (disabled) or between 1 and $MAX_DB_MAX_SIZE_MIB MiB" }
+    }
+    if c.logs.quarantine_max_size < 0 || c.logs.quarantine_max_size > MAX_DB_MAX_SIZE_MIB {
+        fail ConfigError { message: "logs.quarantine_max_size: must be zero (disabled) or between 1 and $MAX_DB_MAX_SIZE_MIB MiB" }
+    }
+    if c.logs.disk_min_free is .Some(v) {
+        if v < 0 || v > MAX_DB_MAX_SIZE_MIB {
+            fail ConfigError { message: "logs.disk_min_free: must be zero (disabled) or between 1 and $MAX_DB_MAX_SIZE_MIB MiB" }
+        }
+    }
+    if c.logs.quarantine_keep_for < 0 {
+        fail ConfigError { message: "logs.quarantine_keep_for: must be zero (keep forever) or a positive number of days" }
+    }
+    validate_duration("logs.quarantine_keep_for", c.logs.quarantine_keep_for, NS_PER_DAY)?
+    if c.reads.slots < 1 || c.reads.slots > 64 {
+        fail ConfigError { message: "reads.slots: must be between 1 and 64" }
+    }
+    if c.reads.budget < 8 || c.reads.budget > 4096 {
+        fail ConfigError { message: "reads.budget: must be between 8 and 4096 MiB" }
+    }
+    if c.reads.work_timeout < 1 || c.reads.work_timeout > 300 {
+        fail ConfigError { message: "reads.work_timeout: must be between 1 and 300 seconds" }
+    }
+    if c.storage.synchronous != "full" && c.storage.synchronous != "normal" {
+        fail ConfigError { message: "storage.synchronous: must be \"full\" or \"normal\"" }
+    }
+    if !c.defaults.name.is_empty() || !c.defaults.command.is_empty() || !c.defaults.argv.is_empty() || !c.defaults.schedule.is_empty() ||
+        c.defaults.autostart is .Some(_) || !c.defaults.restart.is_empty() || c.defaults.restart_delay != 0 ||
+        c.defaults.healthy_after != 0 || c.defaults.max_restart_attempts != 0 || c.defaults.restart_backoff_max != 0 {
+        fail ConfigError { message: "defaults: only common job settings are allowed" }
+    }
+    let probe = minicrond.model.Definition {
+        name: "defaults",
+        kind: minicrond.model.KIND_JOB,
+        command: "true",
+    }
+    apply_definition_defaults(mut probe, c.defaults, ExplicitFlags {})
+    validate_definition(mut probe, c.scheduler.timezone) catch {
+        ConfigError { message } => fail ConfigError { message: "defaults: $message" }
+    }
+}
+
+priv fn validate_seconds_field(def_name: str, field: str, value: i64, allow_zero: bool) fails { ConfigError } {
+    if value < 0 || (!allow_zero && value == 0) {
+        fail ConfigError { message: "$def_name.$field: must be positive seconds (timeout may be zero)" }
+    }
+    validate_duration("$def_name.$field", value, NS_PER_SECOND)?
+}
+
+priv fn validate_duration(field: str, value: i64, unit_ns: i64) fails { ConfigError } {
+    if value > std.i64.MAX / unit_ns {
+        fail ConfigError { message: "$field: duration exceeds supported range" }
+    }
+}
+
+pub fn validate_clock(s: str) -> bool {
+    if s.len() != 5 {
+        return false
+    }
+    let h0 = s.byte(0)
+    let h1 = s.byte(1)
+    let sep = s.byte(2)
+    let m0 = s.byte(3)
+    let m1 = s.byte(4)
+    if sep != ':' {
+        return false
+    }
+    if h0 < '0' || h0 > '2' || h1 < '0' || h1 > '9' || m0 < '0' || m0 > '5' || m1 < '0' || m1 > '9' {
+        return false
+    }
+    if h0 == '2' && h1 > '3' {
+        return false
+    }
+    true
+}
+
+pub fn validate_schedule_syntax(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    if s.starts_with("@every ") {
+        let rest: view str = s[7..s.len()]
+        let res = try parse_every_duration_ns(rest.to_owned())
+        return match res {
+            .Ok(ns) => ns >= NS_PER_SECOND,
+            .Err(_) => false,
+        }
+    }
+    if s.starts_with("@") {
+        return match s {
+            "@yearly" | "@annually" | "@monthly" | "@weekly" | "@daily" | "@midnight" | "@hourly" => true,
+            _ => false,
+        }
+    }
+    let fields = split_ws(s)
+    if fields.len() != 5 {
+        return false
+    }
+    validate_cron_field(fields[0], 0, 59, false, false) &&
+        validate_cron_field(fields[1], 0, 23, false, false) &&
+        validate_cron_field(fields[2], 1, 31, false, false) &&
+        validate_cron_field(fields[3], 1, 12, true, false) &&
+        validate_cron_field(fields[4], 0, 6, false, true)
+}
+
+pub fn parse_every_duration_ns(s: str) -> i64 fails { ConfigError } {
+    if s.is_empty() {
+        fail ConfigError { message: "empty duration" }
+    }
+    let i: u64 = 0
+    let n = s.len()
+    let neg = false
+    if s.byte(0) == '-' {
+        neg = true
+        i = 1
+    } else if s.byte(0) == '+' {
+        i = 1
+    }
+    if i >= n {
+        fail ConfigError { message: "invalid duration" }
+    }
+    if i + 1 == n && s.byte(i) == '0' {
+        return 0
+    }
+    let total: i64 = 0
+    let max_i64 = std.i64.MAX
+    while i < n {
+        let int_part: i64 = 0
+        let has_int = false
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            has_int = true
+            let digit = (s.byte(i) - '0').to_i64()
+            if int_part > (max_i64 - digit) / 10 {
+                fail ConfigError { message: "duration overflow" }
+            }
+            int_part = int_part * 10 + digit
+            i += 1
+        }
+        let frac_part: i64 = 0
+        let frac_digits: u64 = 0
+        let has_frac = false
+        if i < n && s.byte(i) == '.' {
+            i += 1
+            while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+                has_frac = true
+                if frac_digits < 9 {
+                    let digit = (s.byte(i) - '0').to_i64()
+                    frac_part = frac_part * 10 + digit
+                    frac_digits += 1
+                }
+                i += 1
+            }
+        }
+        if !has_int && !has_frac {
+            fail ConfigError { message: "invalid duration number" }
+        }
+        let unit_start = i
+        while i < n && !((s.byte(i) >= '0' && s.byte(i) <= '9') || s.byte(i) == '.') {
+            i += 1
+        }
+        if i == unit_start {
+            fail ConfigError { message: "missing duration unit" }
+        }
+        let unit_str: view str = s[unit_start..i]
+        let unit_ns: i64 = match unit_str {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => NS_PER_SECOND,
+            "m" => NS_PER_MINUTE,
+            "h" => NS_PER_HOUR,
+            _ => fail ConfigError { message: "unknown duration unit" },
+        }
+        if int_part > max_i64 / unit_ns {
+            fail ConfigError { message: "duration overflow" }
+        }
+        let contrib = int_part * unit_ns
+        if frac_part > 0 {
+            let frac_9 = frac_part
+            let d = frac_digits
+            while d < 9 {
+                frac_9 = frac_9 * 10
+                d += 1
+            }
+            let frac_ns = if unit_ns >= NS_PER_SECOND {
+                frac_9 * (unit_ns / NS_PER_SECOND)
+            } else {
+                (frac_9 * unit_ns) / NS_PER_SECOND
+            }
+            if contrib > max_i64 - frac_ns {
+                fail ConfigError { message: "duration overflow" }
+            }
+            contrib += frac_ns
+        }
+        if total > max_i64 - contrib {
+            fail ConfigError { message: "duration overflow" }
+        }
+        total += contrib
+    }
+    if neg {
+        -total
+    } else {
+        total
+    }
+}
+
+priv fn validate_cron_field(field: str, min_v: i64, max_v: i64, allow_months: bool, allow_dows: bool) -> bool {
+    if field.is_empty() {
+        return false
+    }
+    let parts = field.split(",")
+    for part in parts {
+        if !validate_cron_range(part, min_v, max_v, allow_months, allow_dows) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_cron_range(expr: str, min_v: i64, max_v: i64, allow_months: bool, allow_dows: bool) -> bool {
+    if expr.is_empty() {
+        return false
+    }
+    let step_parts = expr.split("/")
+    if step_parts.len() > 2 {
+        return false
+    }
+    let range_str = step_parts[0]
+    if step_parts.len() == 2 {
+        let step = parse_strict_uint(step_parts[1]) catch {
+            ConfigError { .. } => return false
+        }
+        if step == 0 {
+            return false
+        }
+    }
+    if range_str == "*" || range_str == "?" {
+        return true
+    }
+    let dash_parts = range_str.split("-")
+    if dash_parts.len() == 1 {
+        let v = parse_cron_atom(dash_parts[0], allow_months, allow_dows) catch {
+            ConfigError { .. } => return false
+        }
+        return v >= min_v && v <= max_v
+    }
+    if dash_parts.len() == 2 {
+        let lo = parse_cron_atom(dash_parts[0], allow_months, allow_dows) catch {
+            ConfigError { .. } => return false
+        }
+        let hi = parse_cron_atom(dash_parts[1], allow_months, allow_dows) catch {
+            ConfigError { .. } => return false
+        }
+        return lo >= min_v && hi <= max_v && lo <= hi
+    }
+    false
+}
+
+priv fn parse_cron_atom(s: str, allow_months: bool, allow_dows: bool) -> i64 fails { ConfigError } {
+    if s.is_empty() {
+        fail ConfigError { message: "empty cron atom" }
+    }
+    let lower = to_ascii_lower(s)
+    if allow_months {
+        match lower {
+            "jan" => return 1,
+            "feb" => return 2,
+            "mar" => return 3,
+            "apr" => return 4,
+            "may" => return 5,
+            "jun" => return 6,
+            "jul" => return 7,
+            "aug" => return 8,
+            "sep" => return 9,
+            "oct" => return 10,
+            "nov" => return 11,
+            "dec" => return 12,
+            _ => {},
+        }
+    }
+    if allow_dows {
+        match lower {
+            "sun" => return 0,
+            "mon" => return 1,
+            "tue" => return 2,
+            "wed" => return 3,
+            "thu" => return 4,
+            "fri" => return 5,
+            "sat" => return 6,
+            _ => {},
+        }
+    }
+    let n = parse_strict_uint(s)?
+    n.to_i64()
+}
+
+priv fn parse_strict_uint(s: str) -> u64 fails { ConfigError } {
+    if s.is_empty() {
+        fail ConfigError { message: "empty integer" }
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail ConfigError { message: "non-digit integer" }
+        }
+    }
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fail ConfigError { message: "invalid integer" },
+        std.Overflow { .. } => fail ConfigError { message: "integer overflow" },
+    }
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n' || s.byte(i) == '\r') {
+            i += 1
+        }
+        let start = i
+        while i < n && !(s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n' || s.byte(i) == '\r') {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn split_host_port(bind: str) -> (str, u16) fails { ConfigError } {
+    if bind.is_empty() {
+        fail ConfigError { message: "missing port in address" }
+    }
+    let host: str = ""
+    let port_str: str = ""
+    if bind.byte(0) == '[' {
+        let close = bind.find("]") catch {
+            NotFound { .. } => fail ConfigError { message: "missing ']' in address" }
+        }
+        if close + 1 >= bind.len() || bind.byte(close + 1) != ':' {
+            fail ConfigError { message: "missing port in address" }
+        }
+        host = bind[1..close].clone()
+        port_str = bind[(close + 2)..bind.len()].clone()
+        if host.contains("[") || host.contains("]") || port_str.contains(":") || port_str.contains("[") || port_str.contains("]") {
+            fail ConfigError { message: "invalid host:port address" }
+        }
+    } else {
+        let found = false
+        let colon: u64 = 0
+        let i = bind.len()
+        while i > 0 {
+            i -= 1
+            if bind.byte(i) == ':' {
+                found = true
+                colon = i
+                break
+            }
+        }
+        if !found {
+            fail ConfigError { message: "missing port in address" }
+        }
+        host = bind[0..colon].clone()
+        port_str = bind[(colon + 1)..bind.len()].clone()
+        if host.contains(":") || host.contains("[") || host.contains("]") || port_str.contains("[") || port_str.contains("]") {
+            fail ConfigError { message: "too many colons in address" }
+        }
+    }
+    let port_u64 = parse_strict_uint(port_str) catch {
+        ConfigError { .. } => fail ConfigError { message: "invalid port \"$port_str\" (must be 1-65535)" }
+    }
+    if port_u64 < 1 || port_u64 > 65535 {
+        fail ConfigError { message: "invalid port \"$port_str\" (must be 1-65535)" }
+    }
+    (host, port_u64.to_u16())
+}
+
+priv fn validate_timezone(tz: str) needs { std.sys.Fs } fails { ConfigError } {
+    if tz == "UTC" {
+        return
+    }
+    if tz.is_empty() {
+        fail ConfigError { message: "empty timezone" }
+    }
+    let _ = time.load_system(tz) catch {
+        time.TzError { .. } => fail ConfigError { message: "unknown timezone \"$tz\"" },
+        std.sys.IoError { .. } => fail ConfigError { message: "unknown timezone \"$tz\"" },
+    }
+}
+
+priv fn valid_signal(v: str) -> bool {
+    let trimmed: view str = if v.starts_with("SIG") { v[3..v.len()] } else { v[0..v.len()] }
+    match trimmed {
+        "INT" | "HUP" | "QUIT" | "USR1" | "USR2" | "TERM" | "KILL" => true,
+        _ => false,
+    }
+}
+
+priv fn valid_env_key(key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    for i in 0u64..key.len() {
+        let b = key.byte(i)
+        if b == '=' || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_secret_ref(ref_val: str) -> bool {
+    if ref_val.starts_with("env:") {
+        let name: view str = ref_val[4..ref_val.len()]
+        return valid_env_key(name.to_owned())
+    }
+    if ref_val.starts_with("file:") {
+        let p: view str = ref_val[5..ref_val.len()]
+        return p.starts_with("/")
+    }
+    false
+}
+
+priv fn validate_run_as(value: str) needs { minicrond.posix.Raw } fails { ConfigError } {
+    validate_run_as_for_euid(value, minicrond.posix.Raw.geteuid())?
+}
+
+pub fn validate_run_as_for_euid(value: str, euid: u32) needs { minicrond.posix.Raw } fails { ConfigError } {
+    if !value.is_empty() && euid != 0u32 {
+        fail ConfigError { message: "requires a root daemon" }
+    }
+    if value.is_empty() {
+        return
+    }
+    let has_group = false
+    let name: str = value.clone()
+    let group: str = ""
+    let colon_res = try value.find(":")
+    if colon_res is .Ok(pos) {
+        has_group = true
+        name = value[0..pos].clone()
+        group = value[(pos + 1)..value.len()].clone()
+    }
+    if name.is_empty() {
+        fail ConfigError { message: "user is required" }
+    }
+    let parsed_uid: Option<i64> = try std.num.parse_i64(name)
+    match parsed_uid {
+        .Some(uid_i64) => {
+            if uid_i64 < 0 || uid_i64 > 4294967295 {
+                fail ConfigError { message: "unknown user id \"$name\"" }
+            }
+            if !user_exists_by_uid(uid_i64.to_u32()) {
+                fail ConfigError { message: "unknown user id \"$name\"" }
+            }
+        },
+        .None => {
+            if !user_exists_by_name(name) {
+                fail ConfigError { message: "unknown user \"$name\"" }
+            }
+        },
+    }
+    if !has_group {
+        return
+    }
+    if group.is_empty() {
+        fail ConfigError { message: "group cannot be empty after ':'" }
+    }
+    let by_name = try minicrond.posix.lookup_group_by_name(group)
+    if by_name is .Err(_) {
+        let gid_u64 = parse_strict_uint(group) catch {
+            ConfigError { .. } => fail ConfigError { message: "unknown group \"$group\"" }
+        }
+        if gid_u64 > 4294967295u64 {
+            fail ConfigError { message: "unknown group \"$group\"" }
+        }
+        let _ = minicrond.posix.lookup_group_by_gid(gid_u64.to_u32()) catch {
+            minicrond.posix.PosixError { .. } => fail ConfigError { message: "unknown group \"$group\"" }
+        }
+    }
+}
+
+priv fn user_exists_by_name(name: str) -> bool needs { minicrond.posix.Raw } {
+    let nb = std.bytes.of_str(name)
+    let uid: u32 = 0
+    let gid: u32 = 0
+    let hbuf = Vec.filled(64u64, 0u8)
+    let hlen = std.ffi.CSize.from_u64(0u64)
+    let rc = minicrond.posix.Raw.lookup_user(nb.view_of(), 0, 0u32, mut uid, mut gid, mut hbuf.items.slice_mut(0u64, 64u64), mut hlen)
+    rc >= 0
+}
+
+priv fn user_exists_by_uid(uid_in: u32) -> bool needs { minicrond.posix.Raw } {
+    let empty: Vec<u8> = []
+    let uid: u32 = 0
+    let gid: u32 = 0
+    let hbuf = Vec.filled(64u64, 0u8)
+    let hlen = std.ffi.CSize.from_u64(0u64)
+    let rc = minicrond.posix.Raw.lookup_user(empty.view_of(), 1, uid_in, mut uid, mut gid, mut hbuf.items.slice_mut(0u64, 64u64), mut hlen)
+    rc >= 0
+}
+
+// Strict TOML decoding helpers
+
+priv fn toml_str(v: toml.Value, field: str) -> str fails { ConfigError } {
+    match v {
+        toml.Value.Str { v: s } => s.clone(),
+        _ => fail ConfigError { message: "$field: expected string" },
+    }
+}
+
+priv fn toml_i64(v: toml.Value, field: str) -> i64 fails { ConfigError } {
+    match v {
+        toml.Value.Int { v: n } => n,
+        _ => fail ConfigError { message: "$field: expected integer" },
+    }
+}
+
+priv fn toml_bool(v: toml.Value, field: str) -> bool fails { ConfigError } {
+    match v {
+        toml.Value.Bool { v: b } => b,
+        _ => fail ConfigError { message: "$field: expected boolean" },
+    }
+}
+
+priv fn toml_str_vec(v: toml.Value, field: str) -> Vec<str> fails { ConfigError } {
+    match v {
+        toml.Value.Array { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for item in items {
+                out.push(toml_str(item, field)?)
+            }
+            out
+        },
+        _ => fail ConfigError { message: "$field: expected array of strings" },
+    }
+}
+
+priv fn toml_i64_vec(v: toml.Value, field: str) -> Vec<i64> fails { ConfigError } {
+    match v {
+        toml.Value.Array { items } => {
+            let out: Vec<i64> = Vec.with_capacity(items.len())
+            for item in items {
+                out.push(toml_i64(item, field)?)
+            }
+            out
+        },
+        _ => fail ConfigError { message: "$field: expected array of integers" },
+    }
+}
+
+priv fn toml_str_map(v: toml.Value, field: str) -> Map<str, str> fails { ConfigError } {
+    match v {
+        toml.Value.Table { entries } => {
+            let out: Map<str, str> = Map.new()
+            for entry in entries {
+                let k = entry.key.clone()
+                let val = toml_str(entry.value, "$field.${entry.key}")?
+                out.insert(move k, move val)
+            }
+            out
+        },
+        _ => fail ConfigError { message: "$field: expected table of strings" },
+    }
+}
+
+priv fn decode_server_toml(v: toml.Value) -> ServerConfig fails { ConfigError } {
+    let out = ServerConfig {}
+    match v {
+        toml.Value.Table { entries } => {
+            for entry in entries {
+                match entry.key {
+                    "bind" => out.bind = toml_str(entry.value, "server.bind")?,
+                    "tcp_enabled" => out.tcp_enabled = .Some(toml_bool(entry.value, "server.tcp_enabled")?),
+                    "unix_socket" => out.unix_socket = .Some(toml_bool(entry.value, "server.unix_socket")?),
+                    "allow_insecure_remote" => out.allow_insecure_remote = toml_bool(entry.value, "server.allow_insecure_remote")?,
+                    _ => fail ConfigError { message: "server: unknown field \"${entry.key}\"" },
+                }
+            }
+        },
+        _ => fail ConfigError { message: "server: expected table" },
+    }
+    out
+}
+
+priv fn decode_scheduler_toml(v: toml.Value) -> SchedulerConfig fails { ConfigError } {
+    let out = SchedulerConfig {}
+    match v {
+        toml.Value.Table { entries } => {
+            for entry in entries {
+                match entry.key {
+                    "trusted_path" => out.trusted_path = .Some(toml_str_vec(entry.value, "scheduler.trusted_path")?),
+                    "timezone" => out.timezone = toml_str(entry.value, "scheduler.timezone")?,
+                    "max_concurrent_runs" => out.max_concurrent_runs = toml_i64(entry.value, "scheduler.max_concurrent_runs")?,
+                    "shutdown_grace" => out.shutdown_grace = toml_i64(entry.value, "scheduler.shutdown_grace")?,
+                    _ => fail ConfigError { message: "scheduler: unknown field \"${entry.key}\"" },
+                }
+            }
+        },
+        _ => fail ConfigError { message: "scheduler: expected table" },
+    }
+    out
+}
+
+priv fn decode_queue_toml(v: toml.Value) -> QueueConfig fails { ConfigError } {
+    let out = QueueConfig {}
+    match v {
+        toml.Value.Table { entries } => {
+            for entry in entries {
+                match entry.key {
+                    "enabled" => out.enabled = .Some(toml_bool(entry.value, "queue.enabled")?),
+                    "max_items" => out.max_items = toml_i64(entry.value, "queue.max_items")?,
+                    "max_per_job" => out.max_per_job = toml_i64(entry.value, "queue.max_per_job")?,
+                    "max_bytes" => out.max_bytes = toml_i64(entry.value, "queue.max_bytes")?,
+                    "max_age" => out.max_age = toml_i64(entry.value, "queue.max_age")?,
+                    "drain_rate" => out.drain_rate = toml_i64(entry.value, "queue.drain_rate")?,
+                    "max_pending_retries" => out.max_pending_retries = toml_i64(entry.value, "queue.max_pending_retries")?,
+                    _ => fail ConfigError { message: "queue: unknown field \"${entry.key}\"" },
+                }
+            }
+        },
+        _ => fail ConfigError { message: "queue: expected table" },
+    }
+    out
+}
+
+priv fn decode_storage_toml(v: toml.Value) -> StorageConfig fails { ConfigError } {
+    let out = StorageConfig {}
+    match v {
+        toml.Value.Table { entries } => {
+            for entry in entries {
+                match entry.key {
+                    "keep_runs_default" => out.keep_runs_default = toml_i64(entry.value, "storage.keep_runs_default")?,
+                    "keep_for_default" => out.keep_for_default = toml_i64(entry.value, "storage.keep_for_default")?,
+                    "audit_keep" => out.audit_keep = toml_i64(entry.value, "storage.audit_keep")?,
+                    "synchronous" => out.synchronous = toml_str(entry.value, "storage.synchronous")?,
+                    _ => fail ConfigError { message: "storage: unknown field \"${entry.key}\"" },
+                }
+            }
+        },
+        _ => fail ConfigError { message: "storage: expected table" },
+    }
+    out
+}
+
+priv fn decode_logs_toml(v: toml.Value) -> LogsConfig fails { ConfigError } {
+    let out = LogsConfig {}
+    match v {
+        toml.Value.Table { entries } => {
+            for entry in entries {
+                match entry.key {
+                    "backend" => out.backend = toml_str(entry.value, "logs.backend")?,
+                    "max_line" => out.max_line = toml_i64(entry.value, "logs.max_line")?,
+                    "worker_flush_interval" => out.worker_flush_interval = toml_i64(entry.value, "logs.worker_flush_interval")?,
+                    "db_keep_for" => out.db_keep_for = toml_i64(entry.value, "logs.db_keep_for")?,
+                    "db_prune_at" => out.db_prune_at = toml_str(entry.value, "logs.db_prune_at")?,
+                    "db_max_size" => out.db_max_size = toml_i64(entry.value, "logs.db_max_size")?,
+                    "durability" => out.durability = toml_str(entry.value, "logs.durability")?,
+                    "sync_interval" => out.sync_interval = toml_i64(entry.value, "logs.sync_interval")?,
+                    "sync_max_dirty" => out.sync_max_dirty = toml_i64(entry.value, "logs.sync_max_dirty")?,
+                    "disk_budget" => out.disk_budget = toml_i64(entry.value, "logs.disk_budget")?,
+                    "disk_min_free" => out.disk_min_free = .Some(toml_i64(entry.value, "logs.disk_min_free")?),
+                    "quarantine_keep_for" => out.quarantine_keep_for = toml_i64(entry.value, "logs.quarantine_keep_for")?,
+                    "quarantine_max_size" => out.quarantine_max_size = toml_i64(entry.value, "logs.quarantine_max_size")?,
+                    _ => fail ConfigError { message: "logs: unknown field \"${entry.key}\"" },
+                }
+            }
+        },
+        _ => fail ConfigError { message: "logs: expected table" },
+    }
+    out
+}
+
+priv fn decode_reads_toml(v: toml.Value) -> ReadsConfig fails { ConfigError } {
+    let out = ReadsConfig {}
+    match v {
+        toml.Value.Table { entries } => {
+            for entry in entries {
+                match entry.key {
+                    "slots" => out.slots = toml_i64(entry.value, "reads.slots")?,
+                    "budget" => out.budget = toml_i64(entry.value, "reads.budget")?,
+                    "work_timeout" => out.work_timeout = toml_i64(entry.value, "reads.work_timeout")?,
+                    _ => fail ConfigError { message: "reads: unknown field \"${entry.key}\"" },
+                }
+            }
+        },
+        _ => fail ConfigError { message: "reads: expected table" },
+    }
+    out
+}
+
+priv fn decode_definition_array_toml(
+    v: toml.Value,
+    section: str,
+) -> (Vec<minicrond.model.Definition>, Vec<ExplicitFlags>) fails { ConfigError } {
+    let defs: Vec<minicrond.model.Definition> = []
+    let flags: Vec<ExplicitFlags> = []
+    match v {
+        toml.Value.Array { items } => {
+            for item in items {
+                let (d, ex) = decode_definition_toml(item, section)?
+                defs.push(move d)
+                flags.push(ex)
+            }
+        },
+        _ => fail ConfigError { message: "$section: expected array of tables" },
+    }
+    (defs, flags)
+}
+
+priv fn decode_definition_toml(
+    v: toml.Value,
+    section: str,
+) -> (minicrond.model.Definition, ExplicitFlags) fails { ConfigError } {
+    let d = minicrond.model.Definition {}
+    let ex = ExplicitFlags {}
+    match v {
+        toml.Value.Table { entries } => {
+            for entry in entries {
+                let field = "$section.${entry.key}"
+                match entry.key {
+                    "name" => d.name = toml_str(entry.value, field)?,
+                    "enabled" => d.enabled = .Some(toml_bool(entry.value, field)?),
+                    "command" => d.command = toml_str(entry.value, field)?,
+                    "argv" => d.argv = toml_str_vec(entry.value, field)?,
+                    "shell" => d.shell = toml_str(entry.value, field)?,
+                    "schedule" => d.schedule = toml_str(entry.value, field)?,
+                    "timezone" => d.timezone = toml_str(entry.value, field)?,
+                    "catch_up" => d.catch_up = toml_str(entry.value, field)?,
+                    "on_overlap" => d.on_overlap = toml_str(entry.value, field)?,
+                    "on_history_unavailable" => d.on_history_unavailable = toml_str(entry.value, field)?,
+                    "retries" => {
+                        d.retries = toml_i64(entry.value, field)?
+                        ex.retries = true
+                    },
+                    "retry_delay" => d.retry_delay = toml_i64(entry.value, field)?,
+                    "run_on_start" => d.run_on_start = toml_bool(entry.value, field)?,
+                    "run_as" => d.run_as = toml_str(entry.value, field)?,
+                    "working_dir" => d.working_dir = toml_str(entry.value, field)?,
+                    "env_base" => d.env_base = toml_str(entry.value, field)?,
+                    "env" => {
+                        d.env = toml_str_map(entry.value, field)?
+                        d.has_env = true
+                    },
+                    "secret_env" => {
+                        d.secret_env = toml_str_map(entry.value, field)?
+                        d.has_secret_env = true
+                    },
+                    "env_file" => d.env_file = toml_str(entry.value, field)?,
+                    "timeout" => {
+                        d.timeout = toml_i64(entry.value, field)?
+                        ex.timeout = true
+                    },
+                    "grace" => d.grace = toml_i64(entry.value, field)?,
+                    "stop_signal" => d.stop_signal = toml_str(entry.value, field)?,
+                    "success_codes" => {
+                        d.success_codes = toml_i64_vec(entry.value, field)?
+                        d.has_success_codes = true
+                    },
+                    "keep_runs" => d.keep_runs = toml_i64(entry.value, field)?,
+                    "keep_for" => d.keep_for = toml_i64(entry.value, field)?,
+                    "log_max" => d.log_max = toml_i64(entry.value, field)?,
+                    "log_on_full" => d.log_on_full = toml_str(entry.value, field)?,
+                    "labels" => {
+                        d.labels = toml_str_map(entry.value, field)?
+                        d.has_labels = true
+                    },
+                    "alerts" => {
+                        d.alerts = toml_str_vec(entry.value, field)?
+                        d.has_alerts = true
+                    },
+                    "autostart" => d.autostart = .Some(toml_bool(entry.value, field)?),
+                    "restart" => d.restart = toml_str(entry.value, field)?,
+                    "restart_delay" => d.restart_delay = toml_i64(entry.value, field)?,
+                    "max_restart_attempts" => d.max_restart_attempts = toml_i64(entry.value, field)?,
+                    "restart_backoff_max" => d.restart_backoff_max = toml_i64(entry.value, field)?,
+                    "healthy_after" => d.healthy_after = toml_i64(entry.value, field)?,
+                    "priority" => d.priority = toml_i64(entry.value, field)?,
+                    _ => fail ConfigError { message: "$section: unknown field \"${entry.key}\"" },
+                }
+            }
+        },
+        _ => fail ConfigError { message: "$section: expected table" },
+    }
+    (d, ex)
+}

@@ -1,0 +1,733 @@
+namespace minicrond.store
+
+priv fn sample_job(name: str, cmd: str = "echo hi") -> minicrond.model.Definition {
+    minicrond.model.Definition {
+        name: name.clone(),
+        kind: minicrond.model.KIND_JOB,
+        command: cmd.clone(),
+        shell: "/bin/sh",
+        enabled: .Some(true),
+    }
+}
+
+priv fn sample_worker(name: str) -> minicrond.model.Definition {
+    minicrond.model.Definition {
+        name: name.clone(),
+        kind: minicrond.model.KIND_WORKER,
+        command: "sleep 10",
+        shell: "/bin/sh",
+        enabled: .Some(true),
+        autostart: .Some(true),
+        restart: "on-failure",
+    }
+}
+
+priv fn sample_run(id: str, def: minicrond.model.Definition, status: str, queued_us: i64) -> minicrond.model.Run {
+    minicrond.model.Run {
+        id: id.clone(),
+        definition_id: def.id,
+        job: def.name.clone(),
+        kind: def.kind.clone(),
+        revision: def.revision,
+        definition_hash: "hash-${def.name}-${def.revision}",
+        status: status.clone(),
+        trigger: minicrond.model.TRIGGER_MANUAL,
+        attempt: 1,
+        boot_id: "boot-1",
+        queued_us,
+    }
+}
+
+priv fn sample_channel(name: str, token: str = "123456:ABC_def-123") -> minicrond.model.AlertChannel {
+    minicrond.model.AlertChannel {
+        name: name.clone(),
+        channel_type: "telegram",
+        bot_token: token.clone(),
+        chat_id: "-1001234567",
+        disable_notification: false,
+        batch_window: 10,
+        notify_on: ["failed", "timeout"],
+    }
+}
+
+test "store schema identity meta and unsupported schema" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-store-schema")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        {
+            let s = Store.open(dir, "full", false)?
+            let run_res = try {
+                assert !s.is_read_only()
+                assert s.is_sync_full()
+                assert s.is_deferred_sync()
+                s.ping()?
+                assert s.schema_version()? == SCHEMA_VERSION
+                assert s.meta_get("missing")? == .None
+                s.meta_set("k1", "v1")?
+                assert s.meta_get("k1")? == .Some("v1")
+                s.meta_set("k1", "v2")?
+                assert s.meta_get("k1")? == .Some("v2")
+
+                // Share & release
+                let s2 = s.share()
+                defer s2.release()
+                assert s2.meta_get("k1")? == .Some("v2")
+            }
+            let close_res = try s.close(1000)
+            run_res?
+            close_res?
+        }
+
+        // Reopen existing DB
+        {
+            let s3 = Store.open(dir, "normal", false)?
+            let run_res = try {
+                assert !s3.is_sync_full()
+                assert !s3.is_deferred_sync()
+                assert s3.meta_get("k1")? == .Some("v2")
+            }
+            let close_res = try s3.close(2000)
+            run_res?
+            close_res?
+        }
+
+        // Tamper user_version -> UnsupportedSchema
+        let db_path = std.path.join(dir, "minicrond.db")
+        {
+            let raw_db = bsqlite.Database.open_rw(db_path)?
+            defer raw_db.close()
+            let _ = raw_db.exec("PRAGMA user_version=99")?
+        }
+
+        let bad_ver = try Store.open(dir, "full", false)
+        match move bad_ver {
+            .Ok(st) => {
+                st.release()
+                assert false
+            },
+            .Err(e) => assert e.kind == StoreErrorKind.UnsupportedSchema,
+        }
+
+        // Tamper application_id -> UnsupportedSchema
+        {
+            let raw_db2 = bsqlite.Database.open_rw(db_path)?
+            defer raw_db2.close()
+            let _ = raw_db2.exec("PRAGMA user_version=1")?
+            let _ = raw_db2.exec("PRAGMA application_id=12345")?
+        }
+
+        let bad_app = try Store.open(dir, "full", false)
+        match move bad_app {
+            .Ok(st) => {
+                st.release()
+                assert false
+            },
+            .Err(e) => assert e.kind == StoreErrorKind.UnsupportedSchema,
+        }
+    }
+}
+
+test "store definitions crud revisions config sync and read only" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-store-defs")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        // Create
+        let d1 = s.put_definition(sample_job("job-a", "echo 1"), 0, true, "admin")?
+        assert d1.id > 0
+        assert d1.revision == 1
+
+        // create_only collision
+        let dup = try s.put_definition(sample_job("job-a", "echo 2"), 0, true, "admin")
+        assert dup is .Err(StoreError { kind: StoreErrorKind.RevisionConflict, .. })
+
+        // Optimistic concurrency mismatch
+        let stale = try s.put_definition(sample_job("job-a", "echo 2"), 99, false, "admin")
+        assert stale is .Err(StoreError { kind: StoreErrorKind.RevisionConflict, .. })
+
+        // Update with expected_rev
+        let d2 = s.put_definition(sample_job("job-a", "echo 2"), 1, false, "admin")?
+        assert d2.id == d1.id
+        assert d2.revision == 2
+
+        let (got, hash) = s.read_definition("job-a")?
+        assert got.revision == 2
+        assert got.command == "echo 2"
+        assert hash.len() == 64
+
+        // Set enabled false -> increments rev
+        s.set_enabled("job-a", false)?
+        let (got2, _) = s.definition("job-a")?
+        assert got2.revision == 3
+        assert !got2.is_enabled()
+
+        // Soft delete + retention_definitions still sees it
+        s.delete_definition("job-a", "admin")?
+        let missing = try s.definition("job-a")
+        assert missing is .Err(StoreError { kind: StoreErrorKind.NotFound, .. })
+        assert s.definitions()?.is_empty()
+        assert s.retention_definitions()?.len() == 1
+
+        // Update deleted with expected_rev != 0 fails
+        let revive_bad = try s.put_definition(sample_job("job-a", "echo 3"), 3, false, "admin")
+        assert revive_bad is .Err(StoreError { kind: StoreErrorKind.RevisionConflict, .. })
+
+        // Revive with expected_rev == 0
+        let d3 = s.put_definition(sample_job("job-a", "echo 3"), 0, false, "admin")?
+        assert d3.revision == 4
+
+        // Import definitions
+        s.import_definitions([sample_job("job-b", "echo b"), sample_job("job-c", "echo c")], "import-cli")?
+        assert s.read_definitions()?.len() == 3
+
+        // Sync config definitions: conflict with registry def fails
+        let cfg_conflict = try s.sync_config_definitions([sample_job("job-a", "echo cfg")])
+        assert cfg_conflict is .Err(StoreError { kind: StoreErrorKind.RevisionConflict, .. })
+
+        // Sync config definitions: create cfg-1 and cfg-2
+        s.sync_config_definitions([sample_job("cfg-1", "echo c1"), sample_job("cfg-2", "echo c2")])?
+        let (c1, _) = s.definition("cfg-1")?
+        assert c1.source == "config"
+        assert c1.revision == 1
+
+        // Unchanged sync keeps revision 1
+        s.sync_config_definitions([sample_job("cfg-1", "echo c1"), sample_job("cfg-2", "echo c2")])?
+        let (c1_same, _) = s.definition("cfg-1")?
+        assert c1_same.revision == 1
+
+        // Config-owned definitions reject API mutations with ReadOnly
+        let ro_put = try s.put_definition(sample_job("cfg-1", "echo hack"), 0, false, "api")
+        assert ro_put is .Err(StoreError { kind: StoreErrorKind.ReadOnly, .. })
+        let ro_en = try s.set_enabled("cfg-1", false)
+        assert ro_en is .Err(StoreError { kind: StoreErrorKind.ReadOnly, .. })
+        let ro_del = try s.delete_definition("cfg-1", "api")
+        assert ro_del is .Err(StoreError { kind: StoreErrorKind.ReadOnly, .. })
+
+        // Sync removing cfg-2 soft-deletes it and updates cfg-1
+        s.sync_config_definitions([sample_job("cfg-1", "echo c1-v2")])?
+        let (c1_v2, _) = s.definition("cfg-1")?
+        assert c1_v2.revision == 2
+        let c2_gone = try s.definition("cfg-2")
+        assert c2_gone is .Err(StoreError { kind: StoreErrorKind.NotFound, .. })
+    }
+}
+
+test "store run lifecycle pagination recovery and schedule uniqueness" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-store-runs")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = Store.open(tmp.path(), "full", false)?
+        defer s.release()
+
+        let def = s.put_definition(sample_job("job-r"), 0, true, "admin")?
+
+        // Create & start & finish with usage
+        let r1 = sample_run("run-1", def, minicrond.model.STATUS_PENDING, 1_000_000)
+        s.create_run(r1)?
+        assert s.is_history_dirty()
+
+        s.start_run("run-1", 4242, 4242, "start-1", 1_100_000)?
+        // Starting again fails InvalidTransition
+        let start_again = try s.start_run("run-1", 4242, 4242, "start-1", 1_100_000)
+        assert start_again is .Err(StoreError { kind: StoreErrorKind.InvalidTransition, .. })
+
+        let usage = minicrond.model.ResourceUsage { user_cpu_us: 500, system_cpu_us: 200, peak_rss_bytes: 8192 }
+        s.finish_run("run-1", minicrond.model.STATUS_SUCCEEDED, "exit_zero", .Some(0), "", 1_500_000, 128, false, .Some(usage), false)?
+
+        // Idempotent finish with same status succeeds, different status fails
+        s.finish_run("run-1", minicrond.model.STATUS_SUCCEEDED, "exit_zero", .Some(0), "", 1_500_000, 128, false, .Some(usage), false)?
+        let bad_finish = try s.finish_run("run-1", minicrond.model.STATUS_FAILED, "bad", .Some(1), "", 1_600_000, 0, false, .None, false)
+        assert bad_finish is .Err(StoreError { kind: StoreErrorKind.InvalidTransition, .. })
+
+        let loaded = s.read_run_by_id("run-1")?
+        assert loaded.status == minicrond.model.STATUS_SUCCEEDED
+        assert loaded.pid == 4242
+        assert loaded.exit_code == .Some(0)
+        assert loaded.log_bytes == 128
+        assert loaded.resource_usage == .Some(usage)
+
+        // Scheduled run & uniqueness
+        let r2 = sample_run("run-2", def, minicrond.model.STATUS_FAILED, 2_000_000)
+        r2.trigger = minicrond.model.TRIGGER_SCHEDULE
+        r2.scheduled_for_us = .Some(2_000_000)
+        r2.ended_us = .Some(2_500_000)
+        s.create_run_synced(r2)?
+
+        let by_sched = s.run_by_schedule(def.id, 2_000_000)?
+        assert by_sched.id == "run-2"
+
+        // Duplicate scheduled occurrence violates partial unique index -> Constraint
+        let r2_dup = sample_run("run-2-dup", def, minicrond.model.STATUS_PENDING, 2_000_001)
+        r2_dup.trigger = minicrond.model.TRIGGER_SCHEDULE
+        r2_dup.scheduled_for_us = .Some(2_000_000)
+        let dup_res = try s.create_run_synced(r2_dup)
+        assert dup_res is .Err(StoreError { kind: StoreErrorKind.Constraint, .. })
+
+        // More runs for pagination & filters
+        let r3 = sample_run("run-3", def, minicrond.model.STATUS_PENDING, 3_000_000)
+        s.create_run(r3)?
+        let r4 = sample_run("run-4", def, minicrond.model.STATUS_RUNNING, 4_000_000)
+        s.create_run(r4)?
+
+        let (p1, next1) = s.runs_page("job-r", 2, "", "")?
+        assert p1.len() == 2
+        assert p1[0].id == "run-4"
+        assert p1[1].id == "run-3"
+        assert next1 == "run-3"
+
+        let (p2, next2) = s.runs_page("job-r", 2, next1, "")?
+        assert p2.len() == 2
+        assert p2[0].id == "run-2"
+        assert p2[1].id == "run-1"
+        assert next2 == ""
+
+        let (failed_only, _) = s.runs_page("", 10, "", "failed")?
+        assert failed_only.len() == 1
+        assert failed_only[0].id == "run-2"
+
+        let (sched_only, _) = s.runs_page("", 10, "", "scheduled")?
+        assert sched_only.len() == 1
+        assert sched_only[0].id == "run-2"
+
+        let bad_cur = try s.runs_page("", 10, "nonexistent", "")
+        assert bad_cur is .Err(StoreError { kind: StoreErrorKind.NotFound, .. })
+
+        // Recovery: run-3 (pending) and run-4 (running) are recoverable
+        let rec = s.recoverable()?
+        assert rec.len() == 2
+        s.recover(5_000_000)?
+        assert s.recoverable()?.is_empty()
+        let r3_after = s.run_by_id("run-3")?
+        assert r3_after.status == minicrond.model.STATUS_INTERRUPTED
+        assert r3_after.end_reason == "crash_recovery"
+        assert r3_after.ended_us == .Some(5_000_000)
+
+        // Deferred history sync flush
+        let st_before = s.pool_stats()
+        assert st_before.history_dirty
+        assert st_before.relaxed_writes >= 2
+        s.flush_history_sync(6_000_000)?
+        let st_after = s.pool_stats()
+        assert !st_after.history_dirty
+        assert st_after.history_syncs == 1
+        assert s.meta_get("history_synced_us")? == .Some("6000000")
+    }
+}
+
+test "store idempotency and durable queue" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-store-queue")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        let def_a = s.put_definition(sample_job("job-qa"), 0, true, "admin")?
+        let def_b = s.put_definition(sample_job("job-qb"), 0, true, "admin")?
+
+        let t0: i64 = 100_000_000_000
+
+        // Admit idempotent run
+        let r1 = sample_run("idem-1", def_a, minicrond.model.STATUS_PENDING, t0)
+        let replay1 = s.admit_idempotent_run(r1, "alice", "trigger", "key-1", "hash-a", t0)?
+        assert replay1 == ""
+
+        // Replay returns existing run id
+        let r1_dup = sample_run("idem-2", def_a, minicrond.model.STATUS_PENDING, t0 + 1000)
+        let replay2 = s.admit_idempotent_run(r1_dup, "alice", "trigger", "key-1", "hash-a", t0 + 1000)?
+        assert replay2 == "idem-1"
+        assert s.idempotent_run("alice", "trigger", "key-1", "hash-a", t0 + 1000)? == "idem-1"
+
+        // Different request hash -> IdempotencyConflict
+        let conflict = try s.admit_idempotent_run(r1_dup, "alice", "trigger", "key-1", "hash-b", t0 + 1000)
+        assert conflict is .Err(StoreError { kind: StoreErrorKind.IdempotencyConflict, .. })
+
+        // Expired (>24h) key can be reused
+        let t_later = t0 + 86_400_000_001
+        let r1_new = sample_run("idem-3", def_a, minicrond.model.STATUS_PENDING, t_later)
+        let replay3 = s.admit_idempotent_run(r1_new, "alice", "trigger", "key-1", "hash-b", t_later)?
+        assert replay3 == ""
+
+        // Queue enqueue, unique, limits, heads, dequeue, expire, drop, cancel
+        let lim = QueueLimits {
+            max_items: 4,
+            max_per_job: 2,
+            max_bytes: 4096,
+            max_age_us: 10_000_000,
+        }
+        let idem = Idempotency {
+            principal: "bob",
+            operation: "trigger",
+            key: "qkey-1",
+            request_hash: "qh-1",
+        }
+        let qr1 = sample_run("q-1", def_a, minicrond.model.STATUS_QUEUED, t0)
+        let qrep1 = s.enqueue_run(qr1, .Some(idem.clone()), lim, false, t0)?
+        assert qrep1 == ""
+
+        // Idempotent queue replay
+        let qr1_b = sample_run("q-1-dup", def_a, minicrond.model.STATUS_QUEUED, t0 + 1)
+        assert s.enqueue_run(qr1_b, .Some(idem), lim, false, t0 + 1)? == "q-1"
+
+        // unique=true rejects second queued run for def_a
+        let qr2 = sample_run("q-2", def_a, minicrond.model.STATUS_QUEUED, t0 + 2)
+        let u_err = try s.enqueue_run(qr2, .None, lim, true, t0 + 2)
+        assert u_err is .Err(StoreError { kind: StoreErrorKind.QueueDuplicate, .. })
+
+        // unique=false allows second for def_a, third hits max_per_job
+        assert s.enqueue_run(qr2, .None, lim, false, t0 + 2)? == ""
+        let qr3 = sample_run("q-3", def_a, minicrond.model.STATUS_QUEUED, t0 + 3)
+        let pj_err = try s.enqueue_run(qr3, .None, lim, false, t0 + 3)
+        assert pj_err is .Err(StoreError { kind: StoreErrorKind.QueueFull, .. })
+
+        // Enqueue for def_b
+        let qrb1 = sample_run("qb-1", def_b, minicrond.model.STATUS_QUEUED, t0 + 4)
+        assert s.enqueue_run(qrb1, .None, lim, false, t0 + 4)? == ""
+
+        // Queue stats & heads
+        let qs = s.queue_stats()?
+        assert qs.depth == 3
+        assert qs.bytes > 0
+        assert qs.oldest_us == t0
+        assert s.next_queue_expiry()? == .Some(t0 + 10_000_000)
+
+        let heads = s.queue_heads(10)?
+        assert heads.len() == 2
+        assert heads[0].run_id == "q-1"
+        assert heads[1].run_id == "qb-1"
+
+        // Recover must preserve queued runs backed by exec_queue
+        s.recover(t0 + 5)?
+        assert s.run_by_id("q-1")?.status == minicrond.model.STATUS_QUEUED
+
+        // Dequeue q-1 -> pending
+        s.dequeue_run("q-1", 1, "newhash", "boot-2")?
+        let dq = s.run_by_id("q-1")?
+        assert dq.status == minicrond.model.STATUS_PENDING
+        assert dq.boot_id == "boot-2"
+
+        // Dequeue again fails InvalidTransition
+        let dq2 = try s.dequeue_run("q-1", 1, "newhash", "boot-2")
+        assert dq2 is .Err(StoreError { kind: StoreErrorKind.InvalidTransition, .. })
+
+        // Cancel qb-1 -> stopped/queue_cancelled
+        s.cancel_queued("qb-1", t0 + 6)?
+        let cb = s.run_by_id("qb-1")?
+        assert cb.status == minicrond.model.STATUS_STOPPED
+        assert cb.end_reason == "queue_cancelled"
+
+        // Expire q-2
+        let exp = s.expire_queued(t0 + 20_000_000, 10)?
+        assert exp.len() == 1
+        assert exp[0] == "q-2"
+        let q2_after = s.run_by_id("q-2")?
+        assert q2_after.status == minicrond.model.STATUS_SKIPPED
+        assert q2_after.end_reason == "queue_expired"
+
+        // Queue now empty; drop_queued on non-queued run fails InvalidTransition
+        assert s.queue_stats_read()?.depth == 0
+        let drop_bad = try s.drop_queued("q-2", "nope", t0 + 25_000_000)
+        assert drop_bad is .Err(StoreError { kind: StoreErrorKind.InvalidTransition, .. })
+    }
+}
+
+test "store alerts worker exhaustion schedule state retention and metrics" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-store-full")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        // Alert channels
+        s.put_alert_channel(sample_channel("ops"), "admin")?
+        let chs = s.alert_channels()?
+        assert chs.len() == 1
+        assert chs[0].name == "ops"
+        assert chs[0].bot_token == "123456:ABC_def-123"
+
+        // Edit without bot_token retains existing token
+        let ch_edit = sample_channel("ops", "")
+        ch_edit.batch_window = 30
+        s.put_alert_channel(ch_edit, "admin")?
+        let chs2 = s.alert_channels()?
+        assert chs2[0].bot_token == "123456:ABC_def-123"
+        assert chs2[0].batch_window == 30
+
+        // Unknown alert reference rejected
+        let bad_def = sample_job("job-bad-alert")
+        bad_def.alerts = ["nonexistent"]
+        let bad_ref = try s.put_definition(bad_def, 0, true, "admin")
+        assert bad_ref is .Err(StoreError { kind: StoreErrorKind.UnknownAlertChannel, .. })
+
+        // Valid alert reference
+        let def_alert = sample_job("job-alert")
+        def_alert.alerts = ["ops"]
+        let def_alert = s.put_definition(def_alert, 0, true, "admin")?
+
+        // Delete referenced channel without remove_refs -> AlertChannelReferenced
+        let del_ref = try s.delete_alert_channel("ops", false, "admin")
+        assert del_ref is .Err(StoreError { kind: StoreErrorKind.AlertChannelReferenced, .. })
+
+        // Delete with remove_refs removes ref from definition and increments rev
+        s.delete_alert_channel("ops", true, "admin")?
+        assert s.alert_channels()?.is_empty()
+        let (def_after, _) = s.definition("job-alert")?
+        assert def_after.alerts.is_empty()
+        assert def_after.revision == 2
+
+        // Alert deliveries & RecordAlertsForStoredRuns & interrupt_alerts
+        let r_stored = sample_run("arun-1", def_after, minicrond.model.STATUS_FAILED, 10_000_000)
+        r_stored.ended_us = .Some(10_500_000)
+        s.create_run_synced(r_stored)?
+
+        let missing = s.record_alerts_for_stored_runs([
+            AlertUpdate { run_id: "arun-1", channel: "ops", status: "sending", attempts: 1, last_error: "", at_us: 10_600_000 },
+            AlertUpdate { run_id: "arun-missing", channel: "ops", status: "queued", attempts: 0, last_error: "", at_us: 10_600_000 },
+        ])?
+        assert missing.len() == 1
+        assert missing[0].run_id == "arun-missing"
+
+        // Older timestamp does not overwrite newer observation
+        s.record_alerts([
+            AlertUpdate { run_id: "arun-1", channel: "ops", status: "queued", attempts: 0, last_error: "old", at_us: 10_500_000 },
+        ])?
+        let dels = s.run_alerts("arun-1")?
+        assert dels.len() == 1
+        assert dels[0].status == "sending"
+
+        // Interrupt alerts transitions queued/sending -> interrupted
+        s.interrupt_alerts(11_000_000)?
+        let dels2 = s.run_alerts("arun-1")?
+        assert dels2[0].status == "interrupted"
+        let am = s.alert_metrics()?
+        assert am.get_view("interrupted") == .Some(1)
+
+        // Worker exhaustion
+        let w = s.put_definition(sample_worker("worker-1"), 0, true, "admin")?
+        let ex = minicrond.model.WorkerExhaustion {
+            reason: "max_restarts",
+            last_run_id: "wrun-1",
+            attempts: 5,
+            revision: w.revision,
+            at_us: 20_000_000,
+        }
+        s.save_worker_exhaustion(w, ex)?
+        let ex_map = s.worker_exhaustions()?
+        assert ex_map.len() == 1
+        assert ex_map.get_view("worker-1") == .Some(ex)
+
+        // Stale revision rejected
+        let w_stale = w.clone()
+        w_stale.revision = 99
+        let stale_ex = try s.save_worker_exhaustion(w_stale, ex)
+        assert stale_ex is .Err(StoreError { kind: StoreErrorKind.RevisionConflict, .. })
+
+        s.clear_worker_exhaustion("worker-1")?
+        assert s.worker_exhaustions()?.is_empty()
+
+        // Schedule state
+        s.set_schedule_state(def_after.id, "shash-1", 1000, .Some(2000), .Some(3000))?
+        let st = s.schedule_state(def_after.id)?
+        assert st.anchor_us == 1000
+        assert st.last_fire_us == .Some(2000)
+        assert st.next_fire_us == .Some(3000)
+        assert st.schedule_hash == "shash-1"
+        let nexts = s.schedule_next_batch()?
+        assert nexts.get_view(def_after.id) == .Some(3000)
+
+        let sr = sample_run("sched-1", def_after, minicrond.model.STATUS_SUCCEEDED, 4000)
+        sr.trigger = minicrond.model.TRIGGER_SCHEDULE
+        sr.scheduled_for_us = .Some(3500)
+        sr.ended_us = .Some(4500)
+        s.create_run_synced(sr)?
+        assert s.last_scheduled_fire(def_after.id)? == .Some(3500)
+
+        // Retention & pruning
+        let def_ret = s.put_definition(sample_job("job-ret"), 0, true, "admin")?
+        let base_us: i64 = 500_000_000_000
+        for i in 1i64..=5i64 {
+            let rr = sample_run("ret-$i", def_ret, minicrond.model.STATUS_SUCCEEDED, base_us + i * 1_000_000)
+            rr.ended_us = .Some(base_us + i * 1_000_000 + 100_000)
+            s.create_run_synced(rr)?
+        }
+        // keep = 2 -> candidates are ret-3, ret-2, ret-1 (newest-first)
+        let c1 = s.retention_candidates(def_ret.id, 2, .None, .None, 2, base_us + 10_000_000)?
+        assert c1.len() == 2
+        assert c1[0].id == "ret-3"
+        assert c1[1].id == "ret-2"
+
+        let c2 = s.retention_candidates(def_ret.id, 2, .None, .Some(c1[1].clone()), 2, base_us + 10_000_000)?
+        assert c2.len() == 1
+        assert c2[0].id == "ret-1"
+
+        s.delete_runs(["ret-1", "ret-2"], base_us + 10_000_000)?
+        let r1_gone = try s.run_by_id("ret-1")
+        assert r1_gone is .Err(StoreError { kind: StoreErrorKind.NotFound, .. })
+
+        s.prune_metadata(2, base_us + 10_000_000)?
+
+        // Metrics aggregation (difference-array buckets + p50/p95)
+        let def_m = s.put_definition(sample_job("job-m"), 0, true, "admin")?
+        let win_start: i64 = 1_000_000_000_000
+        let win_end: i64 = win_start + 40_000_000 // 40s window, 4 buckets of 10s
+        let durs: Vec<i64> = [100_000, 200_000, 300_000, 1_000_000] // 100ms, 200ms, 300ms, 1000ms
+        for i in 0u64..4u64 {
+            let offset = (i.to_i64()) * 10_000_000 + 1_000_000
+            let mr = sample_run("mrun-$i", def_m, minicrond.model.STATUS_PENDING, win_start + offset)
+            s.create_run_synced(mr)?
+            s.start_run("mrun-$i", 100 + i.to_i64(), 100 + i.to_i64(), "st-$i", win_start + offset + 100_000)?
+            let status = if i == 3 { minicrond.model.STATUS_FAILED } else { minicrond.model.STATUS_SUCCEEDED }
+            s.finish_run("mrun-$i", status, "done", .Some(0), "", win_start + offset + 100_000 + durs[i], 0, false, .None, true)?
+        }
+        // Add an active running run spanning buckets 2..4
+        let mactive = sample_run("mrun-active", def_m, minicrond.model.STATUS_PENDING, win_start + 20_000_000)
+        s.create_run_synced(mactive)?
+        s.start_run("mrun-active", 999, 999, "st-a", win_start + 21_000_000)?
+
+        let metrics = s.run_metrics(win_start, win_end, 4)?
+        assert metrics.total == 5
+        assert metrics.succeeded == 3
+        assert metrics.failed == 1
+        assert metrics.active == 1
+        assert metrics.duration_p50_ms == .Some(300)
+        assert metrics.duration_p95_ms == .Some(1000)
+        assert metrics.buckets.len() == 4
+        assert metrics.buckets[0].success == 1
+        assert metrics.buckets[3].failure == 1
+        assert metrics.buckets[2].active == 1
+        assert metrics.buckets[3].active == 1
+        assert !metrics.jobs.is_empty()
+        assert metrics.jobs[0].name == "job-m"
+        assert metrics.jobs[0].duration_p50_ms == .Some(300)
+        assert metrics.jobs[0].duration_p95_ms == .Some(1000)
+    }
+}
+
+test "store edge cases disable drops queue retention age idempotency and close flush" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-store-edge")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        {
+            let s = Store.open(dir, "full", false)?
+            let body = try {
+                let d = s.put_definition(sample_job("job-qdrop"), 0, true, "admin")?
+                let lim = QueueLimits {
+                    max_items: 2,
+                    max_per_job: 2,
+                    max_bytes: 512,
+                    max_age_us: 60_000_000,
+                }
+                let t0: i64 = 200_000_000_000
+                let q1 = sample_run("qd-1", d, minicrond.model.STATUS_QUEUED, t0)
+                assert s.enqueue_run(q1, .None, lim, false, t0)? == ""
+
+                // Disabling definition drops queued runs with definition_disabled
+                s.set_enabled("job-qdrop", false)?
+                let q1_after = s.run_by_id("qd-1")?
+                assert q1_after.status == minicrond.model.STATUS_SKIPPED
+                assert q1_after.end_reason == "definition_disabled"
+                assert s.queue_stats()?.depth == 0
+
+                // Re-enable, enqueue, then delete drops with definition_removed
+                s.set_enabled("job-qdrop", true)?
+                let q2 = sample_run("qd-2", d, minicrond.model.STATUS_QUEUED, t0 + 10)
+                assert s.enqueue_run(q2, .None, lim, false, t0 + 10)? == ""
+                s.delete_definition("job-qdrop", "admin")?
+                let q2_after = s.run_by_id("qd-2")?
+                assert q2_after.status == minicrond.model.STATUS_SKIPPED
+                assert q2_after.end_reason == "definition_removed"
+
+                // save_idempotency conflict while active, succeeds after 24h expiry
+                let d2 = s.put_definition(sample_job("job-ret-age"), 0, true, "admin")?
+                let r_old = sample_run("age-1", d2, minicrond.model.STATUS_SUCCEEDED, t0)
+                r_old.ended_us = .Some(t0 + 100)
+                s.create_run(r_old)?
+                let r_mid = sample_run("age-2", d2, minicrond.model.STATUS_SUCCEEDED, t0 + 1000)
+                r_mid.ended_us = .Some(t0 + 1100)
+                s.create_run(r_mid)?
+                let r_new = sample_run("age-3", d2, minicrond.model.STATUS_SUCCEEDED, t0 + 2000)
+                r_new.ended_us = .Some(t0 + 2100)
+                s.create_run(r_new)?
+
+                // Protect age-1 with active idempotency key
+                s.save_idempotency("u1", "trigger", "k-age", "h1", "age-1", t0 + 5000)?
+                let idem_dup = try s.save_idempotency("u1", "trigger", "k-age", "h2", "age-2", t0 + 5001)
+                assert idem_dup is .Err(StoreError { kind: StoreErrorKind.IdempotencyKeyExists, .. })
+
+                // Age retention older_than t0+5000: age-3 survives (newest), age-1 skipped (active idem), only age-2 returned
+                let cands = s.retention_candidates(d2.id, 0, .Some(t0 + 5000), .None, 10, t0 + 6000)?
+                assert cands.len() == 1
+                assert cands[0].id == "age-2"
+
+                // delete_runs must NOT delete idempotency-protected age-1 or active runs
+                let r_run = sample_run("age-active", d2, minicrond.model.STATUS_RUNNING, t0 + 3000)
+                s.create_run(r_run)?
+                s.delete_runs(["age-1", "age-2", "age-active"], t0 + 6000)?
+                assert s.run_by_id("age-1")?.id == "age-1"
+                assert s.run_by_id("age-active")?.id == "age-active"
+                assert (try s.run_by_id("age-2")) is .Err(StoreError { kind: StoreErrorKind.NotFound, .. })
+
+                // Config-owned alert ref blocks delete_alert_channel even with remove_refs=true
+                s.put_alert_channel(sample_channel("cfg-ch"), "admin")?
+                let cfg_d = sample_job("cfg-alerted")
+                cfg_d.alerts = ["cfg-ch"]
+                s.sync_config_definitions([cfg_d])?
+                let del_cfg_ch = try s.delete_alert_channel("cfg-ch", true, "admin")
+                assert del_cfg_ch is .Err(StoreError { kind: StoreErrorKind.ReadOnly, .. })
+
+                // Deferred history is dirty before close
+                assert s.is_history_dirty()
+            }
+            let close_res = try s.close(999_999)
+            body?
+            close_res?
+        }
+
+        // Verify close() flushed history_synced_us to meta
+        let s_verify = Store.open(dir, "full", false)?
+        defer s_verify.release()
+        assert s_verify.meta_get("history_synced_us")? == .Some("999999")
+    }
+}
+
+test "store read-only fallback on chmod 0500 directory" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-store-ro")?
+        let dir = tmp.path()
+        let db_path = std.path.join(dir, "minicrond.db")
+        defer {
+            let _ = try minicrond.posix.chmod_path(dir, 0o700u32)
+            let _ = try minicrond.posix.chmod_path(db_path, 0o600u32)
+            let _ = try std.r#test.TempDir.close(move tmp)
+        }
+
+        // Create and seed DB
+        {
+            let s = Store.open(dir, "full", true)?
+            let seed_res = try s.put_definition(sample_job("ro-job"), 0, true, "admin")
+            let close_res = try s.close(1000)
+            let _ = seed_res?
+            close_res?
+        }
+
+        // Make db file and directory read-only
+        minicrond.posix.chmod_path(db_path, 0o400u32)?
+        minicrond.posix.chmod_path(dir, 0o500u32)?
+
+        let ro = Store.open(dir, "full", false)?
+        defer ro.release()
+        assert ro.is_read_only()
+        let defs = ro.read_definitions()?
+        assert defs.len() == 1
+        assert defs[0].name == "ro-job"
+
+        // Writes fail cleanly with Db error
+        let write_res = try ro.meta_set("x", "y")
+        assert write_res is .Err(_)
+    }
+}

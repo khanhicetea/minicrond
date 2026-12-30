@@ -1,0 +1,361 @@
+namespace minicrond.sqlite
+
+@derive(Show, Eq)
+pub struct DbError {
+    pub message: str
+    pub is_constraint: bool = false
+    pub is_unsupported_schema: bool = false
+    pub is_not_found: bool = false
+}
+
+pub fn not_found_err(msg: str) -> DbError {
+    DbError { message: msg.clone(), is_not_found: true }
+}
+
+pub fn val_null() -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Null
+}
+
+pub fn val_int(v: i64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(v)
+}
+
+pub fn val_real(v: f64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Real(v)
+}
+
+pub fn val_bool(v: bool) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(if v { 1 } else { 0 })
+}
+
+pub fn val_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+pub fn val_opt_text(s: str) -> bsqlite.OwnedVal {
+    if s.is_empty() {
+        bsqlite.OwnedVal.Null
+    } else {
+        bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+    }
+}
+
+pub fn val_opt_i64(v: Option<i64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(x) => bsqlite.OwnedVal.Int(x),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+pub fn val_blob(data: [u8]) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.blob(data)
+}
+
+pub fn cell_is_null(rs: bsqlite.RowSet, row: u64, col: u64) -> bool {
+    match rs.cell(row, col) {
+        .Some(v) => v.is_null(),
+        .None => true,
+    }
+}
+
+pub fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { DbError } {
+    let .Some(v) = rs.cell(row, col) else {
+        fail DbError { message: "missing column $col at row $row" }
+    }
+    match v {
+        bsqlite.OwnedVal.Int(n) => n,
+        _ => fail DbError { message: "expected integer at row $row col $col" },
+    }
+}
+
+pub fn cell_opt_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> fails { DbError } {
+    let .Some(v) = rs.cell(row, col) else {
+        fail DbError { message: "missing column $col at row $row" }
+    }
+    match v {
+        bsqlite.OwnedVal.Null => .None,
+        bsqlite.OwnedVal.Int(n) => .Some(n),
+        _ => fail DbError { message: "expected nullable integer at row $row col $col" },
+    }
+}
+
+pub fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 fails { DbError } {
+    let .Some(v) = rs.cell(row, col) else {
+        fail DbError { message: "missing column $col at row $row" }
+    }
+    match v {
+        bsqlite.OwnedVal.Real(x) => x,
+        bsqlite.OwnedVal.Int(n) => n.to_f64(),
+        _ => fail DbError { message: "expected real at row $row col $col" },
+    }
+}
+
+pub fn cell_bool(rs: bsqlite.RowSet, row: u64, col: u64) -> bool fails { DbError } {
+    let .Some(v) = rs.cell(row, col) else {
+        fail DbError { message: "missing column $col at row $row" }
+    }
+    match v {
+        bsqlite.OwnedVal.Int(n) => n != 0,
+        _ => fail DbError { message: "expected bool integer at row $row col $col" },
+    }
+}
+
+pub fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str fails { DbError } {
+    let .Some(v) = rs.cell(row, col) else {
+        fail DbError { message: "missing column $col at row $row" }
+    }
+    match v {
+        bsqlite.OwnedVal.Text(b) => {
+            std.bytes.to_str(b.view_of()) catch {
+                std.Malformed { .. } => fail DbError { message: "invalid utf-8 text at row $row col $col" },
+            }
+        },
+        _ => fail DbError { message: "expected text at row $row col $col" },
+    }
+}
+
+pub fn cell_opt_str(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> fails { DbError } {
+    let .Some(v) = rs.cell(row, col) else {
+        fail DbError { message: "missing column $col at row $row" }
+    }
+    match v {
+        bsqlite.OwnedVal.Null => .None,
+        bsqlite.OwnedVal.Text(b) => {
+            let s = std.bytes.to_str(b.view_of()) catch {
+                std.Malformed { .. } => fail DbError { message: "invalid utf-8 text at row $row col $col" },
+            }
+            .Some(s)
+        },
+        _ => fail DbError { message: "expected nullable text at row $row col $col" },
+    }
+}
+
+pub fn cell_str_or_empty(rs: bsqlite.RowSet, row: u64, col: u64) -> str fails { DbError } {
+    match cell_opt_str(rs, row, col)? {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+pub fn cell_blob(rs: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> fails { DbError } {
+    let .Some(v) = rs.cell(row, col) else {
+        fail DbError { message: "missing column $col at row $row" }
+    }
+    match v {
+        bsqlite.OwnedVal.Blob(b) => b.clone(),
+        bsqlite.OwnedVal.Text(b) => b.clone(),
+        _ => fail DbError { message: "expected blob at row $row col $col" },
+    }
+}
+
+pub fn is_constraint_text(msg: str) -> bool {
+    let upper = minicrond.posix.to_ascii_upper(msg)
+    upper.contains("UNIQUE") || upper.contains("CONSTRAINT") || upper.contains("FOREIGN KEY") || upper.contains("CHECK")
+}
+
+pub fn is_constraint_error(e: bsqlite.Error, db: bsqlite.Database) -> bool {
+    if e is bsqlite.Error.Constraint {
+        return true
+    }
+    if db.last_constraint_kind().is_some() {
+        return true
+    }
+    is_constraint_text(bsqlite.error_text(e))
+}
+
+pub fn db_err(op: str, e: bsqlite.Error) -> DbError {
+    let txt = bsqlite.error_text(e)
+    let is_c = (e is bsqlite.Error.Constraint) || is_constraint_text(txt)
+    DbError {
+        message: "$op: $txt",
+        is_constraint: is_c,
+    }
+}
+
+pub fn db_err_with(op: str, e: bsqlite.Error, db: bsqlite.Database) -> DbError {
+    let txt = bsqlite.error_text(e)
+    let is_c = is_constraint_error(e, db)
+    DbError {
+        message: "$op: $txt",
+        is_constraint: is_c,
+    }
+}
+
+pub fn normalize_sync_mode(mode: str) -> str {
+    if mode == "normal" || mode == "NORMAL" {
+        "NORMAL"
+    } else {
+        "FULL"
+    }
+}
+
+pub fn sync_is_full(mode: str) -> bool {
+    normalize_sync_mode(mode) == "FULL"
+}
+
+pub fn configure_writer(mut db: bsqlite.Database, sync_mode: str) needs { std.sys.Fs } fails { DbError } {
+    let sm = normalize_sync_mode(sync_mode)
+    let _ = db.exec("PRAGMA synchronous=$sm") catch {
+        e => fail db_err_with("pragma synchronous", e, db),
+    }
+    let _ = db.exec("PRAGMA foreign_keys=ON") catch {
+        e => fail db_err_with("pragma foreign_keys", e, db),
+    }
+    let _ = db.exec("PRAGMA busy_timeout=5000") catch {
+        e => fail db_err_with("pragma busy_timeout", e, db),
+    }
+    db.set_busy_timeout(std.time.millis(5000))
+    // bsqlite does not currently support PRAGMA journal_size_limit; skip safely.
+    let _ = try db.exec("PRAGMA journal_size_limit=67108864")
+}
+
+pub fn configure_reader(mut db: bsqlite.Database) needs { std.sys.Fs } fails { DbError } {
+    let _ = db.exec("PRAGMA foreign_keys=ON") catch {
+        e => fail db_err_with("pragma foreign_keys", e, db),
+    }
+    let _ = db.exec("PRAGMA busy_timeout=5000") catch {
+        e => fail db_err_with("pragma busy_timeout", e, db),
+    }
+    db.set_busy_timeout(std.time.millis(5000))
+    let _ = try db.exec("PRAGMA query_only=1")
+}
+
+pub fn open_writer(path: str, sync_mode: str) -> bsqlite.Database needs { std.sys.Fs } fails { DbError } {
+    let db = bsqlite.Database.open_rw(path) catch {
+        e => fail db_err("open sqlite writer", e),
+    }
+    let ok = try configure_writer(mut db, sync_mode)
+    match ok {
+        .Ok(_) => db,
+        .Err(err) => {
+            db.close()
+            fail err
+        },
+    }
+}
+
+pub fn open_reader(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { DbError } {
+    let db = bsqlite.Database.open(path) catch {
+        e => fail db_err("open sqlite reader", e),
+    }
+    let ok = try configure_reader(mut db)
+    match ok {
+        .Ok(_) => db,
+        .Err(err) => {
+            db.close()
+            fail err
+        },
+    }
+}
+
+pub fn open_immutable(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { DbError } {
+    let direct = try open_reader(path)
+    match move direct {
+        .Ok(db) => db,
+        .Err(_) => {
+            let image = std.sys.Fs.read(path) catch {
+                e => fail DbError { message: "read immutable sqlite image: ${e.path}" },
+            }
+            let db = bsqlite.Database.open_memory(image, bsqlite.Access.Reader) catch {
+                e => fail db_err("open immutable sqlite image", e),
+            }
+            let ok = try configure_reader(mut db)
+            match ok {
+                .Ok(_) => db,
+                .Err(err) => {
+                    db.close()
+                    fail err
+                },
+            }
+        },
+    }
+}
+
+pub fn schema_id(mut db: bsqlite.Database) -> (i64, i64) needs { std.sys.Fs } fails { DbError } {
+    let r1 = db.query("PRAGMA application_id") catch {
+        e => fail db_err_with("pragma application_id", e, db),
+    }
+    let app_id = if r1.len() > 0 { cell_i64(r1, 0, 0)? } else { 0 }
+    let r2 = db.query("PRAGMA user_version") catch {
+        e => fail db_err_with("pragma user_version", e, db),
+    }
+    let version = if r2.len() > 0 { cell_i64(r2, 0, 0)? } else { 0 }
+    (app_id, version)
+}
+
+pub fn check_schema(name: str, want_app: i64, want_version: i64, got_app: i64, got_version: i64) fails { DbError } {
+    if got_app != want_app {
+        fail DbError {
+            message: "unsupported database schema: the $name database was not created by minicrond 0.6 or later (application_id $got_app, schema $got_version); pre-0.6 development databases cannot be upgraded, remove the data directory",
+            is_unsupported_schema: true,
+        }
+    }
+    if got_version > want_version {
+        fail DbError {
+            message: "unsupported database schema: $name database schema $got_version is newer than supported schema $want_version",
+            is_unsupported_schema: true,
+        }
+    }
+    if got_version != want_version {
+        fail DbError {
+            message: "unsupported database schema: $name database schema $got_version is not supported (want $want_version)",
+            is_unsupported_schema: true,
+        }
+    }
+}
+
+pub fn ensure_schema(
+    mut db: bsqlite.Database,
+    name: str,
+    app_id: i64,
+    version: i64,
+    ddl_stmts: [str],
+) needs { std.sys.Fs } fails { DbError } {
+    let (got_app, got_version) = schema_id(mut db)?
+    if got_app == 0 && got_version == 0 {
+        let rs = db.query("SELECT count(*) FROM sqlite_schema") catch {
+            e => fail db_err_with("inspect sqlite_schema", e, db),
+        }
+        let objects = if rs.len() > 0 { cell_i64(rs, 0, 0)? } else { 0 }
+        if objects == 0 {
+            let _ = db.exec("BEGIN IMMEDIATE") catch {
+                e => fail db_err_with("begin schema tx", e, db),
+            }
+            let committed = false
+            defer {
+                if !committed && db.is_in_transaction() {
+                    let _ = try db.exec("ROLLBACK")
+                }
+            }
+            for stmt in ddl_stmts {
+                let _ = db.exec(stmt) catch {
+                    e => fail db_err_with("create $name schema", e, db),
+                }
+            }
+            let _ = db.exec("PRAGMA application_id=$app_id") catch {
+                e => fail db_err_with("set $name application_id", e, db),
+            }
+            let _ = db.exec("PRAGMA user_version=$version") catch {
+                e => fail db_err_with("set $name user_version", e, db),
+            }
+            let _ = db.exec("COMMIT") catch {
+                e => fail db_err_with("commit $name schema", e, db),
+            }
+            committed = true
+            return
+        }
+    }
+    check_schema(name, app_id, version, got_app, got_version)?
+}
+
+pub fn make_private_file(path: str) needs { minicrond.posix.Raw } {
+    let info = minicrond.posix.lstat_path(path) catch {
+        _ => return,
+    }
+    let perm = info.mode & 0o777u32
+    if (perm & 0o077u32) == 0u32 {
+        return
+    }
+    let target = perm & 0o700u32
+    let _ = try minicrond.posix.chmod_path(path, target)
+}

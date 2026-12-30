@@ -1,0 +1,2169 @@
+namespace minicrond.cli
+
+pub const VERSION: str = "0.7.1-blood"
+pub const COMMIT: str = "blood"
+
+pub const DEFAULT_CONFIG_PATH: str = "minicrond.toml"
+pub const SERVICE_UNIT_HEADER: str = "# managed by minicrond service install"
+pub const SYSTEM_UNIT_NAME: str = "minicrond"
+pub const SYSTEM_CONFIG_PATH: str = "/etc/minicrond/config.toml"
+pub const SYSTEM_DATA_DIR: str = "/var/lib/minicrond"
+pub const SYSTEM_UNIT_DIR: str = "/etc/systemd/system"
+pub const DEFAULT_API_PORT: i64 = 7423
+
+pub const FOLLOW_POLL_INTERVAL_MS: i32 = 2000
+pub const DEFAULT_CLIENT_TIMEOUT_MS: i32 = 300000
+pub const HEALTHCHECK_TIMEOUT_MS: i32 = 3000
+pub const MIN_BUSY_RETRY_SECS: i64 = 1
+pub const MAX_BUSY_RETRY_SECS: i64 = 10
+pub const MAX_BUSY_ATTEMPTS: i64 = 5
+
+priv const MAX_ERROR_BODY_BYTES: u64 = 65536
+priv const MAX_SERVICE_CONFIG_READ: u64 = 1048576
+priv const LEFTOVER_GRACE_US: i64 = 2000000
+priv const ESRCH: i32 = 3
+
+@derive(Eq, Show)
+pub struct CliError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub enum DispatchResult {
+    RunDaemon { config_path: str, data_dir: str }
+    Exit(u8)
+}
+
+@derive(Eq, Show)
+pub struct DaemonFlags {
+    pub config_path: str
+    pub data_dir: str
+}
+
+@derive(Eq, Show)
+pub struct RunFlags {
+    pub name: str
+    pub wait: bool
+}
+
+@derive(Eq, Show)
+pub struct LogsFlags {
+    pub run_id: str
+    pub follow: bool
+}
+
+@derive(Eq, Show)
+pub struct RunsFlags {
+    pub name: str
+    pub limit: i64
+}
+
+@derive(Eq)
+pub struct CronEntry {
+    pub line: u64
+    pub text: str
+    pub job: minicrond.model.Definition
+}
+
+@derive(Eq)
+pub struct ServicePlan {
+    pub unit_name: str
+    pub config_path: str
+    pub data_dir: str
+    pub port: i64
+    pub run_as_user: str = ""
+    pub run_as_uid: u32 = 0
+    pub run_as_gid: u32 = 0
+    pub run_as_home: str = ""
+}
+
+priv enum RequestFailure {
+    Error { message: str }
+    Busy { message: str, retry_after_secs: i64 }
+}
+
+// ---------------------------------------------------------------------------
+// Environment helpers
+// ---------------------------------------------------------------------------
+
+priv fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) if !v.is_empty() => v,
+        _ => fallback.clone(),
+    }
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    if end > 0 && s.byte(end - 1) == '/' {
+        let v: view str = s[0..(end - 1)]
+        return v.to_owned()
+    }
+    s.clone()
+}
+
+pub fn default_config_path() -> str needs { std.sys.Env } {
+    env_or("MINICROND_CONFIG", DEFAULT_CONFIG_PATH)
+}
+
+pub fn default_data_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("MINICROND_DATA") {
+        .Some(v) if !v.is_empty() => return v,
+        _ => {},
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) if home.starts_with("/") => {
+            std.path.join(home, ".local/share/minicrond")
+        },
+        _ => SYSTEM_DATA_DIR,
+    }
+}
+
+pub fn env_base_path() -> str needs { std.sys.Env } {
+    env_or("MINICROND_BASE_PATH", "")
+}
+
+pub fn env_url() -> str needs { std.sys.Env } {
+    let raw = env_or("MINICROND_URL", "")
+    if raw.is_empty() {
+        return ""
+    }
+    trim_trailing_slash(raw)
+}
+
+pub fn env_token() -> str needs { std.sys.Env } {
+    env_or("MINICROND_TOKEN", "")
+}
+
+// ---------------------------------------------------------------------------
+// Output helpers
+// ---------------------------------------------------------------------------
+
+priv fn write_stdout_str(s: str) needs { std.sys.Stdio } fails { CliError } {
+    let b = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(b.view_of()) catch {
+        std.sys.IoError { kind, .. } => fail CliError { message: "write command output: ${kind.message()}" }
+    }
+}
+
+priv fn write_stdout_bytes(data: [u8]) needs { std.sys.Stdio } fails { CliError } {
+    std.sys.Stdio.write_out(data) catch {
+        std.sys.IoError { kind, .. } => fail CliError { message: "write command output: ${kind.message()}" }
+    }
+}
+
+priv fn write_pretty_json(raw: str) needs { std.sys.Stdio } fails { CliError } {
+    let formatted = std.json.format_pretty(raw) catch {
+        std.json.Bad { .. } => fail CliError { message: "decode response: invalid JSON" }
+    }
+    let out = std.bytes.Bytes.with_capacity(formatted.len() + 1)
+    out.push_str(formatted)
+    out.push_byte('\n')
+    write_stdout_bytes(out.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// PID 1 Container Init Mode
+// ---------------------------------------------------------------------------
+
+pub fn want_pid1_init(pid: i32, init_child: str, init_env: str, args: [str]) -> bool {
+    if pid != 1 || !init_child.is_empty() || init_env == "0" {
+        return false
+    }
+    args.len == 0 || args[0] == "daemon"
+}
+
+pub fn maybe_run_pid1(args: [str]) -> Option<u8> needs { std.sys.Env, std.sys.Process, std.sys.Stdio, minicrond.posix.Raw } {
+    let pid = minicrond.posix.Raw.getpid()
+    let init_child = env_or("MINICROND_INIT_CHILD", "")
+    let init_env = env_or("MINICROND_INIT", "")
+    if !want_pid1_init(pid, init_child, init_env, args) {
+        return .None
+    }
+    .Some(run_pid1_init(args))
+}
+
+priv fn is_forwarded_signal(sig: i32) -> bool {
+    sig == minicrond.posix.SIGTERM ||
+        sig == minicrond.posix.SIGINT ||
+        sig == minicrond.posix.SIGHUP ||
+        sig == minicrond.posix.SIGQUIT ||
+        sig == minicrond.posix.SIGUSR1 ||
+        sig == minicrond.posix.SIGUSR2
+}
+
+priv fn build_pid1_child_env() -> Vec<str> needs { std.sys.Env } {
+    let raw_entries = std.sys.Env.vars_bytes()
+    let env: Vec<str> = Vec.with_capacity(raw_entries.len() + 1)
+    for entry in raw_entries {
+        let k_res = try entry.key.to_str()
+        let v_res = try entry.value.to_str()
+        match (k_res, v_res) {
+            (.Ok(k), .Ok(v)) if !k.is_empty() => {
+                env.push("$k=$v")
+            },
+            _ => {},
+        }
+    }
+    env.push("MINICROND_INIT_CHILD=1")
+    env
+}
+
+priv fn reap_all_pid1(daemon_pid: i32) -> (u8, bool) needs { std.sys.Stdio, minicrond.posix.Raw } {
+    let code: u8 = 0u8
+    let daemon_exited = false
+    loop {
+        let exit_code: i32 = -1
+        let term_sig: i32 = 0
+        let pid = minicrond.posix.Raw.pid1_reap_any(mut exit_code, mut term_sig)
+        if pid <= 0 {
+            return (code, daemon_exited)
+        }
+        if pid != daemon_pid {
+            continue
+        }
+        daemon_exited = true
+        if term_sig > 0 {
+            let raw_code = 128 + term_sig
+            code = if raw_code > 255 { 255u8 } else { raw_code.to_u8() }
+            let sig_name = minicrond.posix.signal_name(term_sig)
+            std.sys.Stdio.eprintln("minicrond: daemon terminated by $sig_name")
+        } else if exit_code >= 0 && exit_code <= 255 {
+            code = exit_code.to_u8()
+        } else {
+            code = 1u8
+        }
+    }
+}
+
+priv fn drain_sig_pipe(sig_r: i32) -> Vec<i32> needs { minicrond.posix.Raw } {
+    let sigs: Vec<i32> = []
+    let buf = Vec.filled(64u64, 0u8)
+    loop {
+        let n = minicrond.posix.Raw.fd_read(sig_r, mut buf.items.slice_mut(0u64, 64u64))
+        if n <= 0 {
+            break
+        }
+        for i in 0u64..n.to_u64() {
+            sigs.push(buf[i].to_i32())
+        }
+    }
+    sigs
+}
+
+priv fn stop_leftovers_pid1(sig_r: i32) needs { std.sys.Stdio, minicrond.posix.Raw } {
+    let rc = minicrond.posix.Raw.kill(-1, minicrond.posix.SIGTERM)
+    if rc == -ESRCH {
+        return
+    }
+    let deadline = minicrond.posix.Raw.now_mono_us() + LEFTOVER_GRACE_US
+    loop {
+        let _ = reap_all_pid1(-1)
+        if minicrond.posix.Raw.kill(-1, 0) == -ESRCH {
+            return
+        }
+        let now = minicrond.posix.Raw.now_mono_us()
+        if now >= deadline {
+            return
+        }
+        let rem_ms = ((deadline - now) / 1000).to_i32()
+        let wait_ms = if rem_ms < 1 { 1 } else if rem_ms > 200 { 200 } else { rem_ms }
+        let _ = minicrond.posix.Raw.poll_readable(sig_r, wait_ms)
+        let _ = drain_sig_pipe(sig_r)
+    }
+}
+
+priv fn run_pid1_init(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, minicrond.posix.Raw } {
+    let sig_r: i32 = -1
+    let sig_w: i32 = -1
+    let rc = minicrond.posix.Raw.install_signal_pipe(mut sig_r, mut sig_w, 1)
+    if rc < 0 {
+        std.sys.Stdio.eprintln("pid 1: installing signal pipe failed (errno ${-rc})")
+        return 1u8
+    }
+    defer {
+        minicrond.posix.Raw.uninstall_signal_pipe(sig_r, sig_w)
+    }
+
+    let exe = (try std.sys.Process.self_path()).ok() ?? "/proc/self/exe"
+    let arg_vec: Vec<str> = Vec.with_capacity(args.len)
+    for a in args {
+        arg_vec.push(a.clone())
+    }
+    let child_env = build_pid1_child_env()
+    let cmd = std.sys.Command {
+        program: exe,
+        args: arg_vec,
+        cwd: "",
+        env: .Some(child_env),
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let spawned = try std.sys.spawn_io(cmd, opts)
+    let daemon_pid: i32 = match move spawned {
+        .Ok(child) => {
+            match move std.sys.IoChild.detach(move child) {
+                .Ok(pid_u32) => pid_u32.to_i32(),
+                .Err(det_err) => {
+                    let std.sys.IoDetachError { child: ch, .. } = move det_err
+                    std.sys.IoChild.abort(move ch)
+                    std.sys.Stdio.eprintln("pid 1: detaching daemon child failed")
+                    return 1u8
+                },
+            }
+        },
+        .Err(io_err) => {
+            std.sys.Stdio.eprintln("pid 1: starting the daemon failed: ${io_err.kind.message()}")
+            return 1u8
+        },
+    }
+    if daemon_pid <= 0 {
+        std.sys.Stdio.eprintln("pid 1: starting the daemon failed: invalid pid")
+        return 1u8
+    }
+
+    loop {
+        let _ = minicrond.posix.Raw.poll_readable(sig_r, 1000)
+        let sigs = drain_sig_pipe(sig_r)
+        let saw_chld = false
+        for sig in sigs {
+            if sig == minicrond.posix.SIGCHLD {
+                saw_chld = true
+            } else if is_forwarded_signal(sig) {
+                let krc = minicrond.posix.Raw.kill(daemon_pid, sig)
+                if krc < 0 && krc != -ESRCH {
+                    let sname = minicrond.posix.signal_name(sig)
+                    std.sys.Stdio.eprintln("pid 1: forwarding signal $sname failed (errno ${-krc})")
+                }
+            }
+        }
+        if saw_chld || sigs.is_empty() {
+            let (code, exited) = reap_all_pid1(daemon_pid)
+            if exited {
+                stop_leftovers_pid1(sig_r)
+                return code
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level dispatch
+// ---------------------------------------------------------------------------
+
+pub fn usage_text() -> str {
+    "minicrond: trustworthy local job scheduler\ncommands: daemon init validate list run start stop restart runs logs delete reload import crontab export status healthcheck token service version\nservice: install/uninstall systemd units (root daemon or per-user daemons; run as root)\n"
+}
+
+pub fn dispatch(args: [str]) -> DispatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, minicrond.posix.Raw } {
+    let res = try dispatch_inner(args)
+    match res {
+        .Ok(dr) => dr,
+        .Err(CliError { message }) => {
+            if !message.is_empty() {
+                std.sys.Stdio.eprintln("error: $message")
+            }
+            DispatchResult.Exit(1u8)
+        },
+    }
+}
+
+priv fn dispatch_inner(args: [str]) -> DispatchResult needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, minicrond.posix.Raw } fails { CliError } {
+    if args.len == 0 {
+        let df = parse_daemon_flags([], default_config_path(), default_data_dir())?
+        return DispatchResult.RunDaemon { config_path: df.config_path, data_dir: df.data_dir }
+    }
+    let cmd = args[0]
+    let rest = args[1..args.len]
+    match cmd {
+        "daemon" => {
+            let df = parse_daemon_flags(rest, default_config_path(), default_data_dir())?
+            return DispatchResult.RunDaemon { config_path: df.config_path, data_dir: df.data_dir }
+        },
+        "init" => cmd_init(rest)?,
+        "validate" => cmd_validate(rest)?,
+        "list" => cmd_get_print("/api/v1/jobs")?,
+        "status" => cmd_get_print("/api/v1/daemon")?,
+        "reload" => cmd_post_print("/api/v1/daemon/reload", [])?,
+        "run" => cmd_run(rest)?,
+        "start" | "stop" | "restart" | "delete" => cmd_definition_action(cmd, rest)?,
+        "runs" => cmd_runs(rest)?,
+        "logs" => cmd_logs(rest)?,
+        "export" => cmd_export(rest)?,
+        "import" => cmd_import(rest)?,
+        "crontab" => cmd_crontab(rest)?,
+        "token" => cmd_token(rest)?,
+        "service" => cmd_service(rest)?,
+        "healthcheck" => cmd_healthcheck()?,
+        "schema" => cmd_schema()?,
+        "version" => cmd_version()?,
+        "help" | "--help" | "-h" => write_stdout_str(usage_text())?,
+        _ => {
+            let _ = try write_stdout_str(usage_text())
+            fail CliError { message: "unknown command \"$cmd\"" }
+        },
+    }
+    DispatchResult.Exit(0u8)
+}
+
+// ---------------------------------------------------------------------------
+// Flag parsing helpers (matching Go flag.FlagSet and custom CLI flag parsers)
+// ---------------------------------------------------------------------------
+
+priv fn parse_go_bool(val: str) -> Option<bool> {
+    match val {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => .Some(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn split_flag_eq(arg: str) -> (str, Option<str>) {
+    match try arg.find("=") {
+        .Ok(eq) => {
+            let k: view str = arg[0..eq]
+            let v: view str = arg[(eq + 1)..arg.len()]
+            (k.to_owned(), .Some(v.to_owned()))
+        },
+        .Err(_) => (arg.clone(), .None),
+    }
+}
+
+priv fn normalize_flag_name(raw: str) -> str {
+    if raw.starts_with("--") {
+        let v: view str = raw[2..raw.len()]
+        v.to_owned()
+    } else if raw.starts_with("-") {
+        let v: view str = raw[1..raw.len()]
+        v.to_owned()
+    } else {
+        raw.clone()
+    }
+}
+
+pub fn parse_daemon_flags(args: [str], default_cfg: str, default_data: str) -> DaemonFlags fails { CliError } {
+    let config_path = default_cfg.clone()
+    let data_dir = default_data.clone()
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--" {
+            i = i + 1
+            if i < args.len {
+                fail CliError { message: "unexpected argument \"${args[i]}\"" }
+            }
+            break
+        }
+        if !a.starts_with("-") || a == "-" {
+            fail CliError { message: "unexpected argument \"$a\"" }
+        }
+        let (flag_part, opt_val) = split_flag_eq(a)
+        let name = normalize_flag_name(flag_part)
+        match name {
+            "config" => {
+                match opt_val {
+                    .Some(v) => { config_path = v },
+                    .None => {
+                        if i + 1 >= args.len {
+                            fail CliError { message: "flag needs an argument: $flag_part" }
+                        }
+                        i = i + 1
+                        config_path = args[i].clone()
+                    },
+                }
+            },
+            "data-dir" => {
+                match opt_val {
+                    .Some(v) => { data_dir = v },
+                    .None => {
+                        if i + 1 >= args.len {
+                            fail CliError { message: "flag needs an argument: $flag_part" }
+                        }
+                        i = i + 1
+                        data_dir = args[i].clone()
+                    },
+                }
+            },
+            _ => fail CliError { message: "unknown flag \"$flag_part\"" },
+        }
+        i = i + 1
+    }
+    DaemonFlags { config_path, data_dir }
+}
+
+pub fn parse_run_flags(args: [str]) -> RunFlags fails { CliError } {
+    let name = ""
+    let wait = false
+    for a in args {
+        if a == "--wait" || a == "-wait" {
+            wait = true
+        } else if a.starts_with("--wait=") || a.starts_with("-wait=") {
+            let (_, opt_v) = split_flag_eq(a)
+            let val = opt_v ?? ""
+            let Some(b) = parse_go_bool(val) else {
+                fail CliError { message: "invalid boolean value \"$val\" for --wait" }
+            }
+            wait = b
+        } else if a.starts_with("-") {
+            fail CliError { message: "unknown flag \"$a\" (usage: minicrond run NAME [--wait])" }
+        } else if name.is_empty() {
+            name = a.clone()
+        } else {
+            fail CliError { message: "unexpected argument \"$a\" (usage: minicrond run NAME [--wait])" }
+        }
+    }
+    if name.is_empty() {
+        fail CliError { message: "usage: minicrond run NAME [--wait]" }
+    }
+    RunFlags { name, wait }
+}
+
+pub fn parse_logs_flags(args: [str]) -> LogsFlags fails { CliError } {
+    let run_id = ""
+    let follow = false
+    for a in args {
+        if a == "--follow" || a == "-follow" || a == "-f" {
+            follow = true
+        } else if a.starts_with("--follow=") || a.starts_with("-follow=") || a.starts_with("-f=") {
+            let (_, opt_v) = split_flag_eq(a)
+            let val = opt_v ?? ""
+            let Some(b) = parse_go_bool(val) else {
+                fail CliError { message: "invalid boolean value \"$val\" for --follow" }
+            }
+            follow = b
+        } else if a.starts_with("-") {
+            fail CliError { message: "unknown flag \"$a\" (usage: minicrond logs RUN_ID [--follow])" }
+        } else if run_id.is_empty() {
+            run_id = a.clone()
+        } else {
+            fail CliError { message: "unexpected argument \"$a\" (usage: minicrond logs RUN_ID [--follow])" }
+        }
+    }
+    if run_id.is_empty() {
+        fail CliError { message: "usage: minicrond logs RUN_ID [--follow]" }
+    }
+    LogsFlags { run_id, follow }
+}
+
+pub fn parse_runs_flags(args: [str]) -> RunsFlags fails { CliError } {
+    if args.len < 1 || !minicrond.model.is_valid_name(args[0]) {
+        fail CliError { message: "usage: minicrond runs NAME [--limit N]" }
+    }
+    let name = args[0].clone()
+    let limit: i64 = 50
+    if args.len == 1 {
+        return RunsFlags { name, limit }
+    }
+    let limit_str = ""
+    if args.len == 3 && (args[1] == "--limit" || args[1] == "-limit") {
+        limit_str = args[2].clone()
+    } else if args.len == 2 && (args[1].starts_with("--limit=") || args[1].starts_with("-limit=")) {
+        let (_, opt_v) = split_flag_eq(args[1])
+        limit_str = opt_v ?? ""
+    } else {
+        fail CliError { message: "usage: minicrond runs NAME [--limit N]" }
+    }
+    let parsed = std.num.parse_i64(limit_str) catch {
+        std.Malformed { .. } => fail CliError { message: "limit must be between 1 and 1000" },
+        std.Overflow { .. } => fail CliError { message: "limit must be between 1 and 1000" },
+    }
+    if parsed < 1 || parsed > 1000 {
+        fail CliError { message: "limit must be between 1 and 1000" }
+    }
+    RunsFlags { name, limit: parsed }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Client layer & error decoding
+// ---------------------------------------------------------------------------
+
+pub fn busy_retry_delay_secs(header: str) -> i64 {
+    let trimmed = header.trim()
+    let secs = std.num.parse_i64(trimmed) catch {
+        std.Malformed { .. } => return MIN_BUSY_RETRY_SECS,
+        std.Overflow { .. } => return MAX_BUSY_RETRY_SECS,
+    }
+    if secs < MIN_BUSY_RETRY_SECS {
+        MIN_BUSY_RETRY_SECS
+    } else if secs > MAX_BUSY_RETRY_SECS {
+        MAX_BUSY_RETRY_SECS
+    } else {
+        secs
+    }
+}
+
+priv fn extract_json_error_code(body: str) -> str {
+    let val = std.json.decode<std.json.Value>(body) catch {
+        std.json.Bad { .. } => return ""
+    }
+    match val.get_view("error") {
+        .Some(err_v) => match err_v.get_view("code") {
+            .Some(std.json.Value.Str { value }) => value.clone(),
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+priv fn do_http_request(
+    method: str,
+    path_and_query: str,
+    body: [u8],
+    content_type: str,
+    timeout_ms: i32,
+) -> minicrond.http_wire.ClientResponse needs { std.sys.Env, minicrond.posix.Raw } fails { RequestFailure } {
+    let tcp_url = env_url()
+    let unix_sock = if tcp_url.is_empty() {
+        std.path.join(default_data_dir(), "minicrond.sock")
+    } else {
+        ""
+    }
+    let base_path = if tcp_url.is_empty() {
+        trim_trailing_slash(env_base_path())
+    } else {
+        ""
+    }
+    let tok = env_token()
+
+    let resp = minicrond.http_wire.http_client_request(
+        unix_sock,
+        tcp_url,
+        base_path,
+        tok,
+        method,
+        path_and_query,
+        body,
+        content_type,
+        timeout_ms,
+    ) catch {
+        minicrond.http_wire.ClientError.InvalidUrl { message } => fail RequestFailure.Error { message: "send $method request: $message" },
+        minicrond.http_wire.ClientError.ConnectFailed { code, target } => fail RequestFailure.Error { message: "send $method request: connect $target failed (errno $code)" },
+        minicrond.http_wire.ClientError.Io { code, op } => fail RequestFailure.Error { message: "send $method request: $op failed (errno $code)" },
+        minicrond.http_wire.ClientError.MalformedResponse { message } => fail RequestFailure.Error { message: "send $method request: $message" },
+        minicrond.http_wire.ClientError.ResponseTooLarge => fail RequestFailure.Error { message: "send $method request: response too large" },
+    }
+
+    if resp.status >= 300u16 {
+        let cap_len = if resp.body.len() > MAX_ERROR_BODY_BYTES { MAX_ERROR_BODY_BYTES } else { resp.body.len() }
+        let err_body = std.text.from_utf8_slice(resp.body.view_of()[0..cap_len]) ?? ""
+        let reason = minicrond.http_wire.status_reason(resp.status)
+        let msg = "HTTP ${resp.status} $reason: $err_body"
+        if resp.status == 503u16 {
+            let code = extract_json_error_code(err_body)
+            if code == "read_busy" || code == "read_timeout" {
+                let ra = resp.header("retry-after") ?? ""
+                fail RequestFailure.Busy {
+                    message: msg,
+                    retry_after_secs: busy_retry_delay_secs(ra),
+                }
+            }
+        }
+        fail RequestFailure.Error { message: msg }
+    }
+    resp
+}
+
+priv fn request_json_text(
+    method: str,
+    path_and_query: str,
+    body: [u8],
+) -> str needs { std.sys.Env, minicrond.posix.Raw } fails { RequestFailure } {
+    let ct = if body.len > 0 { "application/json" } else { "" }
+    let resp = do_http_request(method, path_and_query, body, ct, DEFAULT_CLIENT_TIMEOUT_MS)?
+    std.text.from_utf8(resp.body) catch {
+        std.Malformed { .. } => fail RequestFailure.Error { message: "decode response: invalid UTF-8" }
+    }
+}
+
+priv fn request_json_text_cli(
+    method: str,
+    path_and_query: str,
+    body: [u8],
+) -> str needs { std.sys.Env, minicrond.posix.Raw } fails { CliError } {
+    request_json_text(method, path_and_query, body) catch {
+        RequestFailure.Error { message } => fail CliError { message },
+        RequestFailure.Busy { message, .. } => fail CliError { message },
+    }
+}
+
+priv fn cmd_get_print(path: str) needs { std.sys.Env, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    let empty: Vec<u8> = []
+    let raw = request_json_text_cli("GET", path, empty.view_of())?
+    write_pretty_json(raw)?
+}
+
+priv fn cmd_post_print(path: str, body: [u8]) needs { std.sys.Env, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    let raw = request_json_text_cli("POST", path, body)?
+    write_pretty_json(raw)?
+}
+
+priv fn cmd_delete_print(path: str) needs { std.sys.Env, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    let empty: Vec<u8> = []
+    let raw = request_json_text_cli("DELETE", path, empty.view_of())?
+    write_pretty_json(raw)?
+}
+
+// ---------------------------------------------------------------------------
+// init / validate / schema / version / healthcheck
+// ---------------------------------------------------------------------------
+
+pub fn default_config_toml(bind: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("[server]\nbind = ")
+    toml.write_toml_basic_str(mut out, bind)
+    out.push_str("\ntcp_enabled = true\nunix_socket = true\n\n[scheduler]\ntimezone = \"UTC\"\nmax_concurrent_runs = 32\n\n[logs]\nbackend = \"file\"\nworker_flush_interval = 15 # minutes\ndb_prune_at = \"03:30\"\ndb_keep_for = 30 # days\n")
+    out.to_str() ?? ""
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+priv fn make_dir_all_with_mode(dir: str, mode: u32) needs { std.sys.Fs, minicrond.posix.Raw } fails { CliError } {
+    if dir.is_empty() || dir == "." || dir == "/" {
+        return
+    }
+    if path_exists(dir) {
+        return
+    }
+    // Collect missing ancestor chain so only newly created directories get chmod'd
+    let missing: Vec<str> = []
+    let cur = dir.clone()
+    while !cur.is_empty() && cur != "." && cur != "/" && !path_exists(cur) {
+        missing.push(cur.clone())
+        match try std.path.parent(cur) {
+            .Ok(p) => {
+                if p == cur { break }
+                cur = p
+            },
+            .Err(_) => break,
+        }
+    }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { kind, path } => fail CliError { message: "mkdir $path: ${kind.message()}" }
+    }
+    for d in missing {
+        let _ = try minicrond.posix.chmod_path(d, mode)
+    }
+}
+
+priv fn cmd_init(args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    let cfg_path = default_config_path()
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--" {
+            i = i + 1
+            if i < args.len {
+                fail CliError { message: "unexpected argument \"${args[i]}\"" }
+            }
+            break
+        }
+        if !a.starts_with("-") || a == "-" {
+            fail CliError { message: "unexpected argument \"$a\"" }
+        }
+        let (flag_part, opt_val) = split_flag_eq(a)
+        let name = normalize_flag_name(flag_part)
+        if name == "config" {
+            match opt_val {
+                .Some(v) => { cfg_path = v },
+                .None => {
+                    if i + 1 >= args.len {
+                        fail CliError { message: "flag needs an argument: $flag_part" }
+                    }
+                    i = i + 1
+                    cfg_path = args[i].clone()
+                },
+            }
+        } else {
+            fail CliError { message: "unknown flag \"$flag_part\"" }
+        }
+        i = i + 1
+    }
+
+    match try std.path.parent(cfg_path) {
+        .Ok(parent) if !parent.is_empty() && parent != "." => {
+            make_dir_all_with_mode(parent, 0o700u32)?
+        },
+        _ => {},
+    }
+
+    let content = default_config_toml("127.0.0.1:7423")
+    let content_bytes = std.bytes.of_str(content)
+    let fd = std.sys.Fs.open(cfg_path, std.sys.OpenHow.CreateNew) catch {
+        std.sys.IoError { kind, path } => fail CliError { message: "open $path: ${kind.message()}" }
+    }
+    let chmod_res = try minicrond.posix.chmod_path(cfg_path, 0o600u32)
+    let write_res = try {
+        std.sys.Fs.write_all(fd, content_bytes.view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    let close_res = try std.sys.Fs.close(move fd)
+    match (chmod_res, write_res, close_res) {
+        (.Ok(()), .Ok(()), .Ok(())) => {},
+        (.Err(pe), _, _) => {
+            let _ = try std.sys.Fs.remove(cfg_path)
+            fail CliError { message: "write initial config: chmod errno ${pe.code}" }
+        },
+        (_, .Err(io_err), _) => {
+            let _ = try std.sys.Fs.remove(cfg_path)
+            fail CliError { message: "write initial config: ${io_err.kind.message()}" }
+        },
+        (_, _, .Err(io_err)) => {
+            let _ = try std.sys.Fs.remove(cfg_path)
+            fail CliError { message: "write initial config: ${io_err.kind.message()}" }
+        },
+    }
+    write_stdout_str("created $cfg_path\n")?
+}
+
+priv fn cmd_validate(args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    let path = if args.len > 0 { args[0].clone() } else { default_config_path() }
+    let _ = minicrond.config.load(path) catch {
+        minicrond.config.ConfigError { message } => fail CliError { message }
+    }
+    write_stdout_str("valid configuration\n")?
+}
+
+priv fn cmd_healthcheck() needs { std.sys.Env, minicrond.posix.Raw } fails { CliError } {
+    let empty: Vec<u8> = []
+    let resp = do_http_request("GET", "/readyz", empty.view_of(), "", HEALTHCHECK_TIMEOUT_MS) catch {
+        RequestFailure.Error { message } => fail CliError { message: "daemon not reachable: $message" },
+        RequestFailure.Busy { message, .. } => fail CliError { message: "daemon not ready: $message" },
+    }
+    if resp.status != 200u16 {
+        fail CliError { message: "daemon not ready: HTTP ${resp.status}" }
+    }
+}
+
+priv fn cmd_schema() needs { std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    let schema = minicrond.posix.asset_schema_json()
+    let out = std.bytes.Bytes.with_capacity(schema.len() + 1)
+    out.push_bytes(schema.view_of())
+    out.push_byte('\n')
+    write_stdout_bytes(out.view_of())?
+}
+
+priv fn cmd_version() needs { std.sys.Stdio } fails { CliError } {
+    write_stdout_str("minicrond $VERSION ($COMMIT) linux/amd64\n")?
+}
+
+// ---------------------------------------------------------------------------
+// run / start / stop / restart / delete / runs / logs / token / export / import
+// ---------------------------------------------------------------------------
+
+priv fn is_active_run_status(status: str) -> bool {
+    status == "queued" || status == "pending" || status == "running"
+}
+
+priv fn json_field_str(val: std.json.Value, key: str) -> str {
+    match val.get_view(key) {
+        .Some(std.json.Value.Str { value }) => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn json_field_i64(val: std.json.Value, key: str) -> Option<i64> {
+    match val.get_view(key) {
+        .Some(std.json.Value.Number { value }) => {
+            let res: Option<i64> = try std.num.parse_i64(value.text)
+            res
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_field_u64(val: std.json.Value, key: str) -> Option<u64> {
+    match val.get_view(key) {
+        .Some(std.json.Value.Number { value }) => {
+            let res: Option<u64> = try std.num.parse_u64(value.text)
+            res
+        },
+        _ => .None,
+    }
+}
+
+pub fn trigger_with_wait(
+    name: str,
+    wait: bool,
+    poll_wait: (i32) -> bool,
+) needs { std.sys.Env, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    let esc_name = minicrond.http_wire.url_encode_component(name)
+    let path = "/api/v1/jobs/$esc_name/trigger"
+    let empty: Vec<u8> = []
+    if !wait {
+        cmd_post_print(path, empty.view_of())?
+        return
+    }
+    let raw = request_json_text_cli("POST", "$path?wait=true", empty.view_of())?
+    let parsed = std.json.decode<std.json.Value>(raw) catch {
+        std.json.Bad { .. } => fail CliError { message: "decode response: invalid JSON" }
+    }
+    loop {
+        let status = json_field_str(parsed, "status")
+        if !is_active_run_status(status) {
+            break
+        }
+        let id = json_field_str(parsed, "run_id")
+        if id.is_empty() {
+            break
+        }
+        std.sys.Stdio.eprintln("run $id is $status; waiting for it to finish")
+        if !poll_wait(FOLLOW_POLL_INTERVAL_MS) {
+            break
+        }
+        let esc_id = minicrond.http_wire.url_encode_component(id)
+        let next_raw = request_json_text_cli("GET", "/api/v1/runs/$esc_id", empty.view_of())?
+        let next_val = std.json.decode<std.json.Value>(next_raw) catch {
+            std.json.Bad { .. } => fail CliError { message: "decode response: invalid JSON" }
+        }
+        raw = next_raw
+        parsed = next_val
+    }
+    write_pretty_json(raw)?
+}
+
+priv fn cmd_run(args: [str]) needs { std.sys.Env, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    let f = parse_run_flags(args)?
+    trigger_with_wait(f.name, f.wait, { ms =>
+        minicrond.posix.Raw.sleep_ms(ms)
+        true
+    })?
+}
+
+priv fn cmd_definition_action(action: str, args: [str]) needs { std.sys.Env, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    if args.len != 1 || !minicrond.model.is_valid_name(args[0]) {
+        fail CliError { message: "usage: minicrond $action NAME" }
+    }
+    let esc_name = minicrond.http_wire.url_encode_component(args[0])
+    if action == "delete" {
+        cmd_delete_print("/api/v1/jobs/$esc_name")?
+    } else {
+        let empty: Vec<u8> = []
+        cmd_post_print("/api/v1/workers/$esc_name/$action", empty.view_of())?
+    }
+}
+
+priv fn cmd_runs(args: [str]) needs { std.sys.Env, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    let f = parse_runs_flags(args)?
+    let esc = minicrond.http_wire.url_encode_component(f.name)
+    cmd_get_print("/api/v1/runs?job=$esc&limit=${f.limit}")?
+}
+
+pub fn follow_logs_with_wait(
+    run_id: str,
+    follow: bool,
+    wait_fn: (i32) -> bool,
+) needs { std.sys.Env, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    let esc_id = minicrond.http_wire.url_encode_component(run_id)
+    let empty: Vec<u8> = []
+    let after: u64 = 0
+    let busy_attempts: i64 = 0
+
+    loop {
+        let path = "/api/v1/runs/$esc_id/log?after=$after&limit=1000"
+        let raw_res = try request_json_text("GET", path, empty.view_of())
+        let raw = match raw_res {
+            .Ok(s) => s,
+            .Err(RequestFailure.Error { message }) => fail CliError { message },
+            .Err(RequestFailure.Busy { message, retry_after_secs }) => {
+                if !follow && busy_attempts >= MAX_BUSY_ATTEMPTS {
+                    fail CliError { message }
+                }
+                busy_attempts = busy_attempts + 1
+                if !wait_fn((retry_after_secs * 1000).to_i32()) {
+                    return
+                }
+                continue
+            },
+        }
+        busy_attempts = 0
+        let val = std.json.decode<std.json.Value>(raw) catch {
+            std.json.Bad { .. } => fail CliError { message: "decode response: invalid JSON" }
+        }
+        let item_count: u64 = 0
+        match val.get_view("items") {
+            .Some(std.json.Value.List { items }) => {
+                item_count = items.len()
+                for i in 0u64..item_count {
+                    let frame = items.get(i)
+                    let seq = json_field_u64(frame, "sequence") ?? 0u64
+                    let stream = json_field_u64(frame, "stream") ?? 1u64
+                    let payload_b64 = json_field_str(frame, "payload")
+                    let b64_bytes = std.bytes.of_str(payload_b64)
+                    let decoded = std.enc.base64_decode_vec(b64_bytes.view_of(), std.enc.Base64.Standard) catch {
+                        std.Malformed { .. } => fail CliError { message: "decode log frame $seq: invalid base64" }
+                    }
+                    let line = std.bytes.Bytes.with_capacity(decoded.len() + 16)
+                    if stream == 2u64 {
+                        line.push_str("[err] ")
+                    } else if stream == 3u64 {
+                        line.push_str("[minicrond] ")
+                    }
+                    line.push_bytes(decoded.view_of())
+                    line.push_byte('\n')
+                    write_stdout_bytes(line.view_of())?
+                    after = seq
+                }
+            },
+            .Some(std.json.Value.Null) | .None => {
+                item_count = 0
+            },
+            _ => fail CliError { message: "decode response: invalid items field" },
+        }
+        if item_count > 0 {
+            continue
+        }
+        if !follow {
+            return
+        }
+        if !wait_fn(FOLLOW_POLL_INTERVAL_MS) {
+            return
+        }
+    }
+}
+
+priv fn cmd_logs(args: [str]) needs { std.sys.Env, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    let f = parse_logs_flags(args)?
+    follow_logs_with_wait(f.run_id, f.follow, { ms =>
+        minicrond.posix.Raw.sleep_ms(ms)
+        true
+    })?
+}
+
+priv fn cmd_token(args: [str]) needs { std.sys.Env, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    if args.len == 0 || args[0] != "--rotate" {
+        fail CliError { message: "the current token cannot be recovered; use minicrond token --rotate" }
+    }
+    let empty: Vec<u8> = []
+    cmd_post_print("/api/v1/token/rotate", empty.view_of())?
+}
+
+priv fn cmd_export(args: [str]) needs { std.sys.Env, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    let format = "toml"
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--" {
+            i = i + 1
+            if i < args.len {
+                fail CliError { message: "unexpected argument \"${args[i]}\"" }
+            }
+            break
+        }
+        if !a.starts_with("-") || a == "-" {
+            fail CliError { message: "unexpected argument \"$a\"" }
+        }
+        let (flag_part, opt_val) = split_flag_eq(a)
+        let name = normalize_flag_name(flag_part)
+        if name == "format" {
+            match opt_val {
+                .Some(v) => { format = v },
+                .None => {
+                    if i + 1 >= args.len {
+                        fail CliError { message: "flag needs an argument: $flag_part" }
+                    }
+                    i = i + 1
+                    format = args[i].clone()
+                },
+            }
+        } else {
+            fail CliError { message: "unknown flag \"$flag_part\"" }
+        }
+        i = i + 1
+    }
+    let esc_fmt = minicrond.http_wire.url_encode_component(format)
+    let empty: Vec<u8> = []
+    let resp = do_http_request("GET", "/api/v1/export?format=$esc_fmt", empty.view_of(), "", DEFAULT_CLIENT_TIMEOUT_MS) catch {
+        RequestFailure.Error { message } => fail CliError { message },
+        RequestFailure.Busy { message, .. } => fail CliError { message },
+    }
+    write_stdout_bytes(resp.body.view_of())?
+}
+
+priv fn build_import_json(content: str, hash: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(content.len() + hash.len() + 40)
+    out.push_str("{\"content\":")
+    minicrond.model.push_json_str_go(mut out, content)
+    if !hash.is_empty() {
+        out.push_str(",\"hash\":")
+        minicrond.model.push_json_str_go(mut out, hash)
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn cmd_import(args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    if args.len != 1 {
+        fail CliError { message: "usage: minicrond import PATH" }
+    }
+    let content = std.sys.Fs.read_text(args[0]) catch {
+        std.sys.IoError { kind, path } => fail CliError { message: "read $path: ${kind.message()}" },
+        std.Malformed { .. } => fail CliError { message: "read ${args[0]}: invalid UTF-8" },
+    }
+    let preview_req = build_import_json(content, "")
+    let preview_raw = request_json_text_cli("POST", "/api/v1/import/preview", preview_req.view_of())?
+    let preview_val = std.json.decode<std.json.Value>(preview_raw) catch {
+        std.json.Bad { .. } => fail CliError { message: "decode preview response: invalid JSON" }
+    }
+    let content_hash = json_field_str(preview_val, "content_hash")
+    let apply_req = build_import_json(content, content_hash)
+    let apply_raw = request_json_text_cli("POST", "/api/v1/import/apply", apply_req.view_of())?
+    let apply_val = std.json.decode<std.json.Value>(apply_raw) catch {
+        std.json.Bad { .. } => fail CliError { message: "decode apply response: invalid JSON" }
+    }
+    let applied = json_field_i64(apply_val, "applied") ?? 0
+    write_stdout_str("imported $applied definitions\n")?
+}
+
+// ---------------------------------------------------------------------------
+// Crontab parser & importer
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0bu8 || b == 0x0cu8
+}
+
+priv fn split_ascii_fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) {
+            i = i + 1
+        }
+        let v: view str = s[start..i]
+        out.push(v.to_owned())
+    }
+    out
+}
+
+priv fn parse_cron_assignment(line: str) -> Option<(str, str)> {
+    let n = line.len()
+    if n == 0 {
+        return .None
+    }
+    let b0 = line.byte(0)
+    let ok0 = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_'
+    if !ok0 {
+        return .None
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = line.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            break
+        }
+        i = i + 1
+    }
+    let key_v: view str = line[0..i]
+    let key = key_v.to_owned()
+    while i < n && is_ascii_ws(line.byte(i)) {
+        i = i + 1
+    }
+    if i >= n || line.byte(i) != '=' {
+        return .None
+    }
+    i = i + 1
+    while i < n && is_ascii_ws(line.byte(i)) {
+        i = i + 1
+    }
+    let val_v: view str = line[i..n]
+    .Some((key, val_v.to_owned()))
+}
+
+priv fn strip_n_fields(line: str, count: u64) -> str {
+    let n = line.len()
+    let i: u64 = 0
+    for _ in 0u64..count {
+        while i < n && is_ascii_ws(line.byte(i)) {
+            i = i + 1
+        }
+        while i < n && !is_ascii_ws(line.byte(i)) {
+            i = i + 1
+        }
+    }
+    let rest: view str = line[i..n]
+    rest.to_owned().trim()
+}
+
+pub fn parse_crontab(content: str, timezone: str = "UTC") -> Vec<CronEntry> fails { CliError } {
+    let entries: Vec<CronEntry> = []
+    let env: Map<str, str> = Map.new()
+    let shell = "/bin/sh"
+    let tz = if timezone.is_empty() { "UTC" } else { timezone.clone() }
+
+    let stripped = if content.ends_with("\n") {
+        let v: view str = content[0..(content.len() - 1)]
+        v.to_owned()
+    } else {
+        content.clone()
+    }
+    let lines = stripped.split("\n")
+    for idx in 0u64..lines.len() {
+        let line_no = idx + 1
+        let raw = lines[idx]
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if parse_cron_assignment(line) is .Some((key, raw_val)) {
+            let value = raw_val
+            if value.len() >= 2 {
+                let first = value.byte(0)
+                let last = value.byte(value.len() - 1)
+                if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+                    let inner: view str = value[1..(value.len() - 1)]
+                    value = inner.to_owned()
+                }
+            }
+            if key == "CRON_TZ" || key == "TZ" {
+                fail CliError { message: "crontab line $line_no: timezone variables need manual migration" }
+            }
+            if key == "SHELL" {
+                if !value.starts_with("/") {
+                    fail CliError { message: "crontab line $line_no: SHELL must be an absolute path" }
+                }
+                shell = value
+            } else {
+                env.insert(move key, move value)
+            }
+            continue
+        }
+
+        let schedule = ""
+        let command = ""
+        if line.starts_with("@") {
+            let parts = split_ascii_fields(line)
+            if parts.len() < 2 || parts[0] == "@reboot" {
+                fail CliError { message: "crontab line $line_no: unsupported cron directive" }
+            }
+            schedule = parts[0].clone()
+            let rest_v: view str = line[schedule.len()..line.len()]
+            command = rest_v.to_owned().trim()
+        } else {
+            let parts = split_ascii_fields(line)
+            if parts.len() < 6 {
+                fail CliError { message: "crontab line $line_no: expected five fields and a command" }
+            }
+            schedule = "${parts[0]} ${parts[1]} ${parts[2]} ${parts[3]} ${parts[4]}"
+            command = strip_n_fields(line, 5u64)
+        }
+
+        if command.contains("%") {
+            fail CliError { message: "crontab line $line_no: % stdin syntax is not supported; crontab unchanged" }
+        }
+
+        let full_hex = minicrond.model.sha256_str_hex("$line_no:$raw")
+        let short_hex: view str = full_hex[0..16]
+        let name = "crontab-${short_hex.to_owned()}"
+
+        let job_env = env.clone()
+        let job = minicrond.model.Definition {
+            name,
+            kind: minicrond.model.KIND_JOB,
+            schedule,
+            command,
+            shell: shell.clone(),
+            timezone: tz.clone(),
+            env: job_env,
+            has_env: env.len() > 0,
+        }
+        entries.push(CronEntry {
+            line: line_no,
+            text: raw.clone(),
+            job,
+        })
+    }
+    entries
+}
+
+pub fn comment_crontab(original: str, entries: [CronEntry]) -> str {
+    let lines: Vec<str> = []
+    let n = original.len()
+    let start: u64 = 0
+    for i in 0u64..n {
+        if original.byte(i) == '\n' {
+            let seg: view str = original[start..(i + 1)]
+            lines.push(seg.to_owned())
+            start = i + 1
+        }
+    }
+    if start < n {
+        let seg: view str = original[start..n]
+        lines.push(seg.to_owned())
+    }
+    for entry in entries {
+        if entry.line >= 1 && entry.line <= lines.len() {
+            let idx = entry.line - 1
+            let prefixed = "# minicrond imported: ${lines[idx]}"
+            lines[idx] = prefixed
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(original.len() + entries.len * 24)
+    for l in lines {
+        out.push_str(l)
+    }
+    out.to_str() ?? original.clone()
+}
+
+pub fn render_crontab_import_toml(entries: [CronEntry]) -> str {
+    let defs: Vec<minicrond.model.Definition> = Vec.with_capacity(entries.len)
+    for e in entries {
+        defs.push(e.job.clone())
+    }
+    minicrond.config.export_toml(defs.view_of())
+}
+
+priv fn cron_owner(user_name: str) -> str {
+    if !user_name.is_empty() {
+        user_name.clone()
+    } else {
+        "current user"
+    }
+}
+
+priv fn detect_local_timezone() -> str needs { std.sys.Env, minicrond.posix.Raw } {
+    match std.sys.Env.var("TZ") {
+        .Some(tz) if !tz.is_empty() && !tz.starts_with(":") => return tz,
+        _ => {},
+    }
+    let target_opt: Option<str> = try minicrond.posix.readlink_path("/etc/localtime")
+    if target_opt is .Some(target) {
+        match try target.find("zoneinfo/") {
+            .Ok(pos) => {
+                let tz_v: view str = target[(pos + 9)..target.len()]
+                let tz = tz_v.to_owned()
+                if !tz.is_empty() {
+                    return tz
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    "UTC"
+}
+
+priv fn read_crontab(user_name: str) -> str needs { std.sys.Process } fails { CliError } {
+    let args: Vec<str> = if !user_name.is_empty() {
+        ["-u", user_name.clone(), "-l"]
+    } else {
+        ["-l"]
+    }
+    let cmd = std.sys.Command {
+        program: "crontab",
+        args,
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => fail CliError { message: "reading ${cron_owner(user_name)}'s crontab: ${kind.message()}" },
+        std.sys.Nonzero { output } => fail CliError { message: "reading ${cron_owner(user_name)}'s crontab: ${output.stderr.trim()}" },
+    }
+    out.stdout
+}
+
+priv fn write_crontab(user_name: str, updated: str) needs { std.sys.Process } fails { CliError } {
+    let args: Vec<str> = if !user_name.is_empty() {
+        ["-u", user_name.clone(), "-"]
+    } else {
+        ["-"]
+    }
+    let cmd = std.sys.Command {
+        program: "crontab",
+        args,
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, .. } => fail CliError { message: "spawn crontab: ${kind.message()}" }
+    }
+    let data = std.bytes.of_str(updated)
+    let w_res = try child.write_all(data.view_of())
+    child.close_stdin()
+    match w_res {
+        .Ok(()) => {},
+        .Err(io_err) => {
+            std.sys.IoChild.abort(move child)
+            fail CliError { message: "write crontab: ${io_err.kind.message()}" }
+        },
+    }
+    let out = std.sys.IoChild.close(move child) catch {
+        std.sys.IoError { kind, .. } => fail CliError { message: "wait crontab: ${kind.message()}" }
+    }
+    match out.status {
+        std.sys.Exit.Code { code } if code == 0u8 => {},
+        _ => {
+            let msg = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+            fail CliError { message: "crontab exited non-zero: $msg" }
+        },
+    }
+}
+
+priv fn read_stdin_line() -> str needs { std.sys.Stdio } fails { CliError } {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    loop {
+        let got = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { kind, .. } => fail CliError { message: "confirmation: ${kind.message()}" }
+        }
+        let s = buf.to_str() catch {
+            std.Malformed { .. } => fail CliError { message: "confirmation: invalid UTF-8" }
+        }
+        if got == 0 {
+            if buf.is_empty() {
+                fail CliError { message: "confirmation: EOF" }
+            }
+            return s
+        }
+        match try s.find("\n") {
+            .Ok(nl) => {
+                let line: view str = s[0..(nl + 1)]
+                return line.to_owned()
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+priv fn cmd_crontab(args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, minicrond.posix.Raw } fails { CliError } {
+    let user_name = ""
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--" {
+            i = i + 1
+            if i < args.len {
+                fail CliError { message: "usage: minicrond crontab [--user NAME]" }
+            }
+            break
+        }
+        if !a.starts_with("-") || a == "-" {
+            fail CliError { message: "usage: minicrond crontab [--user NAME]" }
+        }
+        let (flag_part, opt_val) = split_flag_eq(a)
+        let name = normalize_flag_name(flag_part)
+        if name == "user" {
+            match opt_val {
+                .Some(v) => { user_name = v },
+                .None => {
+                    if i + 1 >= args.len {
+                        fail CliError { message: "flag needs an argument: $flag_part" }
+                    }
+                    i = i + 1
+                    user_name = args[i].clone()
+                },
+            }
+        } else {
+            fail CliError { message: "unknown flag \"$flag_part\"" }
+        }
+        i = i + 1
+    }
+
+    if !user_name.is_empty() {
+        if minicrond.posix.Raw.geteuid() != 0u32 {
+            fail CliError { message: "--user requires running the CLI as root" }
+        }
+        if !is_valid_user_name(user_name) {
+            fail CliError { message: "invalid user name \"$user_name\"" }
+        }
+        if user_name == "root" {
+            fail CliError { message: "omit --user to migrate root's own crontab" }
+        }
+    }
+    if !env_url().is_empty() {
+        fail CliError { message: "crontab import requires a local daemon (unset MINICROND_URL)" }
+    }
+    if !std.sys.Stdio.is_tty(0) {
+        fail CliError { message: "crontab import requires an interactive terminal for confirmation" }
+    }
+
+    let empty: Vec<u8> = []
+    if !user_name.is_empty() {
+        let info_raw = request_json_text_cli("GET", "/api/v1/daemon", empty.view_of())?
+        let info_val = std.json.decode<std.json.Value>(info_raw) catch {
+            std.json.Bad { .. } => fail CliError { message: "decode daemon status: invalid JSON" }
+        }
+        let has_run_as = false
+        match info_val.get_view("capabilities") {
+            .Some(std.json.Value.List { items }) => {
+                for j in 0u64..items.len() {
+                    if items.get(j) is std.json.Value.Str { value } && value == "run-as" {
+                        has_run_as = true
+                    }
+                }
+            },
+            _ => {},
+        }
+        if !has_run_as {
+            fail CliError { message: "--user requires a root daemon with run-as support" }
+        }
+    }
+
+    let original = read_crontab(user_name)?
+    let tz = detect_local_timezone()
+    let entries = parse_crontab(original, tz)?
+    for j in 0u64..entries.len() {
+        entries[j].job.run_as = user_name.clone()
+    }
+    if entries.is_empty() {
+        write_stdout_str("no active cron jobs to import\n")?
+        return
+    }
+
+    // Check conflicts with existing definitions
+    let list_raw = request_json_text_cli("GET", "/api/v1/jobs", empty.view_of())?
+    let list_val = std.json.decode<std.json.Value>(list_raw) catch {
+        std.json.Bad { .. } => fail CliError { message: "decode jobs listing: invalid JSON" }
+    }
+    match list_val.get_view("items") {
+        .Some(std.json.Value.List { items }) => {
+            for j in 0u64..items.len() {
+                let existing_name = json_field_str(items.get(j), "name")
+                for e in entries {
+                    if existing_name == e.job.name {
+                        fail CliError { message: "job \"$existing_name\" already exists in minicrond; resolve the conflict before importing" }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+
+    let toml_content = render_crontab_import_toml(entries.view_of())
+    let preview_req = build_import_json(toml_content, "")
+    let preview_raw = request_json_text_cli("POST", "/api/v1/import/preview", preview_req.view_of())?
+    let preview_val = std.json.decode<std.json.Value>(preview_raw) catch {
+        std.json.Bad { .. } => fail CliError { message: "decode preview response: invalid JSON" }
+    }
+    let content_hash = json_field_str(preview_val, "content_hash")
+
+    write_stdout_str("The following jobs will be imported into the selected daemon and commented out in ${cron_owner(user_name)}'s crontab:\n")?
+    for e in entries {
+        write_stdout_str("  line ${e.line} -> ${e.job.name}: ${e.text}\n")?
+    }
+    write_stdout_str("Press Enter to import, or type anything to cancel: ")?
+
+    let answer = read_stdin_line()?
+    if !answer.trim().is_empty() {
+        write_stdout_str("cancelled; crontab unchanged\n")?
+        return
+    }
+
+    let current = read_crontab(user_name)?
+    if current != original {
+        fail CliError { message: "crontab changed since preview; nothing imported" }
+    }
+
+    let apply_req = build_import_json(toml_content, content_hash)
+    let apply_raw = request_json_text_cli("POST", "/api/v1/import/apply", apply_req.view_of())?
+    let apply_val = std.json.decode<std.json.Value>(apply_raw) catch {
+        std.json.Bad { .. } => fail CliError { message: "decode apply response: invalid JSON" }
+    }
+    let applied = json_field_i64(apply_val, "applied") ?? 0
+    if applied != entries.len().to_i64() {
+        fail CliError { message: "daemon reported $applied imported jobs, expected ${entries.len()}; crontab left unchanged" }
+    }
+
+    let current2 = read_crontab(user_name) catch {
+        CliError { message } => fail CliError { message: "imported $applied jobs, but crontab could not be re-read; comment out the original entries manually: $message" }
+    }
+    if current2 != original {
+        fail CliError { message: "imported $applied jobs, but crontab changed; comment out the original entries manually" }
+    }
+
+    let updated = comment_crontab(original, entries.view_of())
+    write_crontab(user_name, updated) catch {
+        CliError { message } => fail CliError { message: "imported $applied jobs, but failed to comment out crontab (jobs may run twice); edit it manually: $message" }
+    }
+    write_stdout_str("imported $applied jobs and commented out their crontab entries\n")?
+}
+
+// ---------------------------------------------------------------------------
+// Systemd service installer / uninstaller
+// ---------------------------------------------------------------------------
+
+pub fn is_valid_user_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 {
+        return false
+    }
+    let b0 = name.byte(0)
+    let ok0 = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || (b0 >= '0' && b0 <= '9') || b0 == '_'
+    if !ok0 {
+        return false
+    }
+    for i in 1u64..n {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
+        if !ok {
+            if i == n - 1 && b == '$' {
+                continue
+            }
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_port(port: i64) fails { CliError } {
+    if port < 1 || port > 65535 {
+        fail CliError { message: "port $port is out of range (1-65535)" }
+    }
+}
+
+pub fn render_systemd_unit(plan: ServicePlan, exec_path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str(SERVICE_UNIT_HEADER)
+    out.push_str("\n[Unit]\n")
+    if plan.run_as_user.is_empty() {
+        out.push_str("Description=minicrond job scheduler (system)\n")
+    } else {
+        out.push_str("Description=minicrond job scheduler (user ")
+        out.push_str(plan.run_as_user)
+        out.push_str(")\n")
+    }
+    out.push_str("After=network.target\n\n[Service]\nType=simple\n")
+    if !plan.run_as_user.is_empty() {
+        out.push_str("User=")
+        out.push_str(plan.run_as_user)
+        out.push_str("\nGroup=")
+        out.push_u64(plan.run_as_gid.to_u64())
+        out.push_byte('\n')
+    }
+    out.push_str("ExecStart=")
+    out.push_str(exec_path)
+    out.push_str(" daemon --config ")
+    out.push_str(plan.config_path)
+    out.push_str(" --data-dir ")
+    out.push_str(plan.data_dir)
+    out.push_str("\nExecReload=/bin/kill -HUP $$MAINPID\nKillMode=mixed\nRestart=on-failure\nRestartSec=5s\n\n[Install]\nWantedBy=multi-user.target\n")
+    out.to_str() ?? ""
+}
+
+pub fn parse_bind_port_from_toml(content: str) -> i64 {
+    let lines = content.split("\n")
+    for raw in lines {
+        let line = raw.trim()
+        if !line.starts_with("bind") {
+            continue
+        }
+        let rest_v: view str = line[4..line.len()]
+        let rest = rest_v.to_owned().trim()
+        if !rest.starts_with("=") {
+            continue
+        }
+        let rhs_v: view str = rest[1..rest.len()]
+        let rhs = rhs_v.to_owned().trim()
+        if !rhs.starts_with("\"") {
+            continue
+        }
+        let after_q: view str = rhs[1..rhs.len()]
+        let after_q_str = after_q.to_owned()
+        let end_q = match try after_q_str.find("\"") {
+            .Ok(pos) => pos,
+            .Err(_) => continue,
+        }
+        let addr_v: view str = after_q_str[0..end_q]
+        let addr = addr_v.to_owned()
+        // Find last ':' for host:port
+        let last_colon: Option<u64> = .None
+        for i in 0u64..addr.len() {
+            if addr.byte(i) == ':' {
+                last_colon = .Some(i)
+            }
+        }
+        let .Some(cpos) = last_colon else { continue }
+        let port_v: view str = addr[(cpos + 1)..addr.len()]
+        let parsed = std.num.parse_i64(port_v.to_owned()) catch {
+            std.Malformed { .. } => continue,
+            std.Overflow { .. } => continue,
+        }
+        if parsed >= 1 && parsed <= 65535 {
+            return parsed
+        }
+    }
+    0
+}
+
+pub fn extract_unit_config_path(unit_content: str) -> str {
+    if !unit_content.contains(SERVICE_UNIT_HEADER) {
+        return ""
+    }
+    let lines = unit_content.split("\n")
+    for raw in lines {
+        let line = raw.trim()
+        if !line.starts_with("ExecStart=") {
+            continue
+        }
+        let val_v: view str = line[10..line.len()]
+        let fields = split_ascii_fields(val_v.to_owned())
+        for i in 0u64..fields.len() {
+            if fields[i] == "--config" && i + 1 < fields.len() {
+                return fields[i + 1].clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn read_config_bind_port_safe(config_path: str) -> i64 needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(config_path, MAX_SERVICE_CONFIG_READ) catch {
+        std.sys.IoError { .. } => return 0
+    }
+    let text = bytes.to_str() catch {
+        std.Malformed { .. } => return 0
+    }
+    parse_bind_port_from_toml(text)
+}
+
+priv fn new_service_plan(user_name: str, port_in: i64) -> ServicePlan needs { minicrond.posix.Raw } fails { CliError } {
+    if user_name.is_empty() {
+        let port = if port_in == 0 { DEFAULT_API_PORT } else { port_in }
+        validate_port(port)?
+        return ServicePlan {
+            unit_name: SYSTEM_UNIT_NAME,
+            config_path: SYSTEM_CONFIG_PATH,
+            data_dir: SYSTEM_DATA_DIR,
+            port,
+        }
+    }
+    if !is_valid_user_name(user_name) {
+        fail CliError { message: "invalid user name \"$user_name\"" }
+    }
+    let u = minicrond.posix.lookup_user_by_name(user_name) catch {
+        minicrond.posix.PosixError { .. } => fail CliError { message: "unknown user \"$user_name\"" }
+    }
+    if u.uid == 0u32 {
+        fail CliError { message: "--user must name a non-root user; install the root daemon without --user" }
+    }
+    if port_in == 0 {
+        fail CliError { message: "--port is required for a user daemon so each daemon binds a unique TCP port" }
+    }
+    validate_port(port_in)?
+    if u.home.is_empty() || !u.home.starts_with("/") {
+        fail CliError { message: "user \"$user_name\" has no absolute home directory" }
+    }
+    ServicePlan {
+        unit_name: "$SYSTEM_UNIT_NAME@$user_name",
+        config_path: std.path.join(u.home, ".minicrond/config.toml"),
+        data_dir: std.path.join(u.home, ".local/share/minicrond"),
+        port: port_in,
+        run_as_user: user_name.clone(),
+        run_as_uid: u.uid,
+        run_as_gid: u.gid,
+        run_as_home: u.home,
+    }
+}
+
+priv fn run_systemctl(args: [str]) needs { std.sys.Process } fails { CliError } {
+    let arg_vec: Vec<str> = Vec.with_capacity(args.len)
+    for a in args {
+        arg_vec.push(a.clone())
+    }
+    let label = std.text.join(arg_vec, " ")
+    let cmd = std.sys.Command {
+        program: "systemctl",
+        args: arg_vec,
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => fail CliError { message: "systemctl $label: ${kind.message()}" },
+        std.sys.Nonzero { .. } => fail CliError { message: "systemctl $label failed" },
+    }
+}
+
+priv fn unit_is_active(unit_name: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "systemctl",
+        args: ["is-active", unit_name.clone()],
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return false,
+        std.sys.Nonzero { .. } => return false,
+    }
+    minicrond.http_wire.to_ascii_lower(out.stdout.trim()) == "active"
+}
+
+priv fn check_service_port_conflicts(plan: ServicePlan) needs { std.sys.Fs, std.sys.Process, minicrond.posix.Raw } fails { CliError } {
+    match try std.sys.Fs.list(SYSTEM_UNIT_DIR) {
+        .Ok(entries) => {
+            for entry in entries {
+                if !entry.name.starts_with("minicrond") || !entry.name.ends_with(".service") {
+                    continue
+                }
+                let unit_v: view str = entry.name[0..(entry.name.len() - 8)]
+                let unit = unit_v.to_owned()
+                if unit == plan.unit_name {
+                    continue
+                }
+                let unit_path = std.path.join(SYSTEM_UNIT_DIR, entry.name)
+                let content = (try std.sys.Fs.read_text(unit_path)).ok() ?? ""
+                let cfg_path = extract_unit_config_path(content)
+                if cfg_path.is_empty() {
+                    continue
+                }
+                let port = read_config_bind_port_safe(cfg_path)
+                if port > 0 && port == plan.port {
+                    fail CliError { message: "port ${plan.port} is already used by the $unit daemon; pass a different --port" }
+                }
+            }
+        },
+        .Err(_) => {},
+    }
+
+    if unit_is_active(plan.unit_name) {
+        return
+    }
+    let host_b = std.bytes.of_str("127.0.0.1")
+    let fd = minicrond.posix.Raw.tcp_listen(host_b.view_of(), plan.port.to_u16())
+    if fd < 0 {
+        fail CliError { message: "port ${plan.port} is already in use on 127.0.0.1; pass a different --port" }
+    }
+    let _ = minicrond.posix.Raw.fd_close(fd)
+}
+
+priv fn chown_path(path: str, uid: u32, gid: u32) needs { std.sys.Process } fails { CliError } {
+    let cmd = std.sys.Command {
+        program: "chown",
+        args: ["-h", "$uid:$gid", path.clone()],
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => fail CliError { message: "chown $path: ${kind.message()}" },
+        std.sys.Nonzero { output } => fail CliError { message: "chown $path: ${output.stderr.trim()}" },
+    }
+}
+
+priv fn write_service_config(plan: ServicePlan) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, minicrond.posix.Raw } fails { CliError } {
+    let bind = "127.0.0.1:${plan.port}"
+    let content = default_config_toml(bind)
+
+    if plan.run_as_user.is_empty() {
+        if path_exists(plan.config_path) {
+            let existing = read_config_bind_port_safe(plan.config_path)
+            if existing != 0 && existing != plan.port {
+                fail CliError { message: "config ${plan.config_path} already binds port $existing but ${plan.port} was requested; edit or remove the config, or retry with --port $existing" }
+            }
+            write_stdout_str("config ${plan.config_path} already exists; keeping it\n")?
+            return
+        }
+        match try std.path.parent(plan.config_path) {
+            .Ok(parent) => make_dir_all_with_mode(parent, 0o755u32)?,
+            .Err(_) => {},
+        }
+        let b = std.bytes.of_str(content)
+        std.sys.Fs.write(plan.config_path, b) catch {
+            std.sys.IoError { kind, path } => fail CliError { message: "write $path: ${kind.message()}" }
+        }
+        minicrond.posix.chmod_path(plan.config_path, 0o600u32) catch {
+            minicrond.posix.PosixError { code, .. } => fail CliError { message: "chmod ${plan.config_path}: errno $code" }
+        }
+        write_stdout_str("created ${plan.config_path}\n")?
+        return
+    }
+
+    // Per-user config: verify home and parent dir are not symlinks and have safe ownership
+    let home_st = minicrond.posix.lstat_path(plan.run_as_home) catch {
+        minicrond.posix.PosixError { code, .. } => fail CliError { message: "stat home directory ${plan.run_as_home}: errno $code" }
+    }
+    if home_st.uid != plan.run_as_uid && home_st.uid != 0u32 {
+        fail CliError { message: "home directory ${plan.run_as_home} is owned by uid ${home_st.uid}, expected ${plan.run_as_uid} or root" }
+    }
+    let cfg_dir = std.path.join(plan.run_as_home, ".minicrond")
+    match try minicrond.posix.lstat_path(cfg_dir) {
+        .Ok(st) => {
+            if st.kind != minicrond.posix.KIND_DIR {
+                fail CliError { message: "refusing $cfg_dir: not a directory" }
+            }
+            if st.uid != plan.run_as_uid {
+                fail CliError { message: "refusing $cfg_dir: owned by uid ${st.uid}, expected ${plan.run_as_uid}" }
+            }
+        },
+        .Err(_) => {
+            std.sys.Fs.create_dir(cfg_dir) catch {
+                std.sys.IoError { kind, path } => fail CliError { message: "create directory $path: ${kind.message()}" }
+            }
+            let _ = try minicrond.posix.chmod_path(cfg_dir, 0o700u32)
+            chown_path(cfg_dir, plan.run_as_uid, plan.run_as_gid)?
+        },
+    }
+
+    match try minicrond.posix.lstat_path(plan.config_path) {
+        .Ok(st) => {
+            if st.kind != minicrond.posix.KIND_REG {
+                fail CliError { message: "refusing ${plan.config_path}: not a regular file" }
+            }
+            if st.uid != plan.run_as_uid {
+                fail CliError { message: "refusing ${plan.config_path}: owned by uid ${st.uid}, expected ${plan.run_as_uid}" }
+            }
+            let existing = read_config_bind_port_safe(plan.config_path)
+            if existing != 0 && existing != plan.port {
+                fail CliError { message: "config ${plan.config_path} already binds port $existing but ${plan.port} was requested; edit or remove the config, or retry with --port $existing" }
+            }
+            write_stdout_str("config ${plan.config_path} already exists; keeping it\n")?
+            return
+        },
+        .Err(_) => {},
+    }
+
+    let fd = std.sys.Fs.open(plan.config_path, std.sys.OpenHow.CreateNew) catch {
+        std.sys.IoError { kind, path } => fail CliError { message: "create $path: ${kind.message()}" }
+    }
+    let content_b = std.bytes.of_str(content)
+    let chmod_res = try minicrond.posix.chmod_path(plan.config_path, 0o600u32)
+    let w_res = try {
+        std.sys.Fs.write_all(fd, content_b.view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    let c_res = try std.sys.Fs.close(move fd)
+    match (chmod_res, w_res, c_res) {
+        (.Ok(()), .Ok(()), .Ok(())) => {},
+        _ => {
+            let _ = try std.sys.Fs.remove(plan.config_path)
+            fail CliError { message: "write ${plan.config_path} failed" }
+        },
+    }
+    chown_path(plan.config_path, plan.run_as_uid, plan.run_as_gid) catch {
+        CliError { message } => {
+            let _ = try std.sys.Fs.remove(plan.config_path)
+            fail CliError { message }
+        }
+    }
+    write_stdout_str("created ${plan.config_path}\n")?
+}
+
+priv fn write_unit_file(path: str, content: str, force: bool) needs { std.sys.Fs, std.sys.Stdio, minicrond.posix.Raw } fails { CliError } {
+    if path_exists(path) {
+        let existing = (try std.sys.Fs.read_text(path)).ok() ?? ""
+        if existing == content {
+            write_stdout_str("unit $path already up to date\n")?
+            return
+        }
+        if !force {
+            fail CliError { message: "$path already exists with different content; use --force to replace it" }
+        }
+    }
+    match try std.path.parent(path) {
+        .Ok(parent) => make_dir_all_with_mode(parent, 0o755u32)?,
+        .Err(_) => {},
+    }
+    let b = std.bytes.of_str(content)
+    std.sys.Fs.write(path, b) catch {
+        std.sys.IoError { kind, path: p } => fail CliError { message: "write $p: ${kind.message()}" }
+    }
+    let _ = try minicrond.posix.chmod_path(path, 0o644u32)
+}
+
+priv fn cmd_service(args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, minicrond.posix.Raw } fails { CliError } {
+    if args.len == 0 {
+        fail CliError { message: "usage: minicrond service install|uninstall [--user NAME] [--port N] [--force]" }
+    }
+    if minicrond.posix.Raw.geteuid() != 0u32 {
+        fail CliError { message: "the service command must be run as root" }
+    }
+    let sub = args[0]
+    let rest = args[1..args.len]
+    match sub {
+        "install" => cmd_service_install(rest)?,
+        "uninstall" => cmd_service_uninstall(rest)?,
+        _ => fail CliError { message: "unknown service command \"$sub\" (expected install or uninstall)" },
+    }
+}
+
+priv fn cmd_service_install(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, minicrond.posix.Raw } fails { CliError } {
+    let user_name = ""
+    let port: i64 = 0
+    let force = false
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--" {
+            i = i + 1
+            if i < args.len {
+                fail CliError { message: "unexpected argument \"${args[i]}\"" }
+            }
+            break
+        }
+        if !a.starts_with("-") || a == "-" {
+            fail CliError { message: "unexpected argument \"$a\"" }
+        }
+        let (flag_part, opt_val) = split_flag_eq(a)
+        let name = normalize_flag_name(flag_part)
+        match name {
+            "user" => {
+                match opt_val {
+                    .Some(v) => { user_name = v },
+                    .None => {
+                        if i + 1 >= args.len { fail CliError { message: "flag needs an argument: $flag_part" } }
+                        i = i + 1
+                        user_name = args[i].clone()
+                    },
+                }
+            },
+            "port" => {
+                let pstr = match opt_val {
+                    .Some(v) => v,
+                    .None => {
+                        if i + 1 >= args.len { fail CliError { message: "flag needs an argument: $flag_part" } }
+                        i = i + 1
+                        args[i].clone()
+                    },
+                }
+                let parsed = std.num.parse_i64(pstr) catch {
+                    std.Malformed { .. } => fail CliError { message: "invalid value \"$pstr\" for flag --port" },
+                    std.Overflow { .. } => fail CliError { message: "invalid value \"$pstr\" for flag --port" },
+                }
+                port = parsed
+            },
+            "force" => {
+                match opt_val {
+                    .Some(v) => {
+                        let Some(b) = parse_go_bool(v) else {
+                            fail CliError { message: "invalid boolean value \"$v\" for --force" }
+                        }
+                        force = b
+                    },
+                    .None => { force = true },
+                }
+            },
+            _ => fail CliError { message: "unknown flag \"$flag_part\"" },
+        }
+        i = i + 1
+    }
+
+    let self_raw = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => fail CliError { message: "resolve binary path: ${kind.message()}" }
+    }
+    let exec_path = (try std.path.resolve(self_raw)).ok() ?? self_raw
+    let plan = new_service_plan(user_name, port)?
+    check_service_port_conflicts(plan)?
+    write_service_config(plan)?
+
+    let unit_path = std.path.join(SYSTEM_UNIT_DIR, "${plan.unit_name}.service")
+    write_unit_file(unit_path, render_systemd_unit(plan, exec_path), force)?
+
+    run_systemctl(["daemon-reload"])?
+    run_systemctl(["enable", "--now", plan.unit_name.clone()])?
+
+    write_stdout_str("installed $unit_path\n")?
+    write_stdout_str("config ${plan.config_path} (bind 127.0.0.1:${plan.port}), data ${plan.data_dir}\n")?
+    if plan.run_as_user.is_empty() {
+        write_stdout_str("CLI note: local commands need MINICROND_DATA=$SYSTEM_DATA_DIR (or MINICROND_URL/MINICROND_TOKEN over HTTP)\n")?
+    } else {
+        write_stdout_str("the daemon runs as ${plan.run_as_user}; run CLI commands as that user\n")?
+    }
+}
+
+priv fn cmd_service_uninstall(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, minicrond.posix.Raw } fails { CliError } {
+    let user_name = ""
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--" {
+            i = i + 1
+            if i < args.len {
+                fail CliError { message: "unexpected argument \"${args[i]}\"" }
+            }
+            break
+        }
+        if !a.starts_with("-") || a == "-" {
+            fail CliError { message: "unexpected argument \"$a\"" }
+        }
+        let (flag_part, opt_val) = split_flag_eq(a)
+        let name = normalize_flag_name(flag_part)
+        if name == "user" {
+            match opt_val {
+                .Some(v) => { user_name = v },
+                .None => {
+                    if i + 1 >= args.len { fail CliError { message: "flag needs an argument: $flag_part" } }
+                    i = i + 1
+                    user_name = args[i].clone()
+                },
+            }
+        } else {
+            fail CliError { message: "unknown flag \"$flag_part\"" }
+        }
+        i = i + 1
+    }
+
+    let unit_name = SYSTEM_UNIT_NAME
+    let config_path = SYSTEM_CONFIG_PATH
+    let data_dir = SYSTEM_DATA_DIR
+    if !user_name.is_empty() {
+        if !is_valid_user_name(user_name) {
+            fail CliError { message: "invalid user name \"$user_name\"" }
+        }
+        let u = minicrond.posix.lookup_user_by_name(user_name) catch {
+            minicrond.posix.PosixError { .. } => fail CliError { message: "unknown user \"$user_name\"" }
+        }
+        unit_name = "$SYSTEM_UNIT_NAME@$user_name"
+        config_path = std.path.join(u.home, ".minicrond/config.toml")
+        data_dir = std.path.join(u.home, ".local/share/minicrond")
+    }
+
+    let unit_path = std.path.join(SYSTEM_UNIT_DIR, "$unit_name.service")
+    if !path_exists(unit_path) {
+        fail CliError { message: "no unit file at $unit_path" }
+    }
+    run_systemctl(["disable", "--now", unit_name.clone()]) catch {
+        CliError { message } => fail CliError { message: "disable and stop service $unit_name before removing unit: $message" }
+    }
+    std.sys.Fs.remove(unit_path) catch {
+        std.sys.IoError { kind, path } => fail CliError { message: "remove $path: ${kind.message()}" }
+    }
+    run_systemctl(["daemon-reload"])?
+    let _ = try run_systemctl(["reset-failed", unit_name.clone()])
+
+    write_stdout_str("removed $unit_path\n")?
+    write_stdout_str("kept config $config_path and data $data_dir; delete them manually to purge\n")?
+}

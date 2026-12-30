@@ -1,0 +1,2714 @@
+namespace minicrond.store
+
+pub const APPLICATION_ID: i64 = 1296257614
+pub const SCHEMA_VERSION: i64 = 1
+
+const WORKER_STATE_PREFIX: str = "worker_exhaustion:"
+const QUEUE_PAYLOAD_OVERHEAD: i64 = 128
+const DAY_US: i64 = 86_400_000_000
+
+const CREATE_RUN_SQL: str = "INSERT INTO runs(run_id,definition_id,job,kind,revision,definition_hash,status,end_reason,trigger,attempt,parent_run_id,scheduled_for_us,missed_count,boot_id,queued_us,ended_us,log_ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+const START_RUN_SQL: str = "UPDATE runs SET status='running',pid=?,pgid=?,process_start_id=?,started_us=? WHERE run_id=? AND status='pending'"
+const FINISH_RUN_SQL: str = "UPDATE runs SET status=?,end_reason=?,exit_code=?,signal=?,ended_us=?,log_bytes=?,log_truncated=?,user_cpu_us=?,system_cpu_us=?,peak_rss_bytes=? WHERE run_id=? AND (status IN ('pending','running') OR status=?)"
+const SET_SCHEDULE_STATE_SQL: str = "INSERT INTO schedule_state(definition_id,schedule_hash,anchor_us,last_fire_us,next_fire_us) VALUES(?,?,?,?,?) ON CONFLICT(definition_id) DO UPDATE SET schedule_hash=excluded.schedule_hash,anchor_us=excluded.anchor_us,last_fire_us=excluded.last_fire_us,next_fire_us=excluded.next_fire_us"
+const RECORD_ALERT_SQL: str = "INSERT INTO alert_deliveries(run_id,channel,status,attempts,last_error,updated_us) VALUES(?,?,?,?,?,?) ON CONFLICT(run_id,channel) DO UPDATE SET status=excluded.status,attempts=excluded.attempts,last_error=excluded.last_error,updated_us=excluded.updated_us WHERE excluded.updated_us >= alert_deliveries.updated_us"
+const HISTORY_SYNC_SQL: str = "INSERT INTO meta(key,value) VALUES('history_synced_us',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+const SELECT_RUN_COLS: str = "SELECT run_id,definition_id,job,kind,revision,definition_hash,status,COALESCE(end_reason,''),trigger,attempt,COALESCE(parent_run_id,''),scheduled_for_us,missed_count,COALESCE(boot_id,''),COALESCE(pid,0),COALESCE(pgid,0),COALESCE(process_start_id,''),exit_code,COALESCE(signal,''),queued_us,started_us,ended_us,COALESCE(log_ref,''),log_bytes,log_truncated,user_cpu_us,system_cpu_us,peak_rss_bytes FROM runs"
+
+@derive(Copy, Eq, Show)
+pub enum StoreErrorKind {
+    RevisionConflict,
+    ReadOnly,
+    IdempotencyConflict,
+    IdempotencyKeyExists,
+    InvalidTransition,
+    QueueFull,
+    QueueDuplicate,
+    UnknownAlertChannel,
+    AlertChannelReferenced,
+    AlertChannelLimit,
+    NotFound,
+    UnsupportedSchema,
+    Constraint,
+    Validation,
+    Db,
+}
+
+@derive(Eq, Show)
+pub struct StoreError {
+    pub kind: StoreErrorKind
+    pub message: str
+}
+
+pub fn store_err(kind: StoreErrorKind, message: str) -> StoreError {
+    StoreError { kind, message: message.clone() }
+}
+
+pub fn from_db_error(e: minicrond.sqlite.DbError) -> StoreError {
+    let kind = if e.is_unsupported_schema {
+        StoreErrorKind.UnsupportedSchema
+    } else if e.is_not_found {
+        StoreErrorKind.NotFound
+    } else if e.is_constraint {
+        StoreErrorKind.Constraint
+    } else {
+        StoreErrorKind.Db
+    }
+    StoreError { kind, message: e.message.clone() }
+}
+
+priv fn from_bsqlite(op: str, e: bsqlite.Error, db: bsqlite.Database) -> StoreError {
+    from_db_error(minicrond.sqlite.db_err_with(op, e, db))
+}
+
+@derive(Copy, Eq)
+pub struct QueueLimits {
+    pub max_items: i64 = 100
+    pub max_per_job: i64 = 10
+    pub max_bytes: i64 = 1_048_576
+    pub max_age_us: i64 = 3_600_000_000
+}
+
+@derive(Eq)
+pub struct Idempotency {
+    pub principal: str = ""
+    pub operation: str = ""
+    pub key: str = ""
+    pub request_hash: str = ""
+}
+
+@derive(Copy, Eq)
+pub struct QueueStats {
+    pub depth: i64 = 0
+    pub bytes: i64 = 0
+    pub oldest_us: i64 = 0
+}
+
+@derive(Eq)
+pub struct QueueItem {
+    pub seq: i64 = 0
+    pub run_id: str = ""
+    pub definition_id: i64 = 0
+    pub expires_us: i64 = 0
+}
+
+@derive(Eq)
+pub struct AlertUpdate {
+    pub run_id: str = ""
+    pub channel: str = ""
+    pub status: str = ""
+    pub attempts: i64 = 0
+    pub last_error: str = ""
+    pub at_us: i64 = 0
+}
+
+@derive(Eq)
+pub struct ScheduleState {
+    pub anchor_us: i64 = 0
+    pub last_fire_us: Option<i64> = .None
+    pub next_fire_us: Option<i64> = .None
+    pub schedule_hash: str = ""
+}
+
+@derive(Eq)
+pub struct RetentionCursor {
+    pub id: str = ""
+    pub sort_us: i64 = 0
+}
+
+@derive(Eq)
+pub struct RunMetrics {
+    pub total: i64 = 0
+    pub succeeded: i64 = 0
+    pub failed: i64 = 0
+    pub active: i64 = 0
+    pub queued: i64 = 0
+    pub duration_p50_ms: Option<i64> = .None
+    pub duration_p95_ms: Option<i64> = .None
+    pub jobs: Vec<JobMetrics> = []
+    pub buckets: Vec<BucketMetrics> = []
+}
+
+@derive(Eq)
+pub struct JobMetrics {
+    pub name: str = ""
+    pub total: i64 = 0
+    pub succeeded: i64 = 0
+    pub failed: i64 = 0
+    pub active: i64 = 0
+    pub duration_p50_ms: Option<i64> = .None
+    pub duration_p95_ms: Option<i64> = .None
+}
+
+@derive(Copy, Eq)
+pub struct BucketMetrics {
+    pub success: i64 = 0
+    pub failure: i64 = 0
+    pub active: i64 = 0
+    pub queued: i64 = 0
+    pub duration_p50_ms: Option<i64> = .None
+    pub duration_p95_ms: Option<i64> = .None
+}
+
+@derive(Copy, Eq)
+pub struct PoolStats {
+    pub writer_ops: u64 = 0
+    pub reader_ops: u64 = 0
+    pub read_only: bool = false
+    pub sync_full: bool = true
+    pub deferred_sync: bool = false
+    pub history_dirty: bool = false
+    pub history_failing: bool = false
+    pub relaxed_writes: u64 = 0
+    pub history_syncs: u64 = 0
+    pub history_sync_failures: u64 = 0
+}
+
+priv struct StoreCounters {
+    writer_ops: u64 = 0
+    reader_ops: u64 = 0
+    relaxed_writes: u64 = 0
+    history_syncs: u64 = 0
+    history_sync_failures: u64 = 0
+}
+
+pub linear struct Store {
+    priv writer: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>
+    priv reader: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>
+    priv read_only: bool
+    priv sync_full: bool
+    priv deferred_sync: bool
+    priv history_dirty: std.sync.Shared<std.sync.Atomic<bool>>
+    priv history_failing: std.sync.Shared<std.sync.Atomic<bool>>
+    priv counters: std.sync.Shared<std.sync.Mutex<StoreCounters>>
+    priv data_dir: str
+}
+
+priv fn schema_ddl() -> Vec<str> {
+    [
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        "CREATE TABLE definitions (definition_id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL CHECK(kind IN ('job','worker')), spec TEXT NOT NULL, spec_hash TEXT NOT NULL, revision INTEGER NOT NULL, enabled INTEGER NOT NULL, source TEXT NOT NULL DEFAULT '', created_us INTEGER NOT NULL, updated_us INTEGER NOT NULL, deleted_us INTEGER)",
+        "CREATE TABLE definition_revisions (definition_id INTEGER NOT NULL REFERENCES definitions(definition_id), revision INTEGER NOT NULL, spec TEXT NOT NULL, spec_hash TEXT NOT NULL, actor TEXT NOT NULL, at_us INTEGER NOT NULL, PRIMARY KEY(definition_id, revision))",
+        "CREATE TABLE runs (run_id TEXT PRIMARY KEY, definition_id INTEGER NOT NULL REFERENCES definitions(definition_id), job TEXT NOT NULL, kind TEXT NOT NULL, revision INTEGER NOT NULL, definition_hash TEXT NOT NULL, status TEXT NOT NULL, end_reason TEXT, trigger TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1, parent_run_id TEXT, scheduled_for_us INTEGER, missed_count INTEGER NOT NULL DEFAULT 0, boot_id TEXT, pid INTEGER, pgid INTEGER, process_start_id TEXT, exit_code INTEGER, signal TEXT, queued_us INTEGER NOT NULL, started_us INTEGER, ended_us INTEGER, log_ref TEXT, log_bytes INTEGER NOT NULL DEFAULT 0, log_truncated INTEGER NOT NULL DEFAULT 0, user_cpu_us INTEGER, system_cpu_us INTEGER, peak_rss_bytes INTEGER)",
+        "CREATE INDEX idx_runs_job_time ON runs(job, queued_us DESC)",
+        "CREATE INDEX idx_runs_time ON runs(queued_us DESC)",
+        "CREATE INDEX idx_runs_end_time ON runs(ended_us DESC)",
+        "CREATE INDEX idx_runs_retention ON runs(definition_id, ended_us DESC, run_id DESC) WHERE status IN ('succeeded','failed','timeout','stopped','interrupted','skipped','missed')",
+        "CREATE INDEX idx_runs_active ON runs(status) WHERE status IN ('queued','pending','running')",
+        "CREATE UNIQUE INDEX idx_runs_schedule_occurrence ON runs(definition_id, scheduled_for_us) WHERE trigger='schedule' AND scheduled_for_us IS NOT NULL",
+        "CREATE TABLE schedule_state (definition_id INTEGER PRIMARY KEY REFERENCES definitions(definition_id), schedule_hash TEXT NOT NULL, anchor_us INTEGER NOT NULL, last_fire_us INTEGER, next_fire_us INTEGER)",
+        "CREATE TABLE audit (id INTEGER PRIMARY KEY, at_us INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, before TEXT, after TEXT)",
+        "CREATE TABLE idempotency (principal TEXT NOT NULL, operation TEXT NOT NULL, key TEXT NOT NULL, request_hash TEXT NOT NULL, run_id TEXT NOT NULL, created_us INTEGER NOT NULL, PRIMARY KEY(principal,operation,key))",
+        "CREATE INDEX idx_idempotency_run_time ON idempotency(run_id,created_us)",
+        "CREATE TABLE alert_deliveries (run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE, channel TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_us INTEGER NOT NULL, PRIMARY KEY(run_id,channel))",
+        "CREATE INDEX idx_alert_deliveries_status ON alert_deliveries(status,updated_us)",
+        "CREATE TABLE exec_queue (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL UNIQUE REFERENCES runs(run_id) ON DELETE CASCADE, definition_id INTEGER NOT NULL, enqueued_us INTEGER NOT NULL, expires_us INTEGER NOT NULL, payload_bytes INTEGER NOT NULL)",
+        "CREATE INDEX idx_exec_queue_definition ON exec_queue(definition_id, seq)",
+        "CREATE INDEX idx_exec_queue_expiry ON exec_queue(expires_us)",
+        "CREATE TABLE alert_channels (name TEXT PRIMARY KEY, type TEXT NOT NULL, bot_token TEXT NOT NULL, chat_id TEXT NOT NULL, disable_notification INTEGER NOT NULL, batch_window INTEGER NOT NULL, notify_on TEXT NOT NULL DEFAULT 'failed,timeout,exhausted')",
+    ]
+}
+
+priv fn now_us_clock() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000
+}
+
+pub fn Store.open(
+    data_dir: str,
+    sync_mode: str,
+    force_commit_sync: bool,
+) -> Store needs { std.sys.Fs, minicrond.posix.Raw } fails { StoreError } {
+    if !(std.sys.Fs.exists(data_dir) ?? false) {
+        std.sys.Fs.make_dir_all(data_dir) catch {
+            e => fail store_err(StoreErrorKind.Db, "create metadata directory: ${e.path}"),
+        }
+    }
+    minicrond.sqlite.make_private_file(data_dir)
+    let path = std.path.join(data_dir, "minicrond.db")
+    let sync_full = minicrond.sqlite.sync_is_full(sync_mode)
+    let deferred_sync = sync_full && !force_commit_sync
+
+    let writer_attempt = try open_and_init_writer(path, sync_mode)
+    match move writer_attempt {
+        .Ok(wdb) => {
+            let reader_attempt = try minicrond.sqlite.open_reader(path)
+            match move reader_attempt {
+                .Ok(rdb) => {
+                    minicrond.sqlite.make_private_file(path)
+                    minicrond.sqlite.make_private_file("$path-wal")
+                    minicrond.sqlite.make_private_file("$path-shm")
+                    Store {
+                        writer: std.sync.Shared.new_mutex(move wdb),
+                        reader: std.sync.Shared.new_mutex(move rdb),
+                        read_only: false,
+                        sync_full,
+                        deferred_sync,
+                        history_dirty: std.sync.Shared.new_atomic(false),
+                        history_failing: std.sync.Shared.new_atomic(false),
+                        counters: std.sync.Shared.new_mutex(StoreCounters {}),
+                        data_dir: data_dir.clone(),
+                    }
+                },
+                .Err(re) => {
+                    wdb.close()
+                    fail from_db_error(re)
+                },
+            }
+        },
+        .Err(we) => {
+            if we.is_unsupported_schema {
+                fail from_db_error(we)
+            }
+            open_read_only_fallback(path, data_dir, we)?
+        },
+    }
+}
+
+priv fn open_and_init_writer(path: str, sync_mode: str) -> bsqlite.Database needs { std.sys.Fs } fails { minicrond.sqlite.DbError } {
+    let db = minicrond.sqlite.open_writer(path, sync_mode)?
+    let init_res = try init_schema_on_db(mut db)
+    match init_res {
+        .Ok(_) => db,
+        .Err(e) => {
+            db.close()
+            fail e
+        },
+    }
+}
+
+priv fn init_schema_on_db(mut db: bsqlite.Database) needs { std.sys.Fs } fails { minicrond.sqlite.DbError } {
+    let _ = db.exec("PRAGMA journal_mode=WAL") catch {
+        e => fail minicrond.sqlite.db_err_with("pragma journal_mode=WAL", e, db),
+    }
+    let ddl = schema_ddl()
+    minicrond.sqlite.ensure_schema(mut db, "metadata", APPLICATION_ID, SCHEMA_VERSION, ddl)?
+    let _ = try db.exec("DROP INDEX IF EXISTS idx_runs_definition_terminal")
+}
+
+priv fn open_read_only_fallback(
+    path: str,
+    data_dir: str,
+    cause: minicrond.sqlite.DbError,
+) -> Store needs { std.sys.Fs } fails { StoreError } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail from_db_error(cause)
+    }
+    let db = minicrond.sqlite.open_immutable(path) catch {
+        re => fail store_err(StoreErrorKind.Db, "${cause.message}; read-only fallback: ${re.message}"),
+    }
+    let check_res = try verify_ro_schema(mut db)
+    match check_res {
+        .Ok(_) => {
+            let shared_db = std.sync.Shared.new_mutex(move db)
+            let reader_db = shared_db.share()
+            Store {
+                writer: move shared_db,
+                reader: move reader_db,
+                read_only: true,
+                sync_full: false,
+                deferred_sync: false,
+                history_dirty: std.sync.Shared.new_atomic(false),
+                history_failing: std.sync.Shared.new_atomic(false),
+                counters: std.sync.Shared.new_mutex(StoreCounters {}),
+                data_dir: data_dir.clone(),
+            }
+        },
+        .Err(ce) => {
+            db.close()
+            if ce.is_unsupported_schema {
+                fail from_db_error(ce)
+            }
+            fail store_err(StoreErrorKind.Db, "${cause.message}; read-only fallback: ${ce.message}")
+        },
+    }
+}
+
+priv fn verify_ro_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { minicrond.sqlite.DbError } {
+    let (got_app, got_ver) = minicrond.sqlite.schema_id(mut db)?
+    minicrond.sqlite.check_schema("metadata", APPLICATION_ID, SCHEMA_VERSION, got_app, got_ver)?
+}
+
+pub fn Store.share(s: Store) -> Store {
+    Store {
+        writer: s.writer.share(),
+        reader: s.reader.share(),
+        read_only: s.read_only,
+        sync_full: s.sync_full,
+        deferred_sync: s.deferred_sync,
+        history_dirty: s.history_dirty.share(),
+        history_failing: s.history_failing.share(),
+        counters: s.counters.share(),
+        data_dir: s.data_dir.clone(),
+    }
+}
+
+pub fn Store.release(move s: Store) needs { std.sys.Fs } {
+    let Store { writer, reader, history_dirty, history_failing, counters, .. } = move s
+    std.sync.Shared.release_mutex_with(move reader, { move db => db.close() })
+    std.sync.Shared.release_mutex_with(move writer, { move db => db.close() })
+    std.sync.Shared.release_atomic(move history_dirty)
+    std.sync.Shared.release_atomic(move history_failing)
+    std.sync.Shared.release_mutex(move counters)
+}
+
+pub fn Store.close(move s: Store, now_us: i64 = 0) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let flush_ts = if now_us != 0 { now_us } else { now_us_clock() }
+    let flush_res = try s.flush_history_sync(flush_ts)
+    if !s.read_only {
+        let _ = std.sync.Shared.with_mutex(s.writer, { mut db =>
+            let _ = try db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+        })
+    }
+    Store.release(move s)
+    if flush_res is .Err(e) {
+        fail e
+    }
+}
+
+pub fn Store.is_read_only(s: Store) -> bool { s.read_only }
+pub fn Store.is_sync_full(s: Store) -> bool { s.sync_full }
+pub fn Store.is_deferred_sync(s: Store) -> bool { s.deferred_sync }
+pub fn Store.data_dir(s: Store) -> str { s.data_dir.clone() }
+
+pub fn Store.is_history_dirty(s: Store) -> bool {
+    std.sync.Shared.with(s.history_dirty, { a => a.load(std.sync.Ordering.SeqCst) })
+}
+
+pub fn Store.pool_stats(s: Store) -> PoolStats {
+    let dirty = std.sync.Shared.with(s.history_dirty, { a => a.load(std.sync.Ordering.SeqCst) })
+    let failing = std.sync.Shared.with(s.history_failing, { a => a.load(std.sync.Ordering.SeqCst) })
+    let c = std.sync.Shared.with_mutex(s.counters, { mut st =>
+        PoolStats {
+            writer_ops: st.writer_ops,
+            reader_ops: st.reader_ops,
+            read_only: s.read_only,
+            sync_full: s.sync_full,
+            deferred_sync: s.deferred_sync,
+            history_dirty: dirty,
+            history_failing: failing,
+            relaxed_writes: st.relaxed_writes,
+            history_syncs: st.history_syncs,
+            history_sync_failures: st.history_sync_failures,
+        }
+    })
+    c
+}
+
+@inline
+priv fn with_writer<R>(
+    s: Store,
+    body: (mut bsqlite.Database) -> R fails E,
+) -> R fails E {
+    std.sync.Shared.with_mutex(s.counters, { mut st => st.writer_ops = st.writer_ops + 1 })
+    std.sync.Shared.with_mutex(s.writer, body)?
+}
+
+@inline
+priv fn with_reader<R>(
+    s: Store,
+    body: (mut bsqlite.Database) -> R fails E,
+) -> R fails E {
+    std.sync.Shared.with_mutex(s.counters, { mut st => st.reader_ops = st.reader_ops + 1 })
+    std.sync.Shared.with_mutex(s.reader, body)?
+}
+
+priv fn tx_begin(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError } {
+    let _ = db.exec("BEGIN IMMEDIATE") catch {
+        e => fail from_bsqlite("begin immediate", e, db),
+    }
+}
+
+priv fn tx_commit(mut db: bsqlite.Database, mut committed: bool) needs { std.sys.Fs } fails { StoreError } {
+    let _ = db.exec("COMMIT") catch {
+        e => fail from_bsqlite("commit", e, db),
+    }
+    committed = true
+}
+
+priv fn tx_rollback_if_open(mut db: bsqlite.Database, committed: bool) needs { std.sys.Fs } {
+    if !committed && db.is_in_transaction() {
+        let _ = try db.exec("ROLLBACK")
+    }
+}
+
+priv fn exec_relaxed(
+    s: Store,
+    op: str,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    if !s.sync_full || s.read_only {
+        return with_writer(s, { mut db =>
+            db.exec_params(sql, params) catch {
+                e => fail from_bsqlite(op, e, db),
+            }
+        })?
+    }
+    let attempted = false
+    let res = try with_writer(s, { mut db =>
+        let _ = db.exec("PRAGMA synchronous=NORMAL") catch {
+            e => fail from_bsqlite("relax synchronous", e, db),
+        }
+        attempted = true
+        let exec_res = try db.exec_params(sql, params)
+        let restore_res = try db.exec("PRAGMA synchronous=FULL")
+        match exec_res {
+            .Err(e) => fail from_bsqlite(op, e, db),
+            .Ok(n) => {
+                if restore_res is .Err(re) {
+                    fail from_bsqlite("restore synchronous=FULL", re, db)
+                }
+                n
+            },
+        }
+    })
+    if attempted && s.deferred_sync {
+        std.sync.Shared.with(s.history_dirty, { a => a.store(true, std.sync.Ordering.SeqCst) })
+    }
+    match res {
+        .Ok(n) => n,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn exec_history(
+    s: Store,
+    synced: bool,
+    op: str,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    if synced || !s.deferred_sync {
+        return with_writer(s, { mut db =>
+            db.exec_params(sql, params) catch {
+                e => fail from_bsqlite(op, e, db),
+            }
+        })?
+    }
+    let res = try exec_relaxed(s, op, sql, params)
+    std.sync.Shared.with_mutex(s.counters, { mut st => st.relaxed_writes = st.relaxed_writes + 1 })
+    match res {
+        .Ok(n) => n,
+        .Err(err) => fail err,
+    }
+}
+
+pub fn Store.flush_history_sync(s: Store, now_us: i64) needs { std.sys.Fs } fails { StoreError } {
+    if !s.deferred_sync || s.read_only {
+        return
+    }
+    let was_dirty = std.sync.Shared.with(s.history_dirty, { a => a.swap(false, std.sync.Ordering.SeqCst) })
+    if !was_dirty {
+        return
+    }
+    let ts_text = "$now_us"
+    let params = [minicrond.sqlite.val_text(ts_text)]
+    let res = try with_writer(s, { mut db =>
+        db.exec_params(HISTORY_SYNC_SQL, params) catch {
+            e => fail from_bsqlite("sync deferred run history", e, db),
+        }
+    })
+    match res {
+        .Ok(_) => {
+            std.sync.Shared.with(s.history_failing, { a => a.store(false, std.sync.Ordering.SeqCst) })
+            std.sync.Shared.with_mutex(s.counters, { mut st => st.history_syncs = st.history_syncs + 1 })
+        },
+        .Err(err) => {
+            std.sync.Shared.with(s.history_dirty, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            std.sync.Shared.with(s.history_failing, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            std.sync.Shared.with_mutex(s.counters, { mut st => st.history_sync_failures = st.history_sync_failures + 1 })
+            fail err
+        },
+    }
+}
+
+pub fn Store.ping(s: Store) needs { std.sys.Fs } fails { StoreError } {
+    let _ = with_writer(s, { mut db =>
+        db.query("SELECT 1") catch {
+            e => fail from_bsqlite("ping", e, db),
+        }
+    })?
+}
+
+pub fn Store.schema_version(s: Store) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    with_writer(s, { mut db =>
+        let rs = db.query("PRAGMA user_version") catch {
+            e => fail from_bsqlite("schema version", e, db),
+        }
+        if rs.is_empty() { 0 } else { minicrond.sqlite.cell_i64(rs, 0, 0) catch { e => fail from_db_error(e) } }
+    })?
+}
+
+pub fn Store.meta_get(s: Store, key: str) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let params = [minicrond.sqlite.val_text(key)]
+    with_writer(s, { mut db =>
+        let rs = db.query_params("SELECT value FROM meta WHERE key=?", params) catch {
+            e => fail from_bsqlite("meta get", e, db),
+        }
+        if rs.is_empty() {
+            .None
+        } else {
+            let v = minicrond.sqlite.cell_str(rs, 0, 0) catch { e => fail from_db_error(e) }
+            .Some(v)
+        }
+    })?
+}
+
+pub fn Store.meta_set(s: Store, key: str, val: str) needs { std.sys.Fs } fails { StoreError } {
+    let params = [minicrond.sqlite.val_text(key), minicrond.sqlite.val_text(val)]
+    let _ = with_writer(s, { mut db =>
+        db.exec_params("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params) catch {
+            e => fail from_bsqlite("meta set", e, db),
+        }
+    })?
+}
+
+// ---------- Definitions ----------
+
+priv fn decode_def_row(
+    rs: bsqlite.RowSet,
+    row: u64,
+    with_source: bool,
+) -> minicrond.model.Definition fails { StoreError } {
+    let id = minicrond.sqlite.cell_i64(rs, row, 0) catch { e => fail from_db_error(e) }
+    let raw = minicrond.sqlite.cell_str(rs, row, 1) catch { e => fail from_db_error(e) }
+    let rev = minicrond.sqlite.cell_i64(rs, row, 2) catch { e => fail from_db_error(e) }
+    let enabled = minicrond.sqlite.cell_bool(rs, row, 3) catch { e => fail from_db_error(e) }
+    let d = minicrond.model.decode_definition_json(raw) catch {
+        e => fail store_err(StoreErrorKind.Db, "decode definition json: expected ${e.expected}"),
+    }
+    d.id = id
+    d.revision = rev
+    d.enabled = .Some(enabled)
+    if with_source {
+        d.source = minicrond.sqlite.cell_str_or_empty(rs, row, 4) catch { e => fail from_db_error(e) }
+    }
+    d
+}
+
+priv fn query_definitions(mut db: bsqlite.Database) -> Vec<minicrond.model.Definition> needs { std.sys.Fs } fails { StoreError } {
+    let rs = db.query("SELECT definition_id,spec,revision,enabled,source FROM definitions WHERE deleted_us IS NULL ORDER BY name") catch {
+        e => fail from_bsqlite("list definitions", e, db),
+    }
+    let out: Vec<minicrond.model.Definition> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        out.push(decode_def_row(rs, i, true)?)
+    }
+    out
+}
+
+pub fn Store.definitions(s: Store) -> Vec<minicrond.model.Definition> needs { std.sys.Fs } fails { StoreError } {
+    with_writer(s, { mut db => query_definitions(mut db)? })?
+}
+
+pub fn Store.read_definitions(s: Store) -> Vec<minicrond.model.Definition> needs { std.sys.Fs } fails { StoreError } {
+    with_reader(s, { mut db => query_definitions(mut db)? })?
+}
+
+pub fn Store.retention_definitions(s: Store) -> Vec<minicrond.model.Definition> needs { std.sys.Fs } fails { StoreError } {
+    with_reader(s, { mut db =>
+        let rs = db.query("SELECT definition_id,spec,revision,enabled FROM definitions ORDER BY name") catch {
+            e => fail from_bsqlite("list retention definitions", e, db),
+        }
+        let out: Vec<minicrond.model.Definition> = Vec.with_capacity(rs.len())
+        for i in 0u64..rs.len() {
+            out.push(decode_def_row(rs, i, false)?)
+        }
+        out
+    })?
+}
+
+priv fn query_definition(mut db: bsqlite.Database, name: str) -> (minicrond.model.Definition, str) needs { std.sys.Fs } fails { StoreError } {
+    let params = [minicrond.sqlite.val_text(name)]
+    let rs = db.query_params("SELECT definition_id,spec,spec_hash,revision,enabled,source FROM definitions WHERE name=? AND deleted_us IS NULL", params) catch {
+        e => fail from_bsqlite("get definition", e, db),
+    }
+    if rs.is_empty() {
+        fail store_err(StoreErrorKind.NotFound, "definition not found: $name")
+    }
+    let id = minicrond.sqlite.cell_i64(rs, 0, 0) catch { e => fail from_db_error(e) }
+    let raw = minicrond.sqlite.cell_str(rs, 0, 1) catch { e => fail from_db_error(e) }
+    let hash = minicrond.sqlite.cell_str(rs, 0, 2) catch { e => fail from_db_error(e) }
+    let rev = minicrond.sqlite.cell_i64(rs, 0, 3) catch { e => fail from_db_error(e) }
+    let enabled = minicrond.sqlite.cell_bool(rs, 0, 4) catch { e => fail from_db_error(e) }
+    let source = minicrond.sqlite.cell_str_or_empty(rs, 0, 5) catch { e => fail from_db_error(e) }
+    let d = minicrond.model.decode_definition_json(raw) catch {
+        e => fail store_err(StoreErrorKind.Db, "decode definition json: expected ${e.expected}"),
+    }
+    d.id = id
+    d.revision = rev
+    d.source = source
+    d.enabled = .Some(enabled)
+    (d, hash)
+}
+
+pub fn Store.definition(s: Store, name: str) -> (minicrond.model.Definition, str) needs { std.sys.Fs } fails { StoreError } {
+    with_writer(s, { mut db => query_definition(mut db, name)? })?
+}
+
+pub fn Store.read_definition(s: Store, name: str) -> (minicrond.model.Definition, str) needs { std.sys.Fs } fails { StoreError } {
+    with_reader(s, { mut db => query_definition(mut db, name)? })?
+}
+
+priv fn validate_alert_references_tx(mut db: bsqlite.Database, d: minicrond.model.Definition) needs { std.sys.Fs } fails { StoreError } {
+    let seen: Set<str> = Set.new()
+    for name in d.alerts {
+        if seen.contains(name) {
+            fail store_err(StoreErrorKind.UnknownAlertChannel, "unknown or duplicate alert channel: ${d.name}.alerts")
+        }
+        let _ = seen.insert(name.clone())
+        let params = [minicrond.sqlite.val_text(name)]
+        let rs = db.query_params("SELECT 1 FROM alert_channels WHERE name=?", params) catch {
+            e => fail from_bsqlite("validate alert channel", e, db),
+        }
+        if rs.is_empty() {
+            fail store_err(StoreErrorKind.UnknownAlertChannel, "unknown or duplicate alert channel: ${d.name}.alerts: $name")
+        }
+    }
+}
+
+priv fn drop_definition_queued_tx(mut db: bsqlite.Database, def_id: i64, reason: str, now_us: i64) needs { std.sys.Fs } fails { StoreError } {
+    let p1 = [minicrond.sqlite.val_text(reason), minicrond.sqlite.val_int(now_us), minicrond.sqlite.val_int(def_id)]
+    let _ = db.exec_params("UPDATE runs SET status='skipped',end_reason=?,ended_us=? WHERE status='queued' AND run_id IN (SELECT run_id FROM exec_queue WHERE definition_id=?)", p1) catch {
+        e => fail from_bsqlite("drop definition queued runs", e, db),
+    }
+    let p2 = [minicrond.sqlite.val_int(def_id)]
+    let _ = db.exec_params("DELETE FROM exec_queue WHERE definition_id=?", p2) catch {
+        e => fail from_bsqlite("delete definition exec_queue", e, db),
+    }
+}
+
+pub fn Store.put_definition(
+    s: Store,
+    d: minicrond.model.Definition,
+    expected_rev: i64,
+    create_only: bool,
+    actor: str,
+) -> minicrond.model.Definition needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let def_copy = d.clone()
+    def_copy.source = ""
+    let (raw, hash) = minicrond.model.canonical_definition(def_copy)
+    let now_us = now_us_clock()
+    let (id, rev) = with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        validate_alert_references_tx(mut db, def_copy)?
+        let p_sel = [minicrond.sqlite.val_text(def_copy.name)]
+        let rs = db.query_params("SELECT definition_id,revision,spec,deleted_us,source FROM definitions WHERE name=?", p_sel) catch {
+            e => fail from_bsqlite("lookup definition", e, db),
+        }
+        let cur_id: i64 = 0
+        let cur_rev: i64 = 0
+        let before = ""
+        if rs.is_empty() {
+            let p_ins = [
+                minicrond.sqlite.val_text(def_copy.name),
+                minicrond.sqlite.val_text(def_copy.kind),
+                minicrond.sqlite.val_text(raw),
+                minicrond.sqlite.val_text(hash),
+                minicrond.sqlite.val_bool(def_copy.is_enabled()),
+                minicrond.sqlite.val_int(now_us),
+                minicrond.sqlite.val_int(now_us),
+            ]
+            let _ = db.exec_params("INSERT INTO definitions(name,kind,spec,spec_hash,revision,enabled,created_us,updated_us) VALUES(?,?,?,?,1,?,?,?)", p_ins) catch {
+                e => fail from_bsqlite("insert definition", e, db),
+            }
+            cur_id = db.last_insert_rowid()
+            cur_rev = 1
+        } else {
+            cur_id = minicrond.sqlite.cell_i64(rs, 0, 0) catch { e => fail from_db_error(e) }
+            cur_rev = minicrond.sqlite.cell_i64(rs, 0, 1) catch { e => fail from_db_error(e) }
+            before = minicrond.sqlite.cell_str_or_empty(rs, 0, 2) catch { e => fail from_db_error(e) }
+            let deleted = minicrond.sqlite.cell_opt_i64(rs, 0, 3) catch { e => fail from_db_error(e) }
+            let source = minicrond.sqlite.cell_str_or_empty(rs, 0, 4) catch { e => fail from_db_error(e) }
+            if source == "config" {
+                fail store_err(StoreErrorKind.ReadOnly, "config-owned definition is read-only")
+            }
+            if create_only {
+                fail store_err(StoreErrorKind.RevisionConflict, "revision conflict: definition name ${def_copy.name} already exists")
+            }
+            if deleted.is_none() && expected_rev != 0 && expected_rev != cur_rev {
+                fail store_err(StoreErrorKind.RevisionConflict, "revision conflict: expected $expected_rev, current $cur_rev")
+            }
+            if deleted.is_some() && expected_rev != 0 {
+                fail store_err(StoreErrorKind.RevisionConflict, "revision conflict: definition was deleted")
+            }
+            cur_rev = cur_rev + 1
+            let p_upd = [
+                minicrond.sqlite.val_text(def_copy.kind),
+                minicrond.sqlite.val_text(raw),
+                minicrond.sqlite.val_text(hash),
+                minicrond.sqlite.val_int(cur_rev),
+                minicrond.sqlite.val_bool(def_copy.is_enabled()),
+                minicrond.sqlite.val_int(now_us),
+                minicrond.sqlite.val_int(cur_id),
+            ]
+            let _ = db.exec_params("UPDATE definitions SET kind=?,spec=?,spec_hash=?,revision=?,enabled=?,updated_us=?,deleted_us=NULL WHERE definition_id=?", p_upd) catch {
+                e => fail from_bsqlite("update definition", e, db),
+            }
+            if !def_copy.is_enabled() {
+                drop_definition_queued_tx(mut db, cur_id, "definition_disabled", now_us)?
+            }
+        }
+        let p_rev = [
+            minicrond.sqlite.val_int(cur_id),
+            minicrond.sqlite.val_int(cur_rev),
+            minicrond.sqlite.val_text(raw),
+            minicrond.sqlite.val_text(hash),
+            minicrond.sqlite.val_text(actor),
+            minicrond.sqlite.val_int(now_us),
+        ]
+        let _ = db.exec_params("INSERT INTO definition_revisions(definition_id,revision,spec,spec_hash,actor,at_us) VALUES(?,?,?,?,?,?)", p_rev) catch {
+            e => fail from_bsqlite("insert definition_revisions", e, db),
+        }
+        let p_aud = [
+            minicrond.sqlite.val_int(now_us),
+            minicrond.sqlite.val_text(actor),
+            minicrond.sqlite.val_text("update"),
+            minicrond.sqlite.val_text(def_copy.name),
+            minicrond.sqlite.val_text(before),
+            minicrond.sqlite.val_text(raw),
+        ]
+        let _ = db.exec_params("INSERT INTO audit(at_us,actor,action,target,before,after) VALUES(?,?,?,?,?,?)", p_aud) catch {
+            e => fail from_bsqlite("insert audit", e, db),
+        }
+        tx_commit(mut db, mut committed)?
+        (cur_id, cur_rev)
+    })?
+    def_copy.id = id
+    def_copy.revision = rev
+    def_copy
+}
+
+pub fn Store.import_definitions(
+    s: Store,
+    defs: [minicrond.model.Definition],
+    actor: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let now_us = now_us_clock()
+    with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        for d in defs {
+            validate_alert_references_tx(mut db, d)?
+            let def_copy = d.clone()
+            def_copy.source = ""
+            let (raw, hash) = minicrond.model.canonical_definition(def_copy)
+            let p_sel = [minicrond.sqlite.val_text(def_copy.name)]
+            let rs = db.query_params("SELECT definition_id,revision,spec,deleted_us,source FROM definitions WHERE name=?", p_sel) catch {
+                e => fail from_bsqlite("lookup import definition", e, db),
+            }
+            let cur_id: i64 = 0
+            let cur_rev: i64 = 0
+            let before = ""
+            if rs.is_empty() {
+                let p_ins = [
+                    minicrond.sqlite.val_text(def_copy.name),
+                    minicrond.sqlite.val_text(def_copy.kind),
+                    minicrond.sqlite.val_text(raw),
+                    minicrond.sqlite.val_text(hash),
+                    minicrond.sqlite.val_bool(def_copy.is_enabled()),
+                    minicrond.sqlite.val_int(now_us),
+                    minicrond.sqlite.val_int(now_us),
+                ]
+                let _ = db.exec_params("INSERT INTO definitions(name,kind,spec,spec_hash,revision,enabled,created_us,updated_us) VALUES(?,?,?,?,1,?,?,?)", p_ins) catch {
+                    e => fail from_bsqlite("insert imported definition", e, db),
+                }
+                cur_id = db.last_insert_rowid()
+                cur_rev = 1
+            } else {
+                cur_id = minicrond.sqlite.cell_i64(rs, 0, 0) catch { e => fail from_db_error(e) }
+                cur_rev = minicrond.sqlite.cell_i64(rs, 0, 1) catch { e => fail from_db_error(e) }
+                before = minicrond.sqlite.cell_str_or_empty(rs, 0, 2) catch { e => fail from_db_error(e) }
+                let source = minicrond.sqlite.cell_str_or_empty(rs, 0, 4) catch { e => fail from_db_error(e) }
+                if source == "config" {
+                    fail store_err(StoreErrorKind.ReadOnly, "config-owned definition is read-only")
+                }
+                cur_rev = cur_rev + 1
+                let p_upd = [
+                    minicrond.sqlite.val_text(def_copy.kind),
+                    minicrond.sqlite.val_text(raw),
+                    minicrond.sqlite.val_text(hash),
+                    minicrond.sqlite.val_int(cur_rev),
+                    minicrond.sqlite.val_bool(def_copy.is_enabled()),
+                    minicrond.sqlite.val_int(now_us),
+                    minicrond.sqlite.val_int(cur_id),
+                ]
+                let _ = db.exec_params("UPDATE definitions SET kind=?,spec=?,spec_hash=?,revision=?,enabled=?,updated_us=?,deleted_us=NULL WHERE definition_id=?", p_upd) catch {
+                    e => fail from_bsqlite("update imported definition", e, db),
+                }
+                if !def_copy.is_enabled() {
+                    drop_definition_queued_tx(mut db, cur_id, "definition_disabled", now_us)?
+                }
+            }
+            let p_rev = [
+                minicrond.sqlite.val_int(cur_id),
+                minicrond.sqlite.val_int(cur_rev),
+                minicrond.sqlite.val_text(raw),
+                minicrond.sqlite.val_text(hash),
+                minicrond.sqlite.val_text(actor),
+                minicrond.sqlite.val_int(now_us),
+            ]
+            let _ = db.exec_params("INSERT INTO definition_revisions(definition_id,revision,spec,spec_hash,actor,at_us) VALUES(?,?,?,?,?,?)", p_rev) catch {
+                e => fail from_bsqlite("insert import revision", e, db),
+            }
+            let p_aud = [
+                minicrond.sqlite.val_int(now_us),
+                minicrond.sqlite.val_text(actor),
+                minicrond.sqlite.val_text("import"),
+                minicrond.sqlite.val_text(def_copy.name),
+                minicrond.sqlite.val_text(before),
+                minicrond.sqlite.val_text(raw),
+            ]
+            let _ = db.exec_params("INSERT INTO audit(at_us,actor,action,target,before,after) VALUES(?,?,?,?,?,?)", p_aud) catch {
+                e => fail from_bsqlite("insert import audit", e, db),
+            }
+        }
+        tx_commit(mut db, mut committed)?
+    })?
+}
+
+pub fn Store.sync_config_definitions(
+    s: Store,
+    defs: [minicrond.model.Definition],
+) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let now_us = now_us_clock()
+    with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        let seen: Set<str> = Set.new()
+        for d in defs {
+            validate_alert_references_tx(mut db, d)?
+            let _ = seen.insert(d.name.clone())
+            let def_copy = d.clone()
+            def_copy.source = "config"
+            let (raw, hash) = minicrond.model.canonical_definition(def_copy)
+            let p_sel = [minicrond.sqlite.val_text(def_copy.name)]
+            let rs = db.query_params("SELECT definition_id,revision,spec,spec_hash,source,deleted_us FROM definitions WHERE name=?", p_sel) catch {
+                e => fail from_bsqlite("lookup config definition", e, db),
+            }
+            let cur_id: i64 = 0
+            let cur_rev: i64 = 0
+            let before = ""
+            let unchanged = false
+            if rs.is_empty() {
+                let p_ins = [
+                    minicrond.sqlite.val_text(def_copy.name),
+                    minicrond.sqlite.val_text(def_copy.kind),
+                    minicrond.sqlite.val_text(raw),
+                    minicrond.sqlite.val_text(hash),
+                    minicrond.sqlite.val_bool(def_copy.is_enabled()),
+                    minicrond.sqlite.val_text("config"),
+                    minicrond.sqlite.val_int(now_us),
+                    minicrond.sqlite.val_int(now_us),
+                ]
+                let _ = db.exec_params("INSERT INTO definitions(name,kind,spec,spec_hash,revision,enabled,source,created_us,updated_us) VALUES(?,?,?,?,1,?,?,?,?)", p_ins) catch {
+                    e => fail from_bsqlite("insert config definition", e, db),
+                }
+                cur_id = db.last_insert_rowid()
+                cur_rev = 1
+            } else {
+                cur_id = minicrond.sqlite.cell_i64(rs, 0, 0) catch { e => fail from_db_error(e) }
+                cur_rev = minicrond.sqlite.cell_i64(rs, 0, 1) catch { e => fail from_db_error(e) }
+                before = minicrond.sqlite.cell_str_or_empty(rs, 0, 2) catch { e => fail from_db_error(e) }
+                let old_hash = minicrond.sqlite.cell_str_or_empty(rs, 0, 3) catch { e => fail from_db_error(e) }
+                let source = minicrond.sqlite.cell_str_or_empty(rs, 0, 4) catch { e => fail from_db_error(e) }
+                let deleted = minicrond.sqlite.cell_opt_i64(rs, 0, 5) catch { e => fail from_db_error(e) }
+                if source != "config" {
+                    fail store_err(StoreErrorKind.RevisionConflict, "config definition ${def_copy.name} conflicts with registry definition")
+                }
+                if old_hash == hash && deleted.is_none() {
+                    unchanged = true
+                } else {
+                    cur_rev = cur_rev + 1
+                    let p_upd = [
+                        minicrond.sqlite.val_text(def_copy.kind),
+                        minicrond.sqlite.val_text(raw),
+                        minicrond.sqlite.val_text(hash),
+                        minicrond.sqlite.val_int(cur_rev),
+                        minicrond.sqlite.val_bool(def_copy.is_enabled()),
+                        minicrond.sqlite.val_int(now_us),
+                        minicrond.sqlite.val_int(cur_id),
+                    ]
+                    let _ = db.exec_params("UPDATE definitions SET kind=?,spec=?,spec_hash=?,revision=?,enabled=?,updated_us=?,deleted_us=NULL WHERE definition_id=?", p_upd) catch {
+                        e => fail from_bsqlite("update config definition", e, db),
+                    }
+                    if !def_copy.is_enabled() {
+                        drop_definition_queued_tx(mut db, cur_id, "definition_disabled", now_us)?
+                    }
+                }
+            }
+            if !unchanged {
+                let p_rev = [
+                    minicrond.sqlite.val_int(cur_id),
+                    minicrond.sqlite.val_int(cur_rev),
+                    minicrond.sqlite.val_text(raw),
+                    minicrond.sqlite.val_text(hash),
+                    minicrond.sqlite.val_text("config"),
+                    minicrond.sqlite.val_int(now_us),
+                ]
+                let _ = db.exec_params("INSERT INTO definition_revisions(definition_id,revision,spec,spec_hash,actor,at_us) VALUES(?,?,?,?,?,?)", p_rev) catch {
+                    e => fail from_bsqlite("insert config revision", e, db),
+                }
+                let p_aud = [
+                    minicrond.sqlite.val_int(now_us),
+                    minicrond.sqlite.val_text("config"),
+                    minicrond.sqlite.val_text("sync"),
+                    minicrond.sqlite.val_text(def_copy.name),
+                    minicrond.sqlite.val_text(before),
+                    minicrond.sqlite.val_text(raw),
+                ]
+                let _ = db.exec_params("INSERT INTO audit(at_us,actor,action,target,before,after) VALUES(?,?,?,?,?,?)", p_aud) catch {
+                    e => fail from_bsqlite("insert config audit", e, db),
+                }
+            }
+        }
+        let existing_rs = db.query("SELECT definition_id,name FROM definitions WHERE source='config' AND deleted_us IS NULL") catch {
+            e => fail from_bsqlite("list config definitions", e, db),
+        }
+        for i in 0u64..existing_rs.len() {
+            let rid = minicrond.sqlite.cell_i64(existing_rs, i, 0) catch { e => fail from_db_error(e) }
+            let rname = minicrond.sqlite.cell_str(existing_rs, i, 1) catch { e => fail from_db_error(e) }
+            if !seen.contains(rname) {
+                let p_del = [minicrond.sqlite.val_int(now_us), minicrond.sqlite.val_int(now_us), minicrond.sqlite.val_int(rid)]
+                let _ = db.exec_params("UPDATE definitions SET deleted_us=?,enabled=0,updated_us=? WHERE definition_id=?", p_del) catch {
+                    e => fail from_bsqlite("soft delete config definition", e, db),
+                }
+                let p_aud = [
+                    minicrond.sqlite.val_int(now_us),
+                    minicrond.sqlite.val_text("config"),
+                    minicrond.sqlite.val_text("remove"),
+                    minicrond.sqlite.val_text(rname),
+                ]
+                let _ = db.exec_params("INSERT INTO audit(at_us,actor,action,target) VALUES(?,?,?,?)", p_aud) catch {
+                    e => fail from_bsqlite("audit removed config definition", e, db),
+                }
+                drop_definition_queued_tx(mut db, rid, "definition_removed", now_us)?
+            }
+        }
+        tx_commit(mut db, mut committed)?
+    })?
+}
+
+pub fn Store.delete_definition(
+    s: Store,
+    name: str,
+    actor: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let now_us = now_us_clock()
+    with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        let p_sel = [minicrond.sqlite.val_text(name)]
+        let rs = db.query_params("SELECT definition_id,spec,source FROM definitions WHERE name=? AND deleted_us IS NULL", p_sel) catch {
+            e => fail from_bsqlite("lookup delete definition", e, db),
+        }
+        if rs.is_empty() {
+            fail store_err(StoreErrorKind.NotFound, "definition not found: $name")
+        }
+        let def_id = minicrond.sqlite.cell_i64(rs, 0, 0) catch { e => fail from_db_error(e) }
+        let before = minicrond.sqlite.cell_str_or_empty(rs, 0, 1) catch { e => fail from_db_error(e) }
+        let source = minicrond.sqlite.cell_str_or_empty(rs, 0, 2) catch { e => fail from_db_error(e) }
+        if source == "config" {
+            fail store_err(StoreErrorKind.ReadOnly, "config-owned definition is read-only")
+        }
+        let p_upd = [minicrond.sqlite.val_int(now_us), minicrond.sqlite.val_int(now_us), minicrond.sqlite.val_text(name)]
+        let _ = db.exec_params("UPDATE definitions SET deleted_us=?,enabled=0,updated_us=? WHERE name=?", p_upd) catch {
+            e => fail from_bsqlite("delete definition", e, db),
+        }
+        let p_aud = [
+            minicrond.sqlite.val_int(now_us),
+            minicrond.sqlite.val_text(actor),
+            minicrond.sqlite.val_text("delete"),
+            minicrond.sqlite.val_text(name),
+            minicrond.sqlite.val_text(before),
+        ]
+        let _ = db.exec_params("INSERT INTO audit(at_us,actor,action,target,before) VALUES(?,?,?,?,?)", p_aud) catch {
+            e => fail from_bsqlite("audit delete definition", e, db),
+        }
+        drop_definition_queued_tx(mut db, def_id, "definition_removed", now_us)?
+        tx_commit(mut db, mut committed)?
+    })?
+}
+
+pub fn Store.set_enabled(
+    s: Store,
+    name: str,
+    enabled: bool,
+) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let now_us = now_us_clock()
+    with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        let p_sel = [minicrond.sqlite.val_text(name)]
+        let rs = db.query_params("SELECT definition_id,revision,spec,spec_hash,source FROM definitions WHERE name=? AND deleted_us IS NULL", p_sel) catch {
+            e => fail from_bsqlite("lookup set_enabled definition", e, db),
+        }
+        if rs.is_empty() {
+            fail store_err(StoreErrorKind.NotFound, "definition not found: $name")
+        }
+        let id = minicrond.sqlite.cell_i64(rs, 0, 0) catch { e => fail from_db_error(e) }
+        let rev = (minicrond.sqlite.cell_i64(rs, 0, 1) catch { e => fail from_db_error(e) }) + 1
+        let spec = minicrond.sqlite.cell_str(rs, 0, 2) catch { e => fail from_db_error(e) }
+        let hash = minicrond.sqlite.cell_str(rs, 0, 3) catch { e => fail from_db_error(e) }
+        let source = minicrond.sqlite.cell_str_or_empty(rs, 0, 4) catch { e => fail from_db_error(e) }
+        if source == "config" {
+            fail store_err(StoreErrorKind.ReadOnly, "config-owned definition is read-only")
+        }
+        let p_upd = [
+            minicrond.sqlite.val_bool(enabled),
+            minicrond.sqlite.val_int(rev),
+            minicrond.sqlite.val_int(now_us),
+            minicrond.sqlite.val_int(id),
+        ]
+        let _ = db.exec_params("UPDATE definitions SET enabled=?,revision=?,updated_us=? WHERE definition_id=?", p_upd) catch {
+            e => fail from_bsqlite("update set_enabled", e, db),
+        }
+        let p_rev = [
+            minicrond.sqlite.val_int(id),
+            minicrond.sqlite.val_int(rev),
+            minicrond.sqlite.val_text(spec),
+            minicrond.sqlite.val_text(hash),
+            minicrond.sqlite.val_text("api"),
+            minicrond.sqlite.val_int(now_us),
+        ]
+        let _ = db.exec_params("INSERT INTO definition_revisions(definition_id,revision,spec,spec_hash,actor,at_us) VALUES(?,?,?,?,?,?)", p_rev) catch {
+            e => fail from_bsqlite("insert set_enabled revision", e, db),
+        }
+        let after = if enabled { "{\"enabled\":true}" } else { "{\"enabled\":false}" }
+        let p_aud = [
+            minicrond.sqlite.val_int(now_us),
+            minicrond.sqlite.val_text("api"),
+            minicrond.sqlite.val_text("set_enabled"),
+            minicrond.sqlite.val_text(name),
+            minicrond.sqlite.val_null(),
+            minicrond.sqlite.val_text(after),
+        ]
+        let _ = db.exec_params("INSERT INTO audit(at_us,actor,action,target,before,after) VALUES(?,?,?,?,?,?)", p_aud) catch {
+            e => fail from_bsqlite("audit set_enabled", e, db),
+        }
+        if !enabled {
+            drop_definition_queued_tx(mut db, id, "definition_disabled", now_us)?
+        }
+        tx_commit(mut db, mut committed)?
+    })?
+}
+
+// ---------- Runs ----------
+
+priv fn run_params(r: minicrond.model.Run) -> Vec<bsqlite.OwnedVal> {
+    [
+        minicrond.sqlite.val_text(r.id),
+        minicrond.sqlite.val_int(r.definition_id),
+        minicrond.sqlite.val_text(r.job),
+        minicrond.sqlite.val_text(r.kind),
+        minicrond.sqlite.val_int(r.revision),
+        minicrond.sqlite.val_text(r.definition_hash),
+        minicrond.sqlite.val_text(r.status),
+        minicrond.sqlite.val_opt_text(r.end_reason),
+        minicrond.sqlite.val_text(r.trigger),
+        minicrond.sqlite.val_int(r.attempt),
+        minicrond.sqlite.val_opt_text(r.parent_run_id),
+        minicrond.sqlite.val_opt_i64(r.scheduled_for_us),
+        minicrond.sqlite.val_int(r.missed_count),
+        minicrond.sqlite.val_text(r.boot_id),
+        minicrond.sqlite.val_int(r.queued_us),
+        minicrond.sqlite.val_opt_i64(r.ended_us),
+        minicrond.sqlite.val_text(r.log_ref),
+    ]
+}
+
+priv fn scan_run_row(rs: bsqlite.RowSet, row: u64) -> minicrond.model.Run fails { StoreError } {
+    let id = minicrond.sqlite.cell_str(rs, row, 0) catch { e => fail from_db_error(e) }
+    let definition_id = minicrond.sqlite.cell_i64(rs, row, 1) catch { e => fail from_db_error(e) }
+    let job = minicrond.sqlite.cell_str(rs, row, 2) catch { e => fail from_db_error(e) }
+    let kind = minicrond.sqlite.cell_str(rs, row, 3) catch { e => fail from_db_error(e) }
+    let revision = minicrond.sqlite.cell_i64(rs, row, 4) catch { e => fail from_db_error(e) }
+    let definition_hash = minicrond.sqlite.cell_str(rs, row, 5) catch { e => fail from_db_error(e) }
+    let status = minicrond.sqlite.cell_str(rs, row, 6) catch { e => fail from_db_error(e) }
+    let end_reason = minicrond.sqlite.cell_str_or_empty(rs, row, 7) catch { e => fail from_db_error(e) }
+    let trigger = minicrond.sqlite.cell_str(rs, row, 8) catch { e => fail from_db_error(e) }
+    let attempt = minicrond.sqlite.cell_i64(rs, row, 9) catch { e => fail from_db_error(e) }
+    let parent_run_id = minicrond.sqlite.cell_str_or_empty(rs, row, 10) catch { e => fail from_db_error(e) }
+    let scheduled_for_us = minicrond.sqlite.cell_opt_i64(rs, row, 11) catch { e => fail from_db_error(e) }
+    let missed_count = minicrond.sqlite.cell_i64(rs, row, 12) catch { e => fail from_db_error(e) }
+    let boot_id = minicrond.sqlite.cell_str_or_empty(rs, row, 13) catch { e => fail from_db_error(e) }
+    let pid = minicrond.sqlite.cell_i64(rs, row, 14) catch { e => fail from_db_error(e) }
+    let pgid = minicrond.sqlite.cell_i64(rs, row, 15) catch { e => fail from_db_error(e) }
+    let process_start_id = minicrond.sqlite.cell_str_or_empty(rs, row, 16) catch { e => fail from_db_error(e) }
+    let exit_code = minicrond.sqlite.cell_opt_i64(rs, row, 17) catch { e => fail from_db_error(e) }
+    let signal = minicrond.sqlite.cell_str_or_empty(rs, row, 18) catch { e => fail from_db_error(e) }
+    let queued_us = minicrond.sqlite.cell_i64(rs, row, 19) catch { e => fail from_db_error(e) }
+    let started_us = minicrond.sqlite.cell_opt_i64(rs, row, 20) catch { e => fail from_db_error(e) }
+    let ended_us = minicrond.sqlite.cell_opt_i64(rs, row, 21) catch { e => fail from_db_error(e) }
+    let log_ref = minicrond.sqlite.cell_str_or_empty(rs, row, 22) catch { e => fail from_db_error(e) }
+    let log_bytes = minicrond.sqlite.cell_i64(rs, row, 23) catch { e => fail from_db_error(e) }
+    let log_truncated = minicrond.sqlite.cell_bool(rs, row, 24) catch { e => fail from_db_error(e) }
+    let user_cpu = minicrond.sqlite.cell_opt_i64(rs, row, 25) catch { e => fail from_db_error(e) }
+    let sys_cpu = minicrond.sqlite.cell_opt_i64(rs, row, 26) catch { e => fail from_db_error(e) }
+    let peak_rss = minicrond.sqlite.cell_opt_i64(rs, row, 27) catch { e => fail from_db_error(e) }
+    let usage: Option<minicrond.model.ResourceUsage> = match (user_cpu, sys_cpu, peak_rss) {
+        (.Some(u), .Some(sy), .Some(r)) => .Some(minicrond.model.ResourceUsage {
+            user_cpu_us: u,
+            system_cpu_us: sy,
+            peak_rss_bytes: r,
+        }),
+        _ => .None,
+    }
+    minicrond.model.Run {
+        id,
+        definition_id,
+        job,
+        kind,
+        revision,
+        definition_hash,
+        status,
+        end_reason,
+        trigger,
+        attempt,
+        parent_run_id,
+        scheduled_for_us,
+        missed_count,
+        boot_id,
+        pid,
+        pgid,
+        process_start_id,
+        exit_code,
+        signal,
+        queued_us,
+        started_us,
+        ended_us,
+        log_ref,
+        log_bytes,
+        log_truncated,
+        resource_usage: usage,
+    }
+}
+
+pub fn Store.create_run(s: Store, r: minicrond.model.Run) needs { std.sys.Fs } fails { StoreError } {
+    let params = run_params(r)
+    let _ = exec_history(s, false, "create run ${r.id}", CREATE_RUN_SQL, params)?
+}
+
+pub fn Store.create_run_synced(s: Store, r: minicrond.model.Run) needs { std.sys.Fs } fails { StoreError } {
+    let params = run_params(r)
+    let _ = exec_history(s, true, "create run ${r.id}", CREATE_RUN_SQL, params)?
+}
+
+pub fn Store.start_run(
+    s: Store,
+    id: str,
+    pid: i64,
+    pgid: i64,
+    start_id: str,
+    at_us: i64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let params = [
+        minicrond.sqlite.val_int(pid),
+        minicrond.sqlite.val_int(pgid),
+        minicrond.sqlite.val_text(start_id),
+        minicrond.sqlite.val_int(at_us),
+        minicrond.sqlite.val_text(id),
+    ]
+    let n = exec_relaxed(s, "start run $id", START_RUN_SQL, params)?
+    if n != 1 {
+        fail store_err(StoreErrorKind.InvalidTransition, "start run $id: invalid state transition")
+    }
+}
+
+pub fn Store.finish_run(
+    s: Store,
+    id: str,
+    status: str,
+    end_reason: str,
+    exit_code: Option<i64>,
+    sig: str,
+    ended_us: i64,
+    log_bytes: i64,
+    log_truncated: bool,
+    usage: Option<minicrond.model.ResourceUsage>,
+    synced: bool,
+) needs { std.sys.Fs } fails { StoreError } {
+    let u_cpu = match usage { .Some(u) => minicrond.sqlite.val_int(u.user_cpu_us), .None => minicrond.sqlite.val_null() }
+    let s_cpu = match usage { .Some(u) => minicrond.sqlite.val_int(u.system_cpu_us), .None => minicrond.sqlite.val_null() }
+    let rss = match usage { .Some(u) => minicrond.sqlite.val_int(u.peak_rss_bytes), .None => minicrond.sqlite.val_null() }
+    let params = [
+        minicrond.sqlite.val_text(status),
+        minicrond.sqlite.val_text(end_reason),
+        minicrond.sqlite.val_opt_i64(exit_code),
+        minicrond.sqlite.val_opt_text(sig),
+        minicrond.sqlite.val_int(ended_us),
+        minicrond.sqlite.val_int(log_bytes),
+        minicrond.sqlite.val_bool(log_truncated),
+        move u_cpu,
+        move s_cpu,
+        move rss,
+        minicrond.sqlite.val_text(id),
+        minicrond.sqlite.val_text(status),
+    ]
+    let n = exec_history(s, synced, "finish run $id", FINISH_RUN_SQL, params)?
+    if n != 1 {
+        fail store_err(StoreErrorKind.InvalidTransition, "finish run $id: invalid state transition")
+    }
+}
+
+priv fn query_run_by_id(mut db: bsqlite.Database, id: str) -> minicrond.model.Run needs { std.sys.Fs } fails { StoreError } {
+    let params = [minicrond.sqlite.val_text(id)]
+    let rs = db.query_params("$SELECT_RUN_COLS WHERE run_id=?", params) catch {
+        e => fail from_bsqlite("get run $id", e, db),
+    }
+    if rs.is_empty() {
+        fail store_err(StoreErrorKind.NotFound, "run not found: $id")
+    }
+    scan_run_row(rs, 0)?
+}
+
+pub fn Store.run_by_id(s: Store, id: str) -> minicrond.model.Run needs { std.sys.Fs } fails { StoreError } {
+    with_writer(s, { mut db => query_run_by_id(mut db, id)? })?
+}
+
+pub fn Store.read_run_by_id(s: Store, id: str) -> minicrond.model.Run needs { std.sys.Fs } fails { StoreError } {
+    with_reader(s, { mut db => query_run_by_id(mut db, id)? })?
+}
+
+pub fn Store.run_by_schedule(s: Store, def_id: i64, scheduled_for_us: i64) -> minicrond.model.Run needs { std.sys.Fs } fails { StoreError } {
+    let params = [minicrond.sqlite.val_int(def_id), minicrond.sqlite.val_int(scheduled_for_us)]
+    with_writer(s, { mut db =>
+        let rs = db.query_params("$SELECT_RUN_COLS WHERE definition_id=? AND scheduled_for_us=? AND trigger='schedule'", params) catch {
+            e => fail from_bsqlite("get scheduled run", e, db),
+        }
+        if rs.is_empty() {
+            fail store_err(StoreErrorKind.NotFound, "scheduled run not found")
+        }
+        scan_run_row(rs, 0)?
+    })?
+}
+
+pub fn Store.runs_page(
+    s: Store,
+    job: str,
+    limit: i64,
+    before: str,
+    filter: str,
+) -> (Vec<minicrond.model.Run>, str) needs { std.sys.Fs } fails { StoreError } {
+    let page_limit = std.num.clamp(limit, 1, 500)
+    let fetch_limit = page_limit + 1
+    with_reader(s, { mut db =>
+        let conds: Vec<str> = []
+        let params: Vec<bsqlite.OwnedVal> = []
+        if !job.is_empty() {
+            conds.push("job=?")
+            params.push(minicrond.sqlite.val_text(job))
+        }
+        match filter {
+            "failed" => conds.push("status IN ('failed','timeout','interrupted')"),
+            "scheduled" => conds.push("trigger='schedule'"),
+            "manual" => conds.push("trigger='manual'"),
+            "active" => conds.push("status IN ('queued','pending','running')"),
+            _ => {},
+        }
+        if !before.is_empty() {
+            let bp = [minicrond.sqlite.val_text(before)]
+            let brs = db.query_params("SELECT queued_us FROM runs WHERE run_id=?", bp) catch {
+                e => fail from_bsqlite("lookup run cursor", e, db),
+            }
+            if brs.is_empty() {
+                fail store_err(StoreErrorKind.NotFound, "run cursor not found: $before")
+            }
+            let queued_us = minicrond.sqlite.cell_i64(brs, 0, 0) catch { e => fail from_db_error(e) }
+            conds.push("(queued_us < ? OR (queued_us = ? AND run_id < ?))")
+            params.push(minicrond.sqlite.val_int(queued_us))
+            params.push(minicrond.sqlite.val_int(queued_us))
+            params.push(minicrond.sqlite.val_text(before))
+        }
+        let q = SELECT_RUN_COLS.clone()
+        if !conds.is_empty() {
+            q.push(" WHERE ")
+            q.push(std.text.join(conds, " AND "))
+        }
+        q.push(" ORDER BY queued_us DESC, run_id DESC LIMIT ?")
+        params.push(minicrond.sqlite.val_int(fetch_limit))
+        let rs = db.query_params(q, params) catch {
+            e => fail from_bsqlite("runs page", e, db),
+        }
+        let out: Vec<minicrond.model.Run> = Vec.with_capacity(rs.len())
+        for i in 0u64..rs.len() {
+            out.push(scan_run_row(rs, i)?)
+        }
+        let next_before = ""
+        if out.len() > page_limit.to_u64() {
+            out.truncate(page_limit.to_u64())
+            if !out.is_empty() {
+                next_before = out[out.len() - 1].id.clone()
+            }
+        }
+        (out, next_before)
+    })?
+}
+
+pub fn Store.recoverable(s: Store) -> Vec<minicrond.model.Run> needs { std.sys.Fs } fails { StoreError } {
+    with_writer(s, { mut db =>
+        let rs = db.query("SELECT run_id,COALESCE(boot_id,''),COALESCE(pid,0),COALESCE(pgid,0),COALESCE(process_start_id,'') FROM runs WHERE status IN ('queued','pending','running') AND status<>'queued'") catch {
+            e => fail from_bsqlite("recoverable runs", e, db),
+        }
+        let out: Vec<minicrond.model.Run> = Vec.with_capacity(rs.len())
+        for i in 0u64..rs.len() {
+            let id = minicrond.sqlite.cell_str(rs, i, 0) catch { e => fail from_db_error(e) }
+            let boot_id = minicrond.sqlite.cell_str_or_empty(rs, i, 1) catch { e => fail from_db_error(e) }
+            let pid = minicrond.sqlite.cell_i64(rs, i, 2) catch { e => fail from_db_error(e) }
+            let pgid = minicrond.sqlite.cell_i64(rs, i, 3) catch { e => fail from_db_error(e) }
+            let process_start_id = minicrond.sqlite.cell_str_or_empty(rs, i, 4) catch { e => fail from_db_error(e) }
+            out.push(minicrond.model.Run { id, boot_id, pid, pgid, process_start_id })
+        }
+        out
+    })?
+}
+
+pub fn Store.recover(s: Store, now_us: i64) needs { std.sys.Fs } fails { StoreError } {
+    let params = [minicrond.sqlite.val_int(now_us)]
+    let _ = with_writer(s, { mut db =>
+        db.exec_params("UPDATE runs SET status='interrupted',end_reason='crash_recovery',ended_us=? WHERE status IN ('queued','pending','running') AND (status<>'queued' OR run_id NOT IN (SELECT run_id FROM exec_queue))", params) catch {
+            e => fail from_bsqlite("recover runs", e, db),
+        }
+    })?
+}
+
+// ---------- Idempotency ----------
+
+pub fn Store.idempotent_run(
+    s: Store,
+    principal: str,
+    op: str,
+    key: str,
+    req_hash: str,
+    now_us: i64,
+) -> str needs { std.sys.Fs } fails { StoreError } {
+    let cutoff = now_us - DAY_US
+    let params = [
+        minicrond.sqlite.val_text(principal),
+        minicrond.sqlite.val_text(op),
+        minicrond.sqlite.val_text(key),
+        minicrond.sqlite.val_int(cutoff),
+    ]
+    with_writer(s, { mut db =>
+        let rs = db.query_params("SELECT run_id,request_hash FROM idempotency WHERE principal=? AND operation=? AND key=? AND created_us>?", params) catch {
+            e => fail from_bsqlite("read idempotency reservation", e, db),
+        }
+        if rs.is_empty() {
+            fail store_err(StoreErrorKind.NotFound, "idempotency key not found")
+        }
+        let run_id = minicrond.sqlite.cell_str(rs, 0, 0) catch { e => fail from_db_error(e) }
+        let existing_hash = minicrond.sqlite.cell_str(rs, 0, 1) catch { e => fail from_db_error(e) }
+        if existing_hash != req_hash {
+            fail store_err(StoreErrorKind.IdempotencyConflict, "idempotency key reused with different request")
+        }
+        run_id
+    })?
+}
+
+pub fn Store.save_idempotency(
+    s: Store,
+    principal: str,
+    op: str,
+    key: str,
+    req_hash: str,
+    run_id: str,
+    now_us: i64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let cutoff = now_us - DAY_US
+    let params = [
+        minicrond.sqlite.val_text(principal),
+        minicrond.sqlite.val_text(op),
+        minicrond.sqlite.val_text(key),
+        minicrond.sqlite.val_text(req_hash),
+        minicrond.sqlite.val_text(run_id),
+        minicrond.sqlite.val_int(now_us),
+        minicrond.sqlite.val_int(cutoff),
+    ]
+    let n = with_writer(s, { mut db =>
+        db.exec_params("INSERT INTO idempotency(principal,operation,key,request_hash,run_id,created_us) VALUES(?,?,?,?,?,?) ON CONFLICT(principal,operation,key) DO UPDATE SET request_hash=excluded.request_hash,run_id=excluded.run_id,created_us=excluded.created_us WHERE idempotency.created_us<=?", params) catch {
+            e => fail from_bsqlite("save idempotency reservation", e, db),
+        }
+    })?
+    if n == 0 {
+        fail store_err(StoreErrorKind.IdempotencyKeyExists, "active idempotency key already exists")
+    }
+}
+
+priv fn reserve_idempotency_tx(
+    mut db: bsqlite.Database,
+    principal: str,
+    op: str,
+    key: str,
+    req_hash: str,
+    now_us: i64,
+) -> str needs { std.sys.Fs } fails { StoreError } {
+    let p_sel = [
+        minicrond.sqlite.val_text(principal),
+        minicrond.sqlite.val_text(op),
+        minicrond.sqlite.val_text(key),
+    ]
+    let rs = db.query_params("SELECT run_id,request_hash,created_us FROM idempotency WHERE principal=? AND operation=? AND key=?", p_sel) catch {
+        e => fail from_bsqlite("reserve idempotency lookup", e, db),
+    }
+    if rs.is_empty() {
+        return ""
+    }
+    let existing_id = minicrond.sqlite.cell_str(rs, 0, 0) catch { e => fail from_db_error(e) }
+    let existing_hash = minicrond.sqlite.cell_str(rs, 0, 1) catch { e => fail from_db_error(e) }
+    let created_us = minicrond.sqlite.cell_i64(rs, 0, 2) catch { e => fail from_db_error(e) }
+    if created_us > now_us - DAY_US {
+        if existing_hash != req_hash {
+            fail store_err(StoreErrorKind.IdempotencyConflict, "admit idempotent run: idempotency key reused with different request")
+        }
+        return existing_id
+    }
+    let _ = db.exec_params("DELETE FROM idempotency WHERE principal=? AND operation=? AND key=?", p_sel) catch {
+        e => fail from_bsqlite("delete expired idempotency", e, db),
+    }
+    ""
+}
+
+pub fn Store.admit_idempotent_run(
+    s: Store,
+    r: minicrond.model.Run,
+    principal: str,
+    op: str,
+    key: str,
+    req_hash: str,
+    now_us: i64,
+) -> str needs { std.sys.Fs } fails { StoreError } {
+    with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        let existing_id = reserve_idempotency_tx(mut db, principal, op, key, req_hash, now_us)?
+        if !existing_id.is_empty() {
+            existing_id
+        } else {
+            let rp = run_params(r)
+            let _ = db.exec_params(CREATE_RUN_SQL, rp) catch {
+                e => fail from_bsqlite("admit create run", e, db),
+            }
+            let ip = [
+                minicrond.sqlite.val_text(principal),
+                minicrond.sqlite.val_text(op),
+                minicrond.sqlite.val_text(key),
+                minicrond.sqlite.val_text(req_hash),
+                minicrond.sqlite.val_text(r.id),
+                minicrond.sqlite.val_int(now_us),
+            ]
+            let _ = db.exec_params("INSERT INTO idempotency(principal,operation,key,request_hash,run_id,created_us) VALUES(?,?,?,?,?,?)", ip) catch {
+                e => fail from_bsqlite("admit save idempotency", e, db),
+            }
+            tx_commit(mut db, mut committed)?
+            ""
+        }
+    })?
+}
+
+// ---------- Durable Execution Queue (ADR-9 / ADR-25) ----------
+
+pub fn queue_payload_bytes(r: minicrond.model.Run, idem: Option<Idempotency>) -> i64 {
+    let n = QUEUE_PAYLOAD_OVERHEAD
+        + r.id.len().to_i64()
+        + r.job.len().to_i64()
+        + r.definition_hash.len().to_i64()
+        + r.parent_run_id.len().to_i64()
+        + r.trigger.len().to_i64()
+        + r.boot_id.len().to_i64()
+    match idem {
+        .Some(id) => n + id.principal.len().to_i64() + id.operation.len().to_i64() + id.key.len().to_i64() + id.request_hash.len().to_i64(),
+        .None => n,
+    }
+}
+
+pub fn Store.enqueue_run(
+    s: Store,
+    r: minicrond.model.Run,
+    idem: Option<Idempotency>,
+    limits: QueueLimits,
+    unique: bool,
+    now_us: i64,
+) -> str needs { std.sys.Fs } fails { StoreError } {
+    let size = queue_payload_bytes(r, idem)
+    let r_copy = r.clone()
+    r_copy.status = "queued"
+    with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        let replay = ""
+        if idem is .Some(id) {
+            if !id.key.is_empty() {
+                replay = reserve_idempotency_tx(mut db, id.principal, id.operation, id.key, id.request_hash, now_us)?
+            }
+        }
+        if !replay.is_empty() {
+            replay
+        } else {
+            let rs1 = db.query("SELECT COUNT(*),COALESCE(SUM(payload_bytes),0) FROM exec_queue") catch {
+                e => fail from_bsqlite("queue depth check", e, db),
+            }
+            let depth = minicrond.sqlite.cell_i64(rs1, 0, 0) catch { e => fail from_db_error(e) }
+            let bytes = minicrond.sqlite.cell_i64(rs1, 0, 1) catch { e => fail from_db_error(e) }
+            let p_job = [minicrond.sqlite.val_int(r_copy.definition_id)]
+            let rs2 = db.query_params("SELECT COUNT(*) FROM exec_queue WHERE definition_id=?", p_job) catch {
+                e => fail from_bsqlite("queue per-job check", e, db),
+            }
+            let per_job = minicrond.sqlite.cell_i64(rs2, 0, 0) catch { e => fail from_db_error(e) }
+            if unique && per_job > 0 {
+                fail store_err(StoreErrorKind.QueueDuplicate, "definition already has a queued run")
+            }
+            if depth >= limits.max_items {
+                fail store_err(StoreErrorKind.QueueFull, "execution queue is full: $depth items queued (queue.max_items)")
+            }
+            if per_job >= limits.max_per_job {
+                fail store_err(StoreErrorKind.QueueFull, "execution queue is full: $per_job items queued for ${r_copy.job} (queue.max_per_job)")
+            }
+            if bytes + size > limits.max_bytes {
+                fail store_err(StoreErrorKind.QueueFull, "execution queue is full: $bytes payload bytes queued (queue.max_bytes)")
+            }
+            let rp = run_params(r_copy)
+            let _ = db.exec_params(CREATE_RUN_SQL, rp) catch {
+                e => fail from_bsqlite("enqueue create run", e, db),
+            }
+            let qp = [
+                minicrond.sqlite.val_text(r_copy.id),
+                minicrond.sqlite.val_int(r_copy.definition_id),
+                minicrond.sqlite.val_int(now_us),
+                minicrond.sqlite.val_int(now_us + limits.max_age_us),
+                minicrond.sqlite.val_int(size),
+            ]
+            let _ = db.exec_params("INSERT INTO exec_queue(run_id,definition_id,enqueued_us,expires_us,payload_bytes) VALUES(?,?,?,?,?)", qp) catch {
+                e => fail from_bsqlite("enqueue insert exec_queue", e, db),
+            }
+            if idem is .Some(id) {
+                if !id.key.is_empty() {
+                    let ip = [
+                        minicrond.sqlite.val_text(id.principal),
+                        minicrond.sqlite.val_text(id.operation),
+                        minicrond.sqlite.val_text(id.key),
+                        minicrond.sqlite.val_text(id.request_hash),
+                        minicrond.sqlite.val_text(r_copy.id),
+                        minicrond.sqlite.val_int(now_us),
+                    ]
+                    let _ = db.exec_params("INSERT INTO idempotency(principal,operation,key,request_hash,run_id,created_us) VALUES(?,?,?,?,?,?)", ip) catch {
+                        e => fail from_bsqlite("enqueue save idempotency", e, db),
+                    }
+                }
+            }
+            tx_commit(mut db, mut committed)?
+            ""
+        }
+    })?
+}
+
+priv fn query_queue_stats(mut db: bsqlite.Database) -> QueueStats needs { std.sys.Fs } fails { StoreError } {
+    let rs = db.query("SELECT COUNT(*),COALESCE(SUM(payload_bytes),0),MIN(enqueued_us) FROM exec_queue") catch {
+        e => fail from_bsqlite("queue stats", e, db),
+    }
+    if rs.is_empty() {
+        return QueueStats {}
+    }
+    let depth = minicrond.sqlite.cell_i64(rs, 0, 0) catch { e => fail from_db_error(e) }
+    let bytes = minicrond.sqlite.cell_i64(rs, 0, 1) catch { e => fail from_db_error(e) }
+    let oldest = minicrond.sqlite.cell_opt_i64(rs, 0, 2) catch { e => fail from_db_error(e) }
+    QueueStats { depth, bytes, oldest_us: oldest ?? 0 }
+}
+
+pub fn Store.queue_stats(s: Store) -> QueueStats needs { std.sys.Fs } fails { StoreError } {
+    with_writer(s, { mut db => query_queue_stats(mut db)? })?
+}
+
+pub fn Store.queue_stats_read(s: Store) -> QueueStats needs { std.sys.Fs } fails { StoreError } {
+    with_reader(s, { mut db => query_queue_stats(mut db)? })?
+}
+
+pub fn Store.next_queue_expiry(s: Store) -> Option<i64> needs { std.sys.Fs } fails { StoreError } {
+    with_writer(s, { mut db =>
+        let rs = db.query("SELECT MIN(expires_us) FROM exec_queue") catch {
+            e => fail from_bsqlite("next queue expiry", e, db),
+        }
+        if rs.is_empty() {
+            .None
+        } else {
+            minicrond.sqlite.cell_opt_i64(rs, 0, 0) catch { e => fail from_db_error(e) }
+        }
+    })?
+}
+
+pub fn Store.queue_heads(s: Store, limit: i64) -> Vec<QueueItem> needs { std.sys.Fs } fails { StoreError } {
+    let params = [minicrond.sqlite.val_int(limit)]
+    with_writer(s, { mut db =>
+        let rs = db.query_params("SELECT q.seq,q.run_id,q.definition_id,q.expires_us FROM exec_queue AS q WHERE q.seq=(SELECT MIN(seq) FROM exec_queue WHERE definition_id=q.definition_id) ORDER BY q.seq LIMIT ?", params) catch {
+            e => fail from_bsqlite("queue heads", e, db),
+        }
+        let out: Vec<QueueItem> = Vec.with_capacity(rs.len())
+        for i in 0u64..rs.len() {
+            let seq = minicrond.sqlite.cell_i64(rs, i, 0) catch { e => fail from_db_error(e) }
+            let run_id = minicrond.sqlite.cell_str(rs, i, 1) catch { e => fail from_db_error(e) }
+            let definition_id = minicrond.sqlite.cell_i64(rs, i, 2) catch { e => fail from_db_error(e) }
+            let expires_us = minicrond.sqlite.cell_i64(rs, i, 3) catch { e => fail from_db_error(e) }
+            out.push(QueueItem { seq, run_id, definition_id, expires_us })
+        }
+        out
+    })?
+}
+
+priv fn placeholders(count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(count * 2)
+    for i in 0u64..count {
+        if i > 0 { b.push_byte(',') }
+        b.push_byte('?')
+    }
+    b.to_str() ?? ""
+}
+
+pub fn Store.expire_queued(s: Store, now_us: i64, limit: i64) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        let p_sel = [minicrond.sqlite.val_int(now_us), minicrond.sqlite.val_int(limit)]
+        let rs = db.query_params("SELECT run_id FROM exec_queue WHERE expires_us<=? ORDER BY expires_us LIMIT ?", p_sel) catch {
+            e => fail from_bsqlite("select expired queue items", e, db),
+        }
+        if rs.is_empty() {
+            []
+        } else {
+            let ids: Vec<str> = Vec.with_capacity(rs.len())
+            for i in 0u64..rs.len() {
+                ids.push(minicrond.sqlite.cell_str(rs, i, 0) catch { e => fail from_db_error(e) })
+            }
+            let in_clause = placeholders(ids.len())
+            let p_upd: Vec<bsqlite.OwnedVal> = Vec.with_capacity(ids.len() + 1)
+            p_upd.push(minicrond.sqlite.val_int(now_us))
+            for id in ids {
+                p_upd.push(minicrond.sqlite.val_text(id))
+            }
+            let _ = db.exec_params("UPDATE runs SET status='skipped',end_reason='queue_expired',ended_us=? WHERE status='queued' AND run_id IN ($in_clause)", p_upd) catch {
+                e => fail from_bsqlite("expire queued runs", e, db),
+            }
+            let p_del: Vec<bsqlite.OwnedVal> = Vec.with_capacity(ids.len())
+            for id in ids {
+                p_del.push(minicrond.sqlite.val_text(id))
+            }
+            let _ = db.exec_params("DELETE FROM exec_queue WHERE run_id IN ($in_clause)", p_del) catch {
+                e => fail from_bsqlite("delete expired exec_queue", e, db),
+            }
+            tx_commit(mut db, mut committed)?
+            ids
+        }
+    })?
+}
+
+priv fn end_queued(s: Store, run_id: str, status: str, reason: str, now_us: i64) needs { std.sys.Fs } fails { StoreError } {
+    let changed = with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        let p1 = [
+            minicrond.sqlite.val_text(status),
+            minicrond.sqlite.val_text(reason),
+            minicrond.sqlite.val_int(now_us),
+            minicrond.sqlite.val_text(run_id),
+        ]
+        let n = db.exec_params("UPDATE runs SET status=?,end_reason=?,ended_us=? WHERE run_id=? AND status='queued'", p1) catch {
+            e => fail from_bsqlite("end queued run $run_id", e, db),
+        }
+        let p2 = [minicrond.sqlite.val_text(run_id)]
+        let _ = db.exec_params("DELETE FROM exec_queue WHERE run_id=?", p2) catch {
+            e => fail from_bsqlite("delete queued run $run_id", e, db),
+        }
+        tx_commit(mut db, mut committed)?
+        n
+    })?
+    if changed != 1 {
+        fail store_err(StoreErrorKind.InvalidTransition, "end queued run $run_id: invalid state transition")
+    }
+}
+
+pub fn Store.drop_queued(s: Store, run_id: str, reason: str, now_us: i64) needs { std.sys.Fs } fails { StoreError } {
+    end_queued(s, run_id, "skipped", reason, now_us)?
+}
+
+pub fn Store.cancel_queued(s: Store, run_id: str, now_us: i64) needs { std.sys.Fs } fails { StoreError } {
+    end_queued(s, run_id, "stopped", "queue_cancelled", now_us)?
+}
+
+pub fn Store.dequeue_run(
+    s: Store,
+    run_id: str,
+    rev: i64,
+    hash: str,
+    boot_id: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        let p1 = [
+            minicrond.sqlite.val_int(rev),
+            minicrond.sqlite.val_text(hash),
+            minicrond.sqlite.val_text(boot_id),
+            minicrond.sqlite.val_text(run_id),
+        ]
+        let n = db.exec_params("UPDATE runs SET status='pending',revision=?,definition_hash=?,boot_id=? WHERE run_id=? AND status='queued'", p1) catch {
+            e => fail from_bsqlite("dequeue run $run_id", e, db),
+        }
+        if n != 1 {
+            fail store_err(StoreErrorKind.InvalidTransition, "dequeue run $run_id: invalid state transition")
+        }
+        let p2 = [minicrond.sqlite.val_text(run_id)]
+        let _ = db.exec_params("DELETE FROM exec_queue WHERE run_id=?", p2) catch {
+            e => fail from_bsqlite("delete dequeued exec_queue", e, db),
+        }
+        tx_commit(mut db, mut committed)?
+    })?
+}
+
+// ---------- Alert Channels (ADR-13) & Deliveries ----------
+
+pub fn Store.alert_channels(s: Store) -> Vec<minicrond.model.AlertChannel> needs { std.sys.Fs } fails { StoreError } {
+    with_reader(s, { mut db =>
+        let rs = db.query("SELECT name,type,bot_token,chat_id,disable_notification,batch_window,notify_on FROM alert_channels ORDER BY name") catch {
+            e => fail from_bsqlite("list alert channels", e, db),
+        }
+        let out: Vec<minicrond.model.AlertChannel> = Vec.with_capacity(rs.len())
+        for i in 0u64..rs.len() {
+            let name = minicrond.sqlite.cell_str(rs, i, 0) catch { e => fail from_db_error(e) }
+            let channel_type = minicrond.sqlite.cell_str(rs, i, 1) catch { e => fail from_db_error(e) }
+            let bot_token = minicrond.sqlite.cell_str(rs, i, 2) catch { e => fail from_db_error(e) }
+            let chat_id = minicrond.sqlite.cell_str(rs, i, 3) catch { e => fail from_db_error(e) }
+            let disable_notification = minicrond.sqlite.cell_bool(rs, i, 4) catch { e => fail from_db_error(e) }
+            let batch_window = minicrond.sqlite.cell_i64(rs, i, 5) catch { e => fail from_db_error(e) }
+            let notify_str = minicrond.sqlite.cell_str_or_empty(rs, i, 6) catch { e => fail from_db_error(e) }
+            let notify_on: Vec<str> = if notify_str.is_empty() { [] } else { notify_str.split(",") }
+            out.push(minicrond.model.AlertChannel {
+                name,
+                channel_type,
+                bot_token,
+                has_bot_token: false,
+                chat_id,
+                disable_notification,
+                batch_window,
+                notify_on,
+            })
+        }
+        out
+    })?
+}
+
+priv fn normalize_alert_channel(mut c: minicrond.model.AlertChannel) fails { StoreError } {
+    if !minicrond.model.is_valid_name(c.name) {
+        fail store_err(StoreErrorKind.Validation, "invalid alert channel name")
+    }
+    if c.channel_type != "telegram" {
+        fail store_err(StoreErrorKind.Validation, "unsupported alert channel type")
+    }
+    if c.batch_window == 0 {
+        c.batch_window = 10
+    }
+    if c.batch_window < 1 || c.batch_window > 3600 {
+        fail store_err(StoreErrorKind.Validation, "batch_window must be between 1 and 3600 seconds")
+    }
+    if c.notify_on.is_empty() {
+        c.notify_on = minicrond.model.default_notify_on()
+    } else {
+        let seen = [false; 6]
+        for s in c.notify_on {
+            match minicrond.model.alert_status_order(s) {
+                .Some(idx) => { seen[idx] = true },
+                .None => fail store_err(StoreErrorKind.Validation, "invalid notify_on status: $s"),
+            }
+        }
+        let ordered: Vec<str> = []
+        let names = ["succeeded", "failed", "timeout", "skipped", "missed", "exhausted"]
+        for i in 0u64..6u64 {
+            if seen[i] {
+                ordered.push(names[i].clone())
+            }
+        }
+        c.notify_on = ordered
+    }
+    if c.chat_id.is_empty() || c.chat_id.len() > 256 {
+        fail store_err(StoreErrorKind.Validation, "chat_id must be 1..256 characters")
+    }
+    for i in 0u64..c.chat_id.len() {
+        let b = c.chat_id.byte(i)
+        if b == '\r' || b == '\n' {
+            fail store_err(StoreErrorKind.Validation, "chat_id must not contain newlines")
+        }
+    }
+    if c.bot_token.is_empty() || c.bot_token.len() > 256 {
+        fail store_err(StoreErrorKind.Validation, "invalid bot_token")
+    }
+    let colon_pos = c.bot_token.find(":") catch {
+        NotFound { .. } => fail store_err(StoreErrorKind.Validation, "invalid bot_token"),
+    }
+    if colon_pos == 0 || colon_pos + 1 >= c.bot_token.len() {
+        fail store_err(StoreErrorKind.Validation, "invalid bot_token")
+    }
+    for i in 0u64..colon_pos {
+        let b = c.bot_token.byte(i)
+        if b < '0' || b > '9' {
+            fail store_err(StoreErrorKind.Validation, "invalid bot_token")
+        }
+    }
+    for i in (colon_pos + 1)..c.bot_token.len() {
+        let b = c.bot_token.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            fail store_err(StoreErrorKind.Validation, "invalid bot_token")
+        }
+    }
+    c.has_bot_token = false
+}
+
+pub fn Store.put_alert_channel(
+    s: Store,
+    c: minicrond.model.AlertChannel,
+    actor: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let now_us = now_us_clock()
+    let ch = c.clone()
+    with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        let p_sel = [minicrond.sqlite.val_text(ch.name)]
+        let rs = db.query_params("SELECT bot_token FROM alert_channels WHERE name=?", p_sel) catch {
+            e => fail from_bsqlite("lookup alert channel", e, db),
+        }
+        let existing_token = ""
+        if rs.is_empty() {
+            let cnt_rs = db.query("SELECT COUNT(*) FROM alert_channels") catch {
+                e => fail from_bsqlite("count alert channels", e, db),
+            }
+            let count = minicrond.sqlite.cell_i64(cnt_rs, 0, 0) catch { e => fail from_db_error(e) }
+            if count.to_u64() >= minicrond.model.MAX_ALERT_CHANNELS {
+                fail store_err(StoreErrorKind.AlertChannelLimit, "alert channel limit reached")
+            }
+        } else {
+            existing_token = minicrond.sqlite.cell_str_or_empty(rs, 0, 0) catch { e => fail from_db_error(e) }
+        }
+        if ch.bot_token.is_empty() {
+            ch.bot_token = existing_token
+        }
+        normalize_alert_channel(mut ch)?
+        let notify_joined = std.text.join(ch.notify_on.clone(), ",")
+        let p_ins = [
+            minicrond.sqlite.val_text(ch.name),
+            minicrond.sqlite.val_text(ch.channel_type),
+            minicrond.sqlite.val_text(ch.bot_token),
+            minicrond.sqlite.val_text(ch.chat_id),
+            minicrond.sqlite.val_bool(ch.disable_notification),
+            minicrond.sqlite.val_int(ch.batch_window),
+            minicrond.sqlite.val_text(notify_joined),
+        ]
+        let _ = db.exec_params("INSERT INTO alert_channels(name,type,bot_token,chat_id,disable_notification,batch_window,notify_on) VALUES(?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET type=excluded.type,bot_token=excluded.bot_token,chat_id=excluded.chat_id,disable_notification=excluded.disable_notification,batch_window=excluded.batch_window,notify_on=excluded.notify_on", p_ins) catch {
+            e => fail from_bsqlite("save alert channel", e, db),
+        }
+        let safe = minicrond.model.encode_alert_channel_json(ch.redacted())
+        let p_aud = [
+            minicrond.sqlite.val_int(now_us),
+            minicrond.sqlite.val_text(actor),
+            minicrond.sqlite.val_text("save_alert_channel"),
+            minicrond.sqlite.val_text(ch.name),
+            minicrond.sqlite.val_text(safe),
+        ]
+        let _ = db.exec_params("INSERT INTO audit(at_us,actor,action,target,after) VALUES(?,?,?,?,?)", p_aud) catch {
+            e => fail from_bsqlite("audit alert channel", e, db),
+        }
+        tx_commit(mut db, mut committed)?
+    })?
+}
+
+priv struct AlertRefChange {
+    def: minicrond.model.Definition
+    before: str
+}
+
+pub fn Store.delete_alert_channel(
+    s: Store,
+    name: str,
+    remove_refs: bool,
+    actor: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let now_us = now_us_clock()
+    with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        let p_sel = [minicrond.sqlite.val_text(name)]
+        let exists_rs = db.query_params("SELECT 1 FROM alert_channels WHERE name=?", p_sel) catch {
+            e => fail from_bsqlite("lookup delete alert channel", e, db),
+        }
+        if exists_rs.is_empty() {
+            fail store_err(StoreErrorKind.NotFound, "alert channel not found: $name")
+        }
+        let defs_rs = db.query("SELECT definition_id,revision,spec,source,enabled FROM definitions WHERE deleted_us IS NULL ORDER BY name") catch {
+            e => fail from_bsqlite("scan definitions for alert channel", e, db),
+        }
+        let changes: Vec<AlertRefChange> = []
+        for i in 0u64..defs_rs.len() {
+            let id = minicrond.sqlite.cell_i64(defs_rs, i, 0) catch { e => fail from_db_error(e) }
+            let revision = minicrond.sqlite.cell_i64(defs_rs, i, 1) catch { e => fail from_db_error(e) }
+            let raw = minicrond.sqlite.cell_str(defs_rs, i, 2) catch { e => fail from_db_error(e) }
+            let source = minicrond.sqlite.cell_str_or_empty(defs_rs, i, 3) catch { e => fail from_db_error(e) }
+            let enabled = minicrond.sqlite.cell_bool(defs_rs, i, 4) catch { e => fail from_db_error(e) }
+            let d = minicrond.model.decode_definition_json(raw) catch {
+                e => fail store_err(StoreErrorKind.Db, "decode definition json: expected ${e.expected}"),
+            }
+            if !d.alerts.contains(name) {
+                continue
+            }
+            if !remove_refs {
+                fail store_err(StoreErrorKind.AlertChannelReferenced, "alert channel is referenced by definitions: ${d.name}")
+            }
+            if source == "config" {
+                fail store_err(StoreErrorKind.ReadOnly, "config-owned definition is read-only: edit alerts in config-owned definition ${d.name} first")
+            }
+            d.id = id
+            d.revision = revision
+            d.source = source
+            d.enabled = .Some(enabled)
+            let filtered: Vec<str> = []
+            for a in d.alerts {
+                if a != name {
+                    filtered.push(a.clone())
+                }
+            }
+            d.alerts = filtered
+            changes.push(AlertRefChange { def: d, before: raw })
+        }
+        for ch in changes {
+            let (raw_new, hash_new) = minicrond.model.canonical_definition(ch.def)
+            let rev_new = ch.def.revision + 1
+            let p_upd = [
+                minicrond.sqlite.val_text(raw_new),
+                minicrond.sqlite.val_text(hash_new),
+                minicrond.sqlite.val_int(rev_new),
+                minicrond.sqlite.val_int(now_us),
+                minicrond.sqlite.val_int(ch.def.id),
+            ]
+            let _ = db.exec_params("UPDATE definitions SET spec=?,spec_hash=?,revision=?,updated_us=? WHERE definition_id=?", p_upd) catch {
+                e => fail from_bsqlite("update definition remove alert ref", e, db),
+            }
+            let p_rev = [
+                minicrond.sqlite.val_int(ch.def.id),
+                minicrond.sqlite.val_int(rev_new),
+                minicrond.sqlite.val_text(raw_new),
+                minicrond.sqlite.val_text(hash_new),
+                minicrond.sqlite.val_text(actor),
+                minicrond.sqlite.val_int(now_us),
+            ]
+            let _ = db.exec_params("INSERT INTO definition_revisions(definition_id,revision,spec,spec_hash,actor,at_us) VALUES(?,?,?,?,?,?)", p_rev) catch {
+                e => fail from_bsqlite("insert remove alert ref revision", e, db),
+            }
+            let p_aud = [
+                minicrond.sqlite.val_int(now_us),
+                minicrond.sqlite.val_text(actor),
+                minicrond.sqlite.val_text("remove_alert_reference"),
+                minicrond.sqlite.val_text(ch.def.name),
+                minicrond.sqlite.val_text(ch.before),
+                minicrond.sqlite.val_text(raw_new),
+            ]
+            let _ = db.exec_params("INSERT INTO audit(at_us,actor,action,target,before,after) VALUES(?,?,?,?,?,?)", p_aud) catch {
+                e => fail from_bsqlite("audit remove alert ref", e, db),
+            }
+        }
+        let _ = db.exec_params("DELETE FROM alert_channels WHERE name=?", p_sel) catch {
+            e => fail from_bsqlite("delete alert channel", e, db),
+        }
+        let p_da = [
+            minicrond.sqlite.val_int(now_us),
+            minicrond.sqlite.val_text(actor),
+            minicrond.sqlite.val_text("delete_alert_channel"),
+            minicrond.sqlite.val_text(name),
+        ]
+        let _ = db.exec_params("INSERT INTO audit(at_us,actor,action,target) VALUES(?,?,?,?)", p_da) catch {
+            e => fail from_bsqlite("audit delete alert channel", e, db),
+        }
+        tx_commit(mut db, mut committed)?
+    })?
+}
+
+priv fn alert_stamp(u: AlertUpdate, now_us: i64) -> i64 {
+    if u.at_us == 0 { now_us } else { u.at_us }
+}
+
+pub fn Store.record_alerts(
+    s: Store,
+    updates: [AlertUpdate],
+) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if updates.len == 0 {
+        return
+    }
+    let now_us = now_us_clock()
+    with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        for u in updates {
+            let p = [
+                minicrond.sqlite.val_text(u.run_id),
+                minicrond.sqlite.val_text(u.channel),
+                minicrond.sqlite.val_text(u.status),
+                minicrond.sqlite.val_int(u.attempts),
+                minicrond.sqlite.val_text(u.last_error),
+                minicrond.sqlite.val_int(alert_stamp(u, now_us)),
+            ]
+            let _ = db.exec_params(RECORD_ALERT_SQL, p) catch {
+                e => fail from_bsqlite("record alert", e, db),
+            }
+        }
+        tx_commit(mut db, mut committed)?
+    })?
+}
+
+pub fn Store.record_alerts_for_stored_runs(
+    s: Store,
+    updates: [AlertUpdate],
+) -> Vec<AlertUpdate> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if updates.len == 0 {
+        return []
+    }
+    let now_us = now_us_clock()
+    with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        let stored: Map<str, bool> = Map.new()
+        let missing: Vec<AlertUpdate> = []
+        for u in updates {
+            let ok = match stored.get_view(u.run_id) {
+                .Some(v) => v,
+                .None => {
+                    let p_chk = [minicrond.sqlite.val_text(u.run_id)]
+                    let rs = db.query_params("SELECT 1 FROM runs WHERE run_id=?", p_chk) catch {
+                        e => fail from_bsqlite("check stored run for alert", e, db),
+                    }
+                    let found = !rs.is_empty()
+                    stored.insert(u.run_id.clone(), found)
+                    found
+                },
+            }
+            if !ok {
+                missing.push(u.clone())
+                continue
+            }
+            let p = [
+                minicrond.sqlite.val_text(u.run_id),
+                minicrond.sqlite.val_text(u.channel),
+                minicrond.sqlite.val_text(u.status),
+                minicrond.sqlite.val_int(u.attempts),
+                minicrond.sqlite.val_text(u.last_error),
+                minicrond.sqlite.val_int(alert_stamp(u, now_us)),
+            ]
+            let _ = db.exec_params(RECORD_ALERT_SQL, p) catch {
+                e => fail from_bsqlite("record stored run alert", e, db),
+            }
+        }
+        tx_commit(mut db, mut committed)?
+        missing
+    })?
+}
+
+pub fn Store.run_alerts(s: Store, run_id: str) -> Vec<minicrond.model.AlertDelivery> needs { std.sys.Fs } fails { StoreError } {
+    let params = [minicrond.sqlite.val_text(run_id)]
+    with_reader(s, { mut db =>
+        let rs = db.query_params("SELECT channel,status,attempts,last_error,updated_us FROM alert_deliveries WHERE run_id=? ORDER BY channel", params) catch {
+            e => fail from_bsqlite("run alerts", e, db),
+        }
+        let out: Vec<minicrond.model.AlertDelivery> = Vec.with_capacity(rs.len())
+        for i in 0u64..rs.len() {
+            let channel = minicrond.sqlite.cell_str(rs, i, 0) catch { e => fail from_db_error(e) }
+            let status = minicrond.sqlite.cell_str(rs, i, 1) catch { e => fail from_db_error(e) }
+            let attempts = minicrond.sqlite.cell_i64(rs, i, 2) catch { e => fail from_db_error(e) }
+            let last_error = minicrond.sqlite.cell_str_or_empty(rs, i, 3) catch { e => fail from_db_error(e) }
+            let updated_us = minicrond.sqlite.cell_i64(rs, i, 4) catch { e => fail from_db_error(e) }
+            out.push(minicrond.model.AlertDelivery { channel, status, attempts, last_error, updated_us })
+        }
+        out
+    })?
+}
+
+pub fn Store.alert_metrics(s: Store) -> Map<str, i64> needs { std.sys.Fs } fails { StoreError } {
+    with_reader(s, { mut db =>
+        let rs = db.query("SELECT status,count(*) FROM alert_deliveries GROUP BY status") catch {
+            e => fail from_bsqlite("alert metrics", e, db),
+        }
+        let out: Map<str, i64> = Map.new()
+        for i in 0u64..rs.len() {
+            let status = minicrond.sqlite.cell_str(rs, i, 0) catch { e => fail from_db_error(e) }
+            let count = minicrond.sqlite.cell_i64(rs, i, 1) catch { e => fail from_db_error(e) }
+            out.insert(move status, count)
+        }
+        out
+    })?
+}
+
+pub fn Store.interrupt_alerts(s: Store, now_us: i64) needs { std.sys.Fs } fails { StoreError } {
+    let params = [minicrond.sqlite.val_int(now_us)]
+    let _ = with_writer(s, { mut db =>
+        db.exec_params("UPDATE alert_deliveries SET status='interrupted',last_error='daemon restarted before delivery completed',updated_us=? WHERE status IN ('queued','sending')", params) catch {
+            e => fail from_bsqlite("interrupt alerts", e, db),
+        }
+    })?
+}
+
+// ---------- Worker Exhaustion (ADR-14) ----------
+
+pub fn Store.save_worker_exhaustion(
+    s: Store,
+    d: minicrond.model.Definition,
+    state: minicrond.model.WorkerExhaustion,
+) needs { std.sys.Fs } fails { StoreError } {
+    let encoded = minicrond.model.encode_worker_exhaustion_json(state)
+    let key = "$WORKER_STATE_PREFIX${d.id}"
+    with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        let p_chk = [minicrond.sqlite.val_int(d.id), minicrond.sqlite.val_int(d.revision)]
+        let rs = db.query_params("SELECT 1 FROM definitions WHERE definition_id=? AND revision=? AND deleted_us IS NULL", p_chk) catch {
+            e => fail from_bsqlite("check worker exhaustion definition", e, db),
+        }
+        if rs.is_empty() {
+            fail store_err(StoreErrorKind.RevisionConflict, "worker definition revision mismatch or deleted")
+        }
+        let p_ins = [minicrond.sqlite.val_text(key), minicrond.sqlite.val_text(encoded)]
+        let _ = db.exec_params("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", p_ins) catch {
+            e => fail from_bsqlite("persist worker exhaustion", e, db),
+        }
+        tx_commit(mut db, mut committed)?
+    })?
+}
+
+pub fn Store.clear_worker_exhaustion(s: Store, name: str) needs { std.sys.Fs } fails { StoreError } {
+    let _ = with_writer(s, { mut db =>
+        if name.is_empty() {
+            let p = [
+                minicrond.sqlite.val_int(WORKER_STATE_PREFIX.len().to_i64()),
+                minicrond.sqlite.val_text(WORKER_STATE_PREFIX),
+            ]
+            db.exec_params("DELETE FROM meta WHERE substr(key,1,?)=?", p) catch {
+                e => fail from_bsqlite("clear all worker exhaustion", e, db),
+            }
+        } else {
+            let p = [minicrond.sqlite.val_text(WORKER_STATE_PREFIX), minicrond.sqlite.val_text(name)]
+            db.exec_params("DELETE FROM meta WHERE key IN (SELECT ? || definition_id FROM definitions WHERE name=?)", p) catch {
+                e => fail from_bsqlite("clear worker exhaustion", e, db),
+            }
+        }
+    })?
+}
+
+pub fn Store.worker_exhaustions(s: Store) -> Map<str, minicrond.model.WorkerExhaustion> needs { std.sys.Fs } fails { StoreError } {
+    let params = [minicrond.sqlite.val_text(WORKER_STATE_PREFIX)]
+    with_reader(s, { mut db =>
+        let rs = db.query_params("SELECT d.name,d.revision,m.value FROM definitions d JOIN meta m ON m.key=? || d.definition_id WHERE d.kind='worker' AND d.deleted_us IS NULL", params) catch {
+            e => fail from_bsqlite("read worker exhaustions", e, db),
+        }
+        let out: Map<str, minicrond.model.WorkerExhaustion> = Map.new()
+        for i in 0u64..rs.len() {
+            let name = minicrond.sqlite.cell_str(rs, i, 0) catch { e => fail from_db_error(e) }
+            let revision = minicrond.sqlite.cell_i64(rs, i, 1) catch { e => fail from_db_error(e) }
+            let val = minicrond.sqlite.cell_str(rs, i, 2) catch { e => fail from_db_error(e) }
+            let state = minicrond.model.decode_worker_exhaustion_json(val) catch {
+                e => fail store_err(StoreErrorKind.Db, "decode worker $name exhaustion: expected ${e.expected}"),
+            }
+            if state.revision == revision {
+                out.insert(move name, move state)
+            }
+        }
+        out
+    })?
+}
+
+// ---------- Schedule State ----------
+
+pub fn Store.schedule_state(s: Store, def_id: i64) -> ScheduleState needs { std.sys.Fs } fails { StoreError } {
+    let params = [minicrond.sqlite.val_int(def_id)]
+    with_writer(s, { mut db =>
+        let rs = db.query_params("SELECT anchor_us,last_fire_us,next_fire_us,schedule_hash FROM schedule_state WHERE definition_id=?", params) catch {
+            e => fail from_bsqlite("get schedule state", e, db),
+        }
+        if rs.is_empty() {
+            fail store_err(StoreErrorKind.NotFound, "schedule state not found")
+        }
+        let anchor_us = minicrond.sqlite.cell_i64(rs, 0, 0) catch { e => fail from_db_error(e) }
+        let last_fire_us = minicrond.sqlite.cell_opt_i64(rs, 0, 1) catch { e => fail from_db_error(e) }
+        let next_fire_us = minicrond.sqlite.cell_opt_i64(rs, 0, 2) catch { e => fail from_db_error(e) }
+        let schedule_hash = minicrond.sqlite.cell_str(rs, 0, 3) catch { e => fail from_db_error(e) }
+        ScheduleState { anchor_us, last_fire_us, next_fire_us, schedule_hash }
+    })?
+}
+
+pub fn Store.last_scheduled_fire(s: Store, def_id: i64) -> Option<i64> needs { std.sys.Fs } fails { StoreError } {
+    let params = [minicrond.sqlite.val_int(def_id)]
+    with_writer(s, { mut db =>
+        let rs = db.query_params("SELECT MAX(scheduled_for_us) FROM runs WHERE definition_id=? AND trigger='schedule' AND scheduled_for_us IS NOT NULL", params) catch {
+            e => fail from_bsqlite("last scheduled fire", e, db),
+        }
+        if rs.is_empty() {
+            .None
+        } else {
+            minicrond.sqlite.cell_opt_i64(rs, 0, 0) catch { e => fail from_db_error(e) }
+        }
+    })?
+}
+
+pub fn Store.schedule_next_batch(s: Store) -> Map<i64, i64> needs { std.sys.Fs } fails { StoreError } {
+    with_reader(s, { mut db =>
+        let rs = db.query("SELECT definition_id,next_fire_us FROM schedule_state WHERE next_fire_us IS NOT NULL") catch {
+            e => fail from_bsqlite("schedule next batch", e, db),
+        }
+        let out: Map<i64, i64> = Map.new()
+        for i in 0u64..rs.len() {
+            let id = minicrond.sqlite.cell_i64(rs, i, 0) catch { e => fail from_db_error(e) }
+            let next_us = minicrond.sqlite.cell_i64(rs, i, 1) catch { e => fail from_db_error(e) }
+            out.insert(id, next_us)
+        }
+        out
+    })?
+}
+
+pub fn Store.set_schedule_state(
+    s: Store,
+    def_id: i64,
+    hash: str,
+    anchor_us: i64,
+    last_us: Option<i64>,
+    next_us: Option<i64>,
+) needs { std.sys.Fs } fails { StoreError } {
+    let params = [
+        minicrond.sqlite.val_int(def_id),
+        minicrond.sqlite.val_text(hash),
+        minicrond.sqlite.val_int(anchor_us),
+        minicrond.sqlite.val_opt_i64(last_us),
+        minicrond.sqlite.val_opt_i64(next_us),
+    ]
+    let _ = exec_relaxed(s, "set schedule state", SET_SCHEDULE_STATE_SQL, params)?
+}
+
+// ---------- Retention & Pruning ----------
+
+pub fn Store.retention_candidates(
+    s: Store,
+    def_id: i64,
+    keep: i64,
+    older_than_us: Option<i64>,
+    cursor: Option<RetentionCursor>,
+    limit: i64,
+    now_us: i64 = 0,
+) -> Vec<RetentionCursor> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if limit <= 0 {
+        fail store_err(StoreErrorKind.Validation, "retention page limit must be positive")
+    }
+    let ts_now = if now_us != 0 { now_us } else { now_us_clock() }
+    let term = "status IN ('succeeded','failed','timeout','stopped','interrupted','skipped','missed')"
+    with_reader(s, { mut db =>
+        // 1. Newest terminal run always survives.
+        let p_new = [minicrond.sqlite.val_int(def_id)]
+        let new_rs = db.query_params("SELECT run_id FROM runs WHERE definition_id=? AND $term ORDER BY COALESCE(ended_us,queued_us) DESC, run_id DESC LIMIT 1", p_new) catch {
+            e => fail from_bsqlite("retention newest", e, db),
+        }
+        if new_rs.is_empty() {
+            return []
+        }
+        let newest_id = minicrond.sqlite.cell_str(new_rs, 0, 0) catch { e => fail from_db_error(e) }
+
+        // 2. Count boundary (keep-th newest terminal run).
+        let has_boundary = false
+        let b_sort_us: i64 = 0
+        let b_run_id = ""
+        if keep > 0 {
+            let offset = keep - 1
+            let p_b = [minicrond.sqlite.val_int(def_id), minicrond.sqlite.val_int(offset)]
+            let b_rs = db.query_params("SELECT COALESCE(ended_us,queued_us) AS sort_us, run_id FROM runs WHERE definition_id=? AND $term ORDER BY sort_us DESC, run_id DESC LIMIT 1 OFFSET ?", p_b) catch {
+                e => fail from_bsqlite("retention boundary", e, db),
+            }
+            if !b_rs.is_empty() {
+                has_boundary = true
+                b_sort_us = minicrond.sqlite.cell_i64(b_rs, 0, 0) catch { e => fail from_db_error(e) }
+                b_run_id = minicrond.sqlite.cell_str(b_rs, 0, 1) catch { e => fail from_db_error(e) }
+            }
+        }
+
+        if !has_boundary && older_than_us.is_none() {
+            return []
+        }
+
+        // 3. Query eligible candidates strictly older than boundary or older_than_us.
+        let params: Vec<bsqlite.OwnedVal> = []
+        let q = "SELECT r.run_id, COALESCE(r.ended_us,r.queued_us) AS sort_us FROM runs AS r WHERE r.definition_id=? AND r.$term AND r.run_id<>?"
+        params.push(minicrond.sqlite.val_int(def_id))
+        params.push(minicrond.sqlite.val_text(newest_id))
+
+        let elig_parts: Vec<str> = []
+        if has_boundary {
+            elig_parts.push("(COALESCE(r.ended_us,r.queued_us)<? OR (COALESCE(r.ended_us,r.queued_us)=? AND r.run_id<?))")
+            params.push(minicrond.sqlite.val_int(b_sort_us))
+            params.push(minicrond.sqlite.val_int(b_sort_us))
+            params.push(minicrond.sqlite.val_text(b_run_id))
+        }
+        if older_than_us is .Some(age_us) {
+            elig_parts.push("(r.ended_us IS NOT NULL AND r.ended_us<?)")
+            params.push(minicrond.sqlite.val_int(age_us))
+        }
+        q.push(" AND (")
+        q.push(std.text.join(elig_parts, " OR "))
+        q.push(")")
+
+        q.push(" AND NOT EXISTS (SELECT 1 FROM idempotency AS i WHERE i.run_id=r.run_id AND i.created_us>?)")
+        params.push(minicrond.sqlite.val_int(ts_now - DAY_US))
+
+        if cursor is .Some(c) {
+            q.push(" AND (COALESCE(r.ended_us,r.queued_us)<? OR (COALESCE(r.ended_us,r.queued_us)=? AND r.run_id<?))")
+            params.push(minicrond.sqlite.val_int(c.sort_us))
+            params.push(minicrond.sqlite.val_int(c.sort_us))
+            params.push(minicrond.sqlite.val_text(c.id))
+        }
+        q.push(" ORDER BY sort_us DESC, r.run_id DESC LIMIT ?")
+        params.push(minicrond.sqlite.val_int(limit))
+
+        let rs = db.query_params(q, params) catch {
+            e => fail from_bsqlite("retention candidates", e, db),
+        }
+        let out: Vec<RetentionCursor> = Vec.with_capacity(rs.len())
+        for i in 0u64..rs.len() {
+            let id = minicrond.sqlite.cell_str(rs, i, 0) catch { e => fail from_db_error(e) }
+            let sus = minicrond.sqlite.cell_i64(rs, i, 1) catch { e => fail from_db_error(e) }
+            out.push(RetentionCursor { id, sort_us: sus })
+        }
+        out
+    })?
+}
+
+pub fn Store.delete_runs(s: Store, ids: [str], now_us: i64) needs { std.sys.Fs } fails { StoreError } {
+    if ids.len == 0 {
+        return
+    }
+    let in_clause = placeholders(ids.len)
+    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(ids.len + 1)
+    for id in ids {
+        params.push(minicrond.sqlite.val_text(id))
+    }
+    params.push(minicrond.sqlite.val_int(now_us - DAY_US))
+    let sql = "DELETE FROM runs WHERE run_id IN ($in_clause) AND status NOT IN ('pending','running','queued') AND NOT EXISTS (SELECT 1 FROM idempotency WHERE idempotency.run_id=runs.run_id AND created_us>?)"
+    let _ = with_writer(s, { mut db =>
+        db.exec_params(sql, params) catch {
+            e => fail from_bsqlite("delete runs", e, db),
+        }
+    })?
+}
+
+pub fn Store.prune_metadata(s: Store, audit_keep: i64, now_us: i64) needs { std.sys.Fs } fails { StoreError } {
+    with_writer(s, { mut db =>
+        tx_begin(mut db)?
+        let committed = false
+        defer tx_rollback_if_open(mut db, committed)
+        let p_idem = [minicrond.sqlite.val_int(now_us - DAY_US)]
+        let _ = db.exec_params("DELETE FROM idempotency WHERE created_us<=?", p_idem) catch {
+            e => fail from_bsqlite("prune idempotency", e, db),
+        }
+        let p_aud = [minicrond.sqlite.val_int(audit_keep)]
+        let _ = db.exec_params("DELETE FROM audit WHERE id <= (SELECT id FROM audit ORDER BY id DESC LIMIT 1 OFFSET ?)", p_aud) catch {
+            e => fail from_bsqlite("prune audit", e, db),
+        }
+        // Keep the newest 100 revisions per definition_id using window function ROW_NUMBER().
+        let drop_rs = db.query("SELECT definition_id,revision FROM (SELECT definition_id,revision,ROW_NUMBER() OVER (PARTITION BY definition_id ORDER BY revision DESC) AS n FROM definition_revisions) WHERE n>100") catch {
+            e => fail from_bsqlite("select old definition_revisions", e, db),
+        }
+        for i in 0u64..drop_rs.len() {
+            let did = minicrond.sqlite.cell_i64(drop_rs, i, 0) catch { e => fail from_db_error(e) }
+            let rev = minicrond.sqlite.cell_i64(drop_rs, i, 1) catch { e => fail from_db_error(e) }
+            let p_del = [minicrond.sqlite.val_int(did), minicrond.sqlite.val_int(rev)]
+            let _ = db.exec_params("DELETE FROM definition_revisions WHERE definition_id=? AND revision=?", p_del) catch {
+                e => fail from_bsqlite("delete old definition_revision", e, db),
+            }
+        }
+        tx_commit(mut db, mut committed)?
+    })?
+}
+
+// ---------- Metrics Aggregation ----------
+
+@derive(Copy)
+priv struct DurationSample {
+    value: i64
+    job_idx: i64
+    bucket_idx: i64
+}
+
+priv fn percentile_ranks(count: i64) -> (i64, i64) {
+    if count <= 0 {
+        return (-1, -1)
+    }
+    let p50 = std.num.min(count - 1, (count.to_f64() * 0.5).to_i64())
+    let p95 = std.num.min(count - 1, (count.to_f64() * 0.95).to_i64())
+    (p50, p95)
+}
+
+priv fn bucket_sample_us(start_us: i64, window_us: i64, buckets: i64, i: i64) -> i64 {
+    start_us + (i * window_us) / buckets + window_us / buckets / 2
+}
+
+priv fn lower_bound_bucket(start_us: i64, window_us: i64, buckets: i64, target: i64) -> i64 {
+    let lo: i64 = 0
+    let hi: i64 = buckets
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if bucket_sample_us(start_us, window_us, buckets, mid) >= target {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    lo
+}
+
+priv fn add_interval(
+    mut diff: Vec<i64>,
+    start_us: i64,
+    window_us: i64,
+    buckets: i64,
+    from: i64,
+    until: i64,
+) {
+    let first = lower_bound_bucket(start_us, window_us, buckets, from)
+    let last = lower_bound_bucket(start_us, window_us, buckets, until)
+    if first < last {
+        diff[first.to_u64()] = diff[first.to_u64()] + 1
+        diff[last.to_u64()] = diff[last.to_u64()] - 1
+    }
+}
+
+priv fn is_failed_status(status: str) -> bool {
+    status == "failed" || status == "timeout" || status == "interrupted"
+}
+
+priv fn is_active_status(status: str) -> bool {
+    status == "queued" || status == "pending" || status == "running"
+}
+
+pub fn Store.run_metrics(
+    s: Store,
+    since_us: i64,
+    now_us: i64,
+    buckets_in: i64,
+) -> RunMetrics needs { std.sys.Fs } fails { StoreError } {
+    let buckets = std.num.clamp(buckets_in, 1, 288)
+    let b_u64 = buckets.to_u64()
+    let out = RunMetrics {
+        buckets: Vec.filled(b_u64, BucketMetrics {}),
+    }
+    let start_us = since_us
+    let end_us = now_us
+    let window_us = std.num.max(end_us - start_us, 1)
+
+    let samples: Vec<DurationSample> = []
+    let duration_count: i64 = 0
+    let jobs: Vec<JobMetrics> = []
+    let job_duration_counts: Vec<i64> = []
+    let bucket_duration_counts: Vec<i64> = Vec.filled(b_u64, 0)
+    let queued_diff: Vec<i64> = Vec.filled(b_u64 + 1, 0)
+    let active_diff: Vec<i64> = Vec.filled(b_u64 + 1, 0)
+    let job_idx_map: Map<str, i64> = Map.new()
+
+    let params = [minicrond.sqlite.val_int(start_us), minicrond.sqlite.val_int(start_us)]
+    let rs = with_reader(s, { mut db =>
+        db.query_params("SELECT job,status,queued_us,started_us,ended_us FROM runs WHERE queued_us>=? OR ended_us>=? OR status IN ('queued','pending','running')", params) catch {
+            e => fail from_bsqlite("run metrics query", e, db),
+        }
+    })?
+
+    for i in 0u64..rs.len() {
+        let job = minicrond.sqlite.cell_str(rs, i, 0) catch { e => fail from_db_error(e) }
+        let status = minicrond.sqlite.cell_str(rs, i, 1) catch { e => fail from_db_error(e) }
+        let queued_us = minicrond.sqlite.cell_i64(rs, i, 2) catch { e => fail from_db_error(e) }
+        let started_opt = minicrond.sqlite.cell_opt_i64(rs, i, 3) catch { e => fail from_db_error(e) }
+        let ended_opt = minicrond.sqlite.cell_opt_i64(rs, i, 4) catch { e => fail from_db_error(e) }
+
+        let (has_dur, dur_ms): (bool, i64) = match (started_opt, ended_opt) {
+            (.Some(st), .Some(en)) if en >= st => (true, (en - st) / 1000),
+            _ => (false, 0),
+        }
+        let sample = DurationSample { value: dur_ms, job_idx: -1, bucket_idx: -1 }
+
+        let queued_in_window = queued_us >= start_us && queued_us <= end_us
+        if queued_in_window {
+            out.total = out.total + 1
+            let jidx = match job_idx_map.get_view(job) {
+                .Some(idx) => idx,
+                .None => {
+                    let idx = jobs.len().to_i64()
+                    job_idx_map.insert(job.clone(), idx)
+                    jobs.push(JobMetrics { name: job.clone() })
+                    job_duration_counts.push(0)
+                    idx
+                },
+            }
+            let ju = jidx.to_u64()
+            jobs[ju].total = jobs[ju].total + 1
+            if status == "succeeded" {
+                out.succeeded = out.succeeded + 1
+                jobs[ju].succeeded = jobs[ju].succeeded + 1
+            } else if is_failed_status(status) {
+                out.failed = out.failed + 1
+                jobs[ju].failed = jobs[ju].failed + 1
+            }
+            if has_dur {
+                sample.job_idx = jidx
+                duration_count = duration_count + 1
+                job_duration_counts[ju] = job_duration_counts[ju] + 1
+            }
+        }
+
+        if is_active_status(status) {
+            let jidx = match job_idx_map.get_view(job) {
+                .Some(idx) => idx,
+                .None => {
+                    let idx = jobs.len().to_i64()
+                    job_idx_map.insert(job.clone(), idx)
+                    jobs.push(JobMetrics { name: job.clone() })
+                    job_duration_counts.push(0)
+                    idx
+                },
+            }
+            let ju = jidx.to_u64()
+            jobs[ju].active = jobs[ju].active + 1
+            if status == "pending" || status == "queued" {
+                out.queued = out.queued + 1
+            } else {
+                out.active = out.active + 1
+            }
+        }
+
+        if ended_opt is .Some(en) {
+            if en >= start_us && en <= end_us {
+                let raw_idx = ((en - start_us) * buckets) / window_us
+                let bidx = std.num.clamp(raw_idx, 0, buckets - 1)
+                let bu = bidx.to_u64()
+                if status == "succeeded" {
+                    out.buckets[bu].success = out.buckets[bu].success + 1
+                } else if is_failed_status(status) {
+                    out.buckets[bu].failure = out.buckets[bu].failure + 1
+                }
+                if has_dur {
+                    sample.bucket_idx = bidx
+                    bucket_duration_counts[bu] = bucket_duration_counts[bu] + 1
+                }
+            }
+        }
+
+        if sample.job_idx >= 0 || sample.bucket_idx >= 0 {
+            samples.push(sample)
+        }
+
+        let ended_bound = match ended_opt {
+            .Some(en) if en < end_us + 1 => en,
+            _ => end_us + 1,
+        }
+        let queued_until = match started_opt {
+            .Some(st) if st < ended_bound => st,
+            _ => ended_bound,
+        }
+        add_interval(mut queued_diff, start_us, window_us, buckets, queued_us, queued_until)
+        if started_opt is .Some(st) {
+            add_interval(mut active_diff, start_us, window_us, buckets, st, ended_bound)
+        }
+    }
+
+    let queued_now: i64 = 0
+    let active_now: i64 = 0
+    for i in 0u64..b_u64 {
+        queued_now = queued_now + queued_diff[i]
+        active_now = active_now + active_diff[i]
+        out.buckets[i].queued = queued_now
+        out.buckets[i].active = active_now
+    }
+
+    samples.sort_by({ a, b =>
+        if a.value < b.value {
+            Ordering.Less
+        } else if a.value > b.value {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+
+    let (global_p50, global_p95) = percentile_ranks(duration_count)
+    let global_seen: i64 = 0
+    let job_seen: Vec<i64> = Vec.filled(jobs.len(), 0)
+    let job_p50: Vec<i64> = Vec.filled(jobs.len(), -1)
+    let job_p95: Vec<i64> = Vec.filled(jobs.len(), -1)
+    for i in 0u64..jobs.len() {
+        let (p50, p95) = percentile_ranks(job_duration_counts[i])
+        job_p50[i] = p50
+        job_p95[i] = p95
+    }
+    let bucket_seen: Vec<i64> = Vec.filled(b_u64, 0)
+    let bucket_p50: Vec<i64> = Vec.filled(b_u64, -1)
+    let bucket_p95: Vec<i64> = Vec.filled(b_u64, -1)
+    for i in 0u64..b_u64 {
+        let (p50, p95) = percentile_ranks(bucket_duration_counts[i])
+        bucket_p50[i] = p50
+        bucket_p95[i] = p95
+    }
+
+    for sample in samples {
+        if sample.job_idx >= 0 {
+            if global_seen == global_p50 {
+                out.duration_p50_ms = .Some(sample.value)
+            }
+            if global_seen == global_p95 {
+                out.duration_p95_ms = .Some(sample.value)
+            }
+            global_seen = global_seen + 1
+            let ju = sample.job_idx.to_u64()
+            if job_seen[ju] == job_p50[ju] {
+                jobs[ju].duration_p50_ms = .Some(sample.value)
+            }
+            if job_seen[ju] == job_p95[ju] {
+                jobs[ju].duration_p95_ms = .Some(sample.value)
+            }
+            job_seen[ju] = job_seen[ju] + 1
+        }
+        if sample.bucket_idx >= 0 {
+            let bu = sample.bucket_idx.to_u64()
+            if bucket_seen[bu] == bucket_p50[bu] {
+                out.buckets[bu].duration_p50_ms = .Some(sample.value)
+            }
+            if bucket_seen[bu] == bucket_p95[bu] {
+                out.buckets[bu].duration_p95_ms = .Some(sample.value)
+            }
+            bucket_seen[bu] = bucket_seen[bu] + 1
+        }
+    }
+
+    jobs.sort_by({ a, b =>
+        if a.total > b.total {
+            Ordering.Less
+        } else if a.total < b.total {
+            Ordering.Greater
+        } else if a.name < b.name {
+            Ordering.Less
+        } else if a.name > b.name {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    out.jobs = jobs
+    out
+}

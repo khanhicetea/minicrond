@@ -1,0 +1,207 @@
+namespace minicrond.procstats
+
+pub const SUPPORTED: bool = true
+
+// Linux procfs exposes CPU ticks in USER_HZ (100 on supported Linux amd64/
+// arm64), independent of the kernel's scheduler HZ configuration.
+priv const TICK_US: i64 = 10_000
+priv const MAX_STAT_BYTES: u64 = 4096
+
+@derive(Show)
+pub struct ProcStatsError {
+    pub message: str
+}
+
+@derive(Eq)
+pub struct Sample {
+    pub sampled_at_us: i64
+    pub start_id: str
+    pub cpu_us: i64
+    pub rss_bytes: i64
+}
+
+pub fn encode_sample_json(s: Sample) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"sampled_at\":")
+    minicrond.model.push_json_str_go(mut out, minicrond.model.format_rfc3339_us(s.sampled_at_us))
+    out.push_str(",\"process_start_id\":")
+    minicrond.model.push_json_str_go(mut out, s.start_id)
+    out.push_str(",\"cpu_us\":")
+    out.push_i64(s.cpu_us)
+    out.push_str(",\"rss_bytes\":")
+    out.push_i64(s.rss_bytes)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn read_sample(pid: i32, expected_start_id: str) -> Sample needs { std.sys.Fs, minicrond.posix.Raw } fails { ProcStatsError } {
+    if pid <= 0 {
+        fail ProcStatsError { message: "process not started" }
+    }
+    let path = "/proc/$pid/stat"
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail ProcStatsError { message: "read process stats: $path" }
+    }
+    if raw.len() > MAX_STAT_BYTES {
+        fail ProcStatsError { message: "process stats exceed limit" }
+    }
+    let tail = stat_tail_after_comm(raw.view_of())?
+    let page_bytes = minicrond.posix.Raw.getpagesize()
+    let sample = parse_stat_tail(tail, page_bytes)?
+    if !expected_start_id.is_empty() && sample.start_id != expected_start_id {
+        fail ProcStatsError { message: "process identity changed" }
+    }
+    sample.sampled_at_us = minicrond.posix.Raw.now_unix_us()
+    sample
+}
+
+pub fn read_start_id(pid: i32) -> str needs { std.sys.Fs } fails { ProcStatsError } {
+    if pid <= 0 {
+        fail ProcStatsError { message: "process not started" }
+    }
+    let path = "/proc/$pid/stat"
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail ProcStatsError { message: "read process stats: $path" }
+    }
+    if raw.len() > MAX_STAT_BYTES {
+        fail ProcStatsError { message: "process stats exceed limit" }
+    }
+    let tail = stat_tail_after_comm(raw.view_of())?
+    parse_start_id_tail(tail)?
+}
+
+// group_has_live_member scans procfs for a non-zombie member of pgid.
+// An unreadable procfs reports the group as alive.
+pub fn group_has_live_member(pgid: i32) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("/proc") catch {
+        std.sys.IoError { .. } => return true
+    }
+    let want = "$pgid"
+    for entry in entries {
+        if entry.name.is_empty() {
+            continue
+        }
+        let b0 = entry.name.byte(0)
+        if b0 < '0' || b0 > '9' {
+            continue
+        }
+        let raw = std.sys.Fs.read("/proc/${entry.name}/stat") catch {
+            std.sys.IoError { .. } => continue
+        }
+        let tail = stat_tail_after_comm(raw.view_of()) catch {
+            ProcStatsError { .. } => continue
+        }
+        let fields = split_ascii_fields(tail)
+        if fields.len() < 3 || fields[2] != want {
+            continue
+        }
+        if fields[0] != "Z" && fields[0] != "X" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_stat(stat: str, page_bytes: i64) -> Sample fails { ProcStatsError } {
+    let bytes = std.bytes.of_str(stat)
+    let tail = stat_tail_after_comm(bytes.view_of())?
+    parse_stat_tail(tail, page_bytes)?
+}
+
+priv fn parse_start_id_from_stat(stat: str) -> str fails { ProcStatsError } {
+    let bytes = std.bytes.of_str(stat)
+    let tail = stat_tail_after_comm(bytes.view_of())?
+    parse_start_id_tail(tail)?
+}
+
+priv fn stat_tail_after_comm(raw: [u8]) -> str fails { ProcStatsError } {
+    let found = false
+    let pos: u64 = 0
+    let i = raw.len
+    while i > 0 {
+        i -= 1
+        if raw[i] == ')' {
+            found = true
+            pos = i
+            break
+        }
+    }
+    if !found {
+        fail ProcStatsError { message: "invalid process stats" }
+    }
+    let rest = raw[(pos + 1)..raw.len]
+    std.text.from_utf8_slice(rest) catch {
+        std.Malformed { .. } => fail ProcStatsError { message: "invalid process stats" }
+    }
+}
+
+priv fn parse_start_id_tail(tail: str) -> str fails { ProcStatsError } {
+    let fields = split_ascii_fields(tail)
+    if fields.len() <= 19 {
+        fail ProcStatsError { message: "invalid process stats" }
+    }
+    let _ = std.num.parse_u64(fields[19]) catch {
+        std.Malformed { .. } => fail ProcStatsError { message: "parse process identity" },
+        std.Overflow { .. } => fail ProcStatsError { message: "parse process identity" },
+    }
+    fields[19].clone()
+}
+
+priv fn parse_stat_tail(tail: str, page_bytes: i64) -> Sample fails { ProcStatsError } {
+    let fields = split_ascii_fields(tail)
+    if fields.len() < 22 {
+        fail ProcStatsError { message: "invalid process stats" }
+    }
+    if fields[0] == "Z" || fields[0] == "X" {
+        fail ProcStatsError { message: "process exited" }
+    }
+    let user = std.num.parse_i64(fields[11]) catch {
+        std.Malformed { .. } => fail ProcStatsError { message: "parse user CPU" },
+        std.Overflow { .. } => fail ProcStatsError { message: "parse user CPU" },
+    }
+    let system = std.num.parse_i64(fields[12]) catch {
+        std.Malformed { .. } => fail ProcStatsError { message: "parse system CPU" },
+        std.Overflow { .. } => fail ProcStatsError { message: "parse system CPU" },
+    }
+    let rss = std.num.parse_i64(fields[21]) catch {
+        std.Malformed { .. } => fail ProcStatsError { message: "parse RSS" },
+        std.Overflow { .. } => fail ProcStatsError { message: "parse RSS" },
+    }
+    let max_i64 = std.i64.MAX
+    if user < 0 || system < 0 || user > (max_i64 / TICK_US) - system || rss < 0 || page_bytes <= 0 || rss > max_i64 / page_bytes {
+        fail ProcStatsError { message: "invalid process counters" }
+    }
+    let _ = std.num.parse_u64(fields[19]) catch {
+        std.Malformed { .. } => fail ProcStatsError { message: "parse process identity" },
+        std.Overflow { .. } => fail ProcStatsError { message: "parse process identity" },
+    }
+    Sample {
+        sampled_at_us: 0,
+        start_id: fields[19].clone(),
+        cpu_us: (user + system) * TICK_US,
+        rss_bytes: rss * page_bytes,
+    }
+}
+
+priv fn split_ascii_fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}

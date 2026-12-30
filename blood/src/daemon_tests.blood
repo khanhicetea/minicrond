@@ -1,0 +1,448 @@
+namespace minicrond.daemon
+
+priv linear struct DaemonRunArg {
+    config_path: str
+    data_dir: str
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn wait_for_ready(sock_path: str, timeout_ms: i64) -> bool needs { minicrond.posix.Raw } {
+    let deadline = minicrond.posix.Raw.now_mono_us() + timeout_ms * 1000
+    while minicrond.posix.Raw.now_mono_us() < deadline {
+        let res = try minicrond.http_wire.http_client_request(
+            sock_path,
+            "",
+            "",
+            "",
+            "GET",
+            "/readyz",
+            [],
+            "",
+            1000i32,
+        )
+        if res is .Ok(resp) && resp.status == 200u16 {
+            return true
+        }
+        minicrond.posix.Raw.sleep_ms(50i32)
+    }
+    false
+}
+
+priv fn resp_text(resp: minicrond.http_wire.ClientResponse) -> str {
+    std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+}
+
+priv fn json_top_str(raw: str, key: str) -> Option<str> {
+    let val = (try std.json.decode<std.json.Value>(raw)).ok()
+    let .Some(std.json.Value.Object { keys, values }) = val else { return .None }
+    for i in 0u64..keys.len() {
+        if keys.get(i) == key {
+            return (try minicrond.model.json_str(values.get(i))).ok()
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 1. Full end-to-end daemon lifecycle: worker + scheduled job + API + logs + persistence
+// ---------------------------------------------------------------------------
+
+test "daemon_e2e_lifecycle_api_logs_and_persistence" {
+    provide { std.sys.Host, std.sys.Threads.Live, minicrond.posix.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mc-daemon-e2e-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+
+        let data_dir = std.path.join(dir.path(), "data")
+        let cfg_path = std.path.join(dir.path(), "minicrond.toml")
+        let sock_path = std.path.join(data_dir, "minicrond.sock")
+
+        let toml_text = """
+[server]
+bind = "127.0.0.1:0"
+tcp_enabled = false
+unix_socket = true
+
+[scheduler]
+timezone = "UTC"
+max_concurrent_runs = 4
+shutdown_grace = 2
+
+[logs]
+backend = "file"
+durability = "batch"
+sync_interval = 200
+sync_max_dirty = 64
+
+[[worker]]
+name = "bg-worker"
+command = "echo worker-alive; sleep 30"
+restart = "always"
+
+[[job]]
+name = "tick-job"
+schedule = "@every 1s"
+command = "echo tick-ok"
+"""
+        std.sys.Fs.write(cfg_path, std.bytes.of_str(toml_text))?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let run_id = ""
+        {
+            let arg = DaemonRunArg {
+                config_path: cfg_path.clone(),
+                data_dir: data_dir.clone(),
+                stop: stop.share(),
+            }
+            let handle = match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("mc-test-d1") }, { move a =>
+                let DaemonRunArg { config_path: cp, data_dir: dd, stop: st } = move a
+                let code = run_with_stop(cp, dd, st, false)
+                std.sync.Shared.release_atomic(move st)
+                code
+            }) {
+                .Ok(t) => t,
+                .Err(err) => {
+                    let DaemonRunArg { stop: st, .. } = move err.arg
+                    std.sync.Shared.release_atomic(move st)
+                    assert(false)
+                    return
+                },
+            }
+            errdefer {
+                set_atomic_true(stop)
+                let _ = std.sys.Thread.join(move handle)
+            }
+
+            let ready = wait_for_ready(sock_path, 10_000)
+            assert(ready)
+
+            // GET /api/v1/daemon
+            let d_resp = minicrond.http_wire.http_client_request(
+                sock_path, "", "", "", "GET", "/api/v1/daemon", [], "", 5000i32,
+            )?
+            assert(d_resp.status == 200u16)
+            let d_body = resp_text(d_resp)
+            assert(d_body.contains("\"version\""))
+            assert(d_body.contains("\"execution_queue\""))
+
+            // Give bg-worker a moment to spawn before taking the cached monitor sample
+            minicrond.posix.Raw.sleep_ms(200i32)
+
+            // GET /api/v1/monitor
+            let m_resp = minicrond.http_wire.http_client_request(
+                sock_path, "", "", "", "GET", "/api/v1/monitor", [], "", 5000i32,
+            )?
+            assert(m_resp.status == 200u16)
+            let m_body = resp_text(m_resp)
+            assert(m_body.contains("\"daemon\""))
+            assert(m_body.contains("\"items\""))
+            assert(m_body.contains("bg-worker"))
+
+            // GET /api/v1/jobs
+            let j_resp = minicrond.http_wire.http_client_request(
+                sock_path, "", "", "", "GET", "/api/v1/jobs", [], "", 5000i32,
+            )?
+            assert(j_resp.status == 200u16)
+            let j_body = resp_text(j_resp)
+            assert(j_body.contains("bg-worker"))
+            assert(j_body.contains("tick-job"))
+
+            // POST /api/v1/jobs (create API-owned job)
+            let create_payload = """
+{"name":"adhoc-echo","kind":"job","command":"echo hello-from-daemon"}
+"""
+            let c_resp = minicrond.http_wire.http_client_request(
+                sock_path, "", "", "", "POST", "/api/v1/jobs",
+                std.bytes.of_str(create_payload).view_of(), "application/json", 5000i32,
+            )?
+            assert(c_resp.status == 200u16 || c_resp.status == 201u16)
+
+            // POST /api/v1/jobs/adhoc-echo/trigger?wait=true
+            let t_resp = minicrond.http_wire.http_client_request(
+                sock_path, "", "", "", "POST", "/api/v1/jobs/adhoc-echo/trigger?wait=true",
+                [], "", 10_000i32,
+            )?
+            assert(t_resp.status == 200u16 || t_resp.status == 202u16)
+            let t_body = resp_text(t_resp)
+            run_id = json_top_str(t_body, "run_id") ?? ""
+            assert(!run_id.is_empty())
+            assert(json_top_str(t_body, "status") == .Some("succeeded"))
+
+            // GET /api/v1/runs/{id}/log
+            let log_resp = minicrond.http_wire.http_client_request(
+                sock_path, "", "", "", "GET", "/api/v1/runs/$run_id/log",
+                [], "", 5000i32,
+            )?
+            assert(log_resp.status == 200u16)
+            let log_body = resp_text(log_resp)
+            // base64("hello-from-daemon") = "aGVsbG8tZnJvbS1kYWVtb24="
+            assert(log_body.contains("aGVsbG8tZnJvbS1kYWVtb24="))
+
+            // Give @every 1s job a moment to fire at least once
+            minicrond.posix.Raw.sleep_ms(1200i32)
+
+            // Signal graceful stop and join daemon thread
+            set_atomic_true(stop)
+            let exit_code = std.sys.Thread.join(move handle)
+            assert(exit_code == 0u8)
+        }
+
+        // Verify persistence in minicrond.db after clean shutdown
+        let st = minicrond.store.Store.open(data_dir, "full", false)?
+        defer minicrond.store.Store.release(move st)
+
+        let persisted_run = st.read_run_by_id(run_id)?
+        assert(persisted_run.status == minicrond.model.STATUS_SUCCEEDED)
+        assert(persisted_run.job == "adhoc-echo")
+
+        let (tick_runs, _) = st.runs_page("tick-job", 10, "", "")?
+        assert(tick_runs.len() >= 1u64)
+
+        let (worker_runs, _) = st.runs_page("bg-worker", 10, "", "")?
+        assert(worker_runs.len() >= 1u64)
+        assert(minicrond.model.is_terminal(worker_runs[0].status))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Failing [[init]] task aborts startup cleanly with exit code 1
+// ---------------------------------------------------------------------------
+
+test "daemon_failing_init_aborts_cleanly" {
+    provide { std.sys.Host, std.sys.Threads.Live, minicrond.posix.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mc-daemon-init-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+
+        let data_dir = std.path.join(dir.path(), "data")
+        let cfg_path = std.path.join(dir.path(), "minicrond.toml")
+        let toml_text = """
+[server]
+bind = "127.0.0.1:0"
+tcp_enabled = false
+unix_socket = true
+
+[scheduler]
+timezone = "UTC"
+max_concurrent_runs = 4
+
+[[init]]
+name = "failing-init"
+command = "echo init-boom; exit 7"
+"""
+        std.sys.Fs.write(cfg_path, std.bytes.of_str(toml_text))?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let code = run_with_stop(cfg_path, data_dir, stop, false)
+        assert(code == 1u8)
+
+        // Verify lock was released and init failure was recorded in minicrond.db
+        let st = minicrond.store.Store.open(data_dir, "full", false)?
+        defer minicrond.store.Store.release(move st)
+        let (runs, _) = st.runs_page("failing-init", 5, "", "")?
+        assert(runs.len() == 1u64)
+        assert(runs[0].status == minicrond.model.STATUS_FAILED)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Hot reload via POST /api/v1/daemon/reload (live change ok, restart-required rejected)
+// ---------------------------------------------------------------------------
+
+test "daemon_hot_reload_live_and_reject_restart_required" {
+    provide { std.sys.Host, std.sys.Threads.Live, minicrond.posix.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mc-daemon-reload-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+
+        let data_dir = std.path.join(dir.path(), "data")
+        let cfg_path = std.path.join(dir.path(), "minicrond.toml")
+        let sock_path = std.path.join(data_dir, "minicrond.sock")
+
+        let cfg_v1 = """
+[server]
+bind = "127.0.0.1:0"
+tcp_enabled = false
+unix_socket = true
+
+[scheduler]
+timezone = "UTC"
+max_concurrent_runs = 4
+shutdown_grace = 5
+
+[[job]]
+name = "job-one"
+schedule = "0 0 * * *"
+command = "echo v1"
+"""
+        std.sys.Fs.write(cfg_path, std.bytes.of_str(cfg_v1))?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let arg = DaemonRunArg {
+            config_path: cfg_path.clone(),
+            data_dir: data_dir.clone(),
+            stop: stop.share(),
+        }
+        let handle = match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("mc-test-d3") }, { move a =>
+            let DaemonRunArg { config_path: cp, data_dir: dd, stop: st } = move a
+            let code = run_with_stop(cp, dd, st, false)
+            std.sync.Shared.release_atomic(move st)
+            code
+        }) {
+            .Ok(t) => t,
+            .Err(err) => {
+                let DaemonRunArg { stop: st, .. } = move err.arg
+                std.sync.Shared.release_atomic(move st)
+                assert(false)
+                return
+            },
+        }
+        errdefer {
+            set_atomic_true(stop)
+            let _ = std.sys.Thread.join(move handle)
+        }
+
+        assert(wait_for_ready(sock_path, 10_000))
+
+        // Live reload: change shutdown_grace and add a second config job
+        let cfg_v2 = """
+[server]
+bind = "127.0.0.1:0"
+tcp_enabled = false
+unix_socket = true
+
+[scheduler]
+timezone = "UTC"
+max_concurrent_runs = 4
+shutdown_grace = 12
+
+[[job]]
+name = "job-one"
+schedule = "0 0 * * *"
+command = "echo v2"
+
+[[job]]
+name = "job-two"
+schedule = "0 1 * * *"
+command = "echo added"
+"""
+        std.sys.Fs.write(cfg_path, std.bytes.of_str(cfg_v2))?
+
+        let r1 = minicrond.http_wire.http_client_request(
+            sock_path, "", "", "", "POST", "/api/v1/daemon/reload",
+            [], "", 10_000i32,
+        )?
+        assert(r1.status == 200u16)
+        assert(resp_text(r1).contains("\"reloaded\":true"))
+
+        // Verify job-two is now listed
+        let j_resp = minicrond.http_wire.http_client_request(
+            sock_path, "", "", "", "GET", "/api/v1/jobs",
+            [], "", 5000i32,
+        )?
+        assert(j_resp.status == 200u16)
+        assert(resp_text(j_resp).contains("job-two"))
+
+        // Restart-required reload: change max_concurrent_runs -> must be rejected with 422
+        let cfg_v3 = """
+[server]
+bind = "127.0.0.1:0"
+tcp_enabled = false
+unix_socket = true
+
+[scheduler]
+timezone = "UTC"
+max_concurrent_runs = 8
+shutdown_grace = 12
+
+[[job]]
+name = "job-one"
+schedule = "0 0 * * *"
+command = "echo v2"
+"""
+        std.sys.Fs.write(cfg_path, std.bytes.of_str(cfg_v3))?
+
+        let r2 = minicrond.http_wire.http_client_request(
+            sock_path, "", "", "", "POST", "/api/v1/daemon/reload",
+            [], "", 10_000i32,
+        )?
+        assert(r2.status == 422u16)
+        assert(resp_text(r2).contains("require daemon restart"))
+
+        set_atomic_true(stop)
+        let exit_code = std.sys.Thread.join(move handle)
+        assert(exit_code == 0u8)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Data directory privacy tightening & flock mutual exclusion
+// ---------------------------------------------------------------------------
+
+test "daemon_lock_mutual_exclusion_and_empty_dir_tighten" {
+    provide { std.sys.Host, std.sys.Threads.Live, minicrond.posix.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mc-daemon-lock-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+
+        let data_dir = std.path.join(dir.path(), "open-dir")
+        std.sys.Fs.make_dir_all(data_dir)?
+        // Fresh container mount-like 0755 empty directory owned by euid -> tightened to 0700
+        minicrond.posix.chmod_path(data_dir, 0o755u32)?
+
+        let cfg_path = std.path.join(dir.path(), "minicrond.toml")
+        let sock_path = std.path.join(data_dir, "minicrond.sock")
+        let cfg = """
+[server]
+bind = "127.0.0.1:0"
+tcp_enabled = false
+unix_socket = true
+"""
+        std.sys.Fs.write(cfg_path, std.bytes.of_str(cfg))?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let arg = DaemonRunArg {
+            config_path: cfg_path.clone(),
+            data_dir: data_dir.clone(),
+            stop: stop.share(),
+        }
+        let handle = match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some("mc-test-d4") }, { move a =>
+            let DaemonRunArg { config_path: cp, data_dir: dd, stop: st } = move a
+            let code = run_with_stop(cp, dd, st, false)
+            std.sync.Shared.release_atomic(move st)
+            code
+        }) {
+            .Ok(t) => t,
+            .Err(err) => {
+                let DaemonRunArg { stop: st, .. } = move err.arg
+                std.sync.Shared.release_atomic(move st)
+                assert(false)
+                return
+            },
+        }
+        errdefer {
+            set_atomic_true(stop)
+            let _ = std.sys.Thread.join(move handle)
+        }
+
+        assert(wait_for_ready(sock_path, 10_000))
+
+        // Verify directory was tightened to 0700
+        let st = minicrond.posix.lstat_path(data_dir)?
+        assert((st.mode & 0o077u32) == 0u32)
+
+        // Second daemon against the same data_dir must fail immediately with exit code 1
+        let stop2 = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop2)
+        let code2 = run_with_stop(cfg_path, data_dir, stop2, false)
+        assert(code2 == 1u8)
+
+        set_atomic_true(stop)
+        let exit_code = std.sys.Thread.join(move handle)
+        assert(exit_code == 0u8)
+    }
+}

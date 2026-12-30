@@ -1,0 +1,456 @@
+namespace minicrond.posix
+
+pub const SIGINT: i32 = 2
+pub const SIGQUIT: i32 = 3
+pub const SIGKILL: i32 = 9
+pub const SIGUSR1: i32 = 10
+pub const SIGUSR2: i32 = 12
+pub const SIGTERM: i32 = 15
+pub const SIGCHLD: i32 = 17
+pub const SIGHUP: i32 = 1
+
+pub const EPOLLIN: u32 = 1u32
+pub const EPOLLERR: u32 = 8u32
+pub const EPOLLHUP: u32 = 16u32
+pub const EPOLLRDHUP: u32 = 8192u32
+
+pub const EAGAIN: i64 = 11
+pub const ENOENT: i32 = 2
+pub const EACCES: i32 = 13
+pub const EEXIST: i32 = 17
+pub const EROFS: i32 = 30
+pub const EWOULDBLOCK: i32 = 11
+pub const EADDRINUSE: i32 = 98
+pub const ECONNREFUSED: i32 = 111
+
+pub const KIND_OTHER: i32 = 0
+pub const KIND_REG: i32 = 1
+pub const KIND_DIR: i32 = 2
+pub const KIND_SYMLINK: i32 = 3
+pub const KIND_SOCKET: i32 = 4
+
+pub shareable extern service Raw {
+    fn install_signal_pipe(mut out_read_fd: i32, mut out_write_fd: i32, include_chld: i32) -> i32 = "mc_install_signal_pipe"
+    fn uninstall_signal_pipe(read_fd: i32, write_fd: i32) = "mc_uninstall_signal_pipe"
+    fn ignore_sigpipe() = "mc_ignore_sigpipe"
+
+    fn spawn(
+        exe: [u8],
+        argv: [u8],
+        env: [u8],
+        cwd: [u8],
+        use_cred: i32,
+        uid: u32,
+        gid: u32,
+        mut out_pid: i32,
+        mut out_stdout_fd: i32,
+        mut out_stderr_fd: i32,
+    ) -> i32 = "mc_spawn"
+
+    fn pidfd_open(pid: i32) -> i32 = "mc_pidfd_open"
+
+    fn wait4(
+        pid: i32,
+        nohang: i32,
+        mut out_exit_code: i32,
+        mut out_signal: i32,
+        mut out_user_us: i64,
+        mut out_sys_us: i64,
+        mut out_peak_rss_bytes: i64,
+    ) -> i32 = "mc_wait4"
+
+    fn pid1_reap_any(mut out_exit_code: i32, mut out_signal: i32) -> i32 = "mc_pid1_reap_any"
+
+    fn kill(pid: i32, sig: i32) -> i32 = "mc_kill"
+    fn killpg(pgid: i32, sig: i32) -> i32 = "mc_killpg"
+
+    fn epoll_create() -> i32 = "mc_epoll_create"
+    fn epoll_add(epfd: i32, fd: i32, events: u32, tag: u64) -> i32 = "mc_epoll_add"
+    fn epoll_del(epfd: i32, fd: i32) -> i32 = "mc_epoll_del"
+    fn epoll_wait(epfd: i32, @ptr mut out_tags: [u64], @ptr mut out_events: [u32], max_events: i32, timeout_ms: i32) -> i32 = "mc_epoll_wait"
+
+    fn eventfd() -> i32 = "mc_eventfd"
+    fn eventfd_signal(efd: i32) -> i32 = "mc_eventfd_signal"
+    fn eventfd_drain(efd: i32) -> i32 = "mc_eventfd_drain"
+
+    fn fd_set_nonblock(fd: i32, nonblock: i32) -> i32 = "mc_fd_set_nonblock"
+    fn fd_read(fd: i32, mut buf: [u8]) -> i64 = "mc_fd_read"
+    fn fd_write(fd: i32, buf: [u8]) -> i64 = "mc_fd_write"
+    fn fd_close(fd: i32) -> i32 = "mc_fd_close"
+    fn fsync_fd(fd: i32) -> i32 = "mc_fsync_fd"
+    fn fsync_dir(path: [u8]) -> i32 = "mc_fsync_dir"
+
+    fn open_lock(path: [u8], readonly: i32, is_dir: i32, mut out_fd: i32) -> i32 = "mc_open_lock"
+    fn flock_fd(fd: i32, nonblock: i32) -> i32 = "mc_flock_fd"
+    fn ftruncate(fd: i32, len: i64) -> i32 = "mc_ftruncate"
+
+    fn statvfs(path: [u8], mut out_total: u64, mut out_avail: u64) -> i32 = "mc_statvfs"
+    fn lstat(
+        path: [u8],
+        mut out_uid: u32,
+        mut out_gid: u32,
+        mut out_mode: u32,
+        mut out_size: i64,
+        mut out_mtime_ns: i64,
+        mut out_kind: i32,
+    ) -> i32 = "mc_lstat"
+    fn readlink(path: [u8], mut out_buf: [u8]) -> i64 = "mc_readlink"
+    fn chmod(path: [u8], mode: u32) -> i32 = "mc_chmod"
+
+    fn geteuid() -> u32 = "mc_geteuid"
+    fn getegid() -> u32 = "mc_getegid"
+    fn getpid() -> i32 = "mc_getpid"
+    fn getpagesize() -> i64 = "mc_getpagesize"
+    fn isatty(fd: i32) -> i32 = "mc_isatty"
+
+    fn lookup_user(
+        name: [u8],
+        by_uid: i32,
+        uid_in: u32,
+        mut out_uid: u32,
+        mut out_gid: u32,
+        mut home_buf: [u8],
+        mut out_home_len: std.ffi.CSize,
+    ) -> i32 = "mc_lookup_user"
+    fn lookup_group(name: [u8], by_gid: i32, gid_in: u32, mut out_gid: u32) -> i32 = "mc_lookup_group"
+
+    fn tcp_listen(host: [u8], port: u16) -> i32 = "mc_tcp_listen"
+    fn tcp_connect(host: [u8], port: u16, timeout_ms: i32) -> i32 = "mc_tcp_connect"
+    fn unix_listen(path: [u8], mode: u32) -> i32 = "mc_unix_listen"
+    fn unix_connect(path: [u8], timeout_ms: i32) -> i32 = "mc_unix_connect"
+    fn accept(listen_fd: i32) -> i32 = "mc_accept"
+    fn unix_peer_uid(fd: i32, mut out_uid: u32) -> i32 = "mc_unix_peer_uid"
+    fn set_sock_timeouts(fd: i32, rcv_ms: i32, snd_ms: i32) -> i32 = "mc_set_sock_timeouts"
+    fn poll_readable(fd: i32, timeout_ms: i32) -> i32 = "mc_poll_readable"
+
+    fn now_unix_us() -> i64 = "mc_now_unix_us"
+    fn now_mono_us() -> i64 = "mc_now_mono_us"
+    fn sleep_ms(ms: i32) = "mc_sleep_ms"
+
+    fn is_loopback_ip(host: [u8]) -> i32 = "mc_is_loopback_ip"
+    fn is_valid_ip(host: [u8]) -> i32 = "mc_is_valid_ip"
+
+    fn asset_schema_json_len() -> u64 = "mc_asset_schema_json_len"
+    fn asset_schema_json_copy(mut dst: [u8]) -> u64 = "mc_asset_schema_json_copy"
+    fn asset_openapi_json_len() -> u64 = "mc_asset_openapi_json_len"
+    fn asset_openapi_json_copy(mut dst: [u8]) -> u64 = "mc_asset_openapi_json_copy"
+    fn asset_index_html_len() -> u64 = "mc_asset_index_html_len"
+    fn asset_index_html_copy(mut dst: [u8]) -> u64 = "mc_asset_index_html_copy"
+    fn asset_app_js_len() -> u64 = "mc_asset_app_js_len"
+    fn asset_app_js_copy(mut dst: [u8]) -> u64 = "mc_asset_app_js_copy"
+    fn asset_style_css_len() -> u64 = "mc_asset_style_css_len"
+    fn asset_style_css_copy(mut dst: [u8]) -> u64 = "mc_asset_style_css_copy"
+}
+
+@derive(Show)
+pub struct PosixError {
+    pub code: i32
+    pub op: str = ""
+}
+
+@derive(Copy)
+pub struct LstatInfo {
+    pub uid: u32
+    pub gid: u32
+    pub mode: u32
+    pub size: i64
+    pub mtime_ns: i64
+    pub kind: i32
+}
+
+@derive(Copy)
+pub struct StatVfsInfo {
+    pub total_bytes: u64
+    pub avail_bytes: u64
+}
+
+pub struct UserInfo {
+    pub uid: u32
+    pub gid: u32
+    pub home: str
+}
+
+@derive(Copy)
+pub struct SpawnResult {
+    pub pid: i32
+    pub stdout_fd: i32
+    pub stderr_fd: i32
+}
+
+@derive(Copy)
+pub struct WaitResult {
+    pub exited: bool
+    pub exit_code: i32
+    pub signal: i32
+    pub user_us: i64
+    pub sys_us: i64
+    pub peak_rss_bytes: i64
+}
+
+pub fn str_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+pub fn pack_nul_list(items: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for item in items {
+        b.push_str(item)
+        b.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn lstat_path(path: str) -> LstatInfo needs { Raw } fails { PosixError } {
+    let p = std.bytes.of_str(path)
+    let uid: u32 = 0
+    let gid: u32 = 0
+    let mode: u32 = 0
+    let size: i64 = 0
+    let mtime_ns: i64 = 0
+    let kind: i32 = 0
+    let rc = Raw.lstat(p.view_of(), mut uid, mut gid, mut mode, mut size, mut mtime_ns, mut kind)
+    if rc < 0 {
+        fail PosixError { code: -rc, op: "lstat" }
+    }
+    LstatInfo { uid, gid, mode, size, mtime_ns, kind }
+}
+
+pub fn readlink_path(path: str) -> str needs { Raw } fails { PosixError, std.Malformed } {
+    let p = std.bytes.of_str(path)
+    let buf = Vec.filled(4096u64, 0u8)
+    let n = Raw.readlink(p.view_of(), mut buf.items.slice_mut(0u64, 4096u64))
+    if n < 0 {
+        fail PosixError { code: (-n).to_i32(), op: "readlink" }
+    }
+    buf.truncate(n.to_u64())
+    std.text.from_utf8(buf)?
+}
+
+pub fn statvfs_path(path: str) -> StatVfsInfo needs { Raw } fails { PosixError } {
+    let p = std.bytes.of_str(path)
+    let total: u64 = 0
+    let avail: u64 = 0
+    let rc = Raw.statvfs(p.view_of(), mut total, mut avail)
+    if rc < 0 {
+        fail PosixError { code: -rc, op: "statvfs" }
+    }
+    StatVfsInfo { total_bytes: total, avail_bytes: avail }
+}
+
+pub fn chmod_path(path: str, mode: u32) needs { Raw } fails { PosixError } {
+    let p = std.bytes.of_str(path)
+    let rc = Raw.chmod(p.view_of(), mode)
+    if rc < 0 {
+        fail PosixError { code: -rc, op: "chmod" }
+    }
+}
+
+pub fn fsync_dir_path(path: str) needs { Raw } fails { PosixError } {
+    let p = std.bytes.of_str(path)
+    let rc = Raw.fsync_dir(p.view_of())
+    if rc < 0 {
+        fail PosixError { code: -rc, op: "fsync_dir" }
+    }
+}
+
+pub fn lookup_user_by_name(name: str) -> UserInfo needs { Raw } fails { PosixError } {
+    let nb = std.bytes.of_str(name)
+    let uid: u32 = 0
+    let gid: u32 = 0
+    let hbuf = Vec.filled(4096u64, 0u8)
+    let hlen = std.ffi.CSize.from_u64(0u64)
+    let rc = Raw.lookup_user(nb.view_of(), 0, 0u32, mut uid, mut gid, mut hbuf.items.slice_mut(0u64, 4096u64), mut hlen)
+    if rc < 0 {
+        fail PosixError { code: -rc, op: "getpwnam" }
+    }
+    hbuf.truncate(hlen.to_u64())
+    let home = std.text.from_utf8(hbuf) ?? ""
+    UserInfo { uid, gid, home }
+}
+
+pub fn lookup_user_by_uid(uid_in: u32) -> UserInfo needs { Raw } fails { PosixError } {
+    let empty: Vec<u8> = []
+    let uid: u32 = 0
+    let gid: u32 = 0
+    let hbuf = Vec.filled(4096u64, 0u8)
+    let hlen = std.ffi.CSize.from_u64(0u64)
+    let rc = Raw.lookup_user(empty.view_of(), 1, uid_in, mut uid, mut gid, mut hbuf.items.slice_mut(0u64, 4096u64), mut hlen)
+    if rc < 0 {
+        fail PosixError { code: -rc, op: "getpwuid" }
+    }
+    hbuf.truncate(hlen.to_u64())
+    let home = std.text.from_utf8(hbuf) ?? ""
+    UserInfo { uid, gid, home }
+}
+
+pub fn lookup_group_by_name(name: str) -> u32 needs { Raw } fails { PosixError } {
+    let nb = std.bytes.of_str(name)
+    let gid: u32 = 0
+    let rc = Raw.lookup_group(nb.view_of(), 0, 0u32, mut gid)
+    if rc < 0 {
+        fail PosixError { code: -rc, op: "getgrnam" }
+    }
+    gid
+}
+
+pub fn lookup_group_by_gid(gid_in: u32) -> u32 needs { Raw } fails { PosixError } {
+    let empty: Vec<u8> = []
+    let gid: u32 = 0
+    let rc = Raw.lookup_group(empty.view_of(), 1, gid_in, mut gid)
+    if rc < 0 {
+        fail PosixError { code: -rc, op: "getgrgid" }
+    }
+    gid
+}
+
+pub fn spawn_child(
+    exe: str,
+    argv: [str],
+    env: [str],
+    cwd: str,
+    use_cred: bool,
+    uid: u32,
+    gid: u32,
+) -> SpawnResult needs { Raw } fails { PosixError } {
+    let exeb = std.bytes.of_str(exe)
+    let argvb = pack_nul_list(argv)
+    let envb = pack_nul_list(env)
+    let cwdb = std.bytes.of_str(cwd)
+    let pid: i32 = 0
+    let out_fd: i32 = -1
+    let err_fd: i32 = -1
+    let rc = Raw.spawn(
+        exeb.view_of(),
+        argvb.view_of(),
+        envb.view_of(),
+        cwdb.view_of(),
+        if use_cred { 1 } else { 0 },
+        uid,
+        gid,
+        mut pid,
+        mut out_fd,
+        mut err_fd,
+    )
+    if rc < 0 {
+        fail PosixError { code: -rc, op: "spawn" }
+    }
+    SpawnResult { pid, stdout_fd: out_fd, stderr_fd: err_fd }
+}
+
+pub fn wait4_pid(pid: i32, nohang: bool) -> WaitResult needs { Raw } fails { PosixError } {
+    let code: i32 = -1
+    let sig: i32 = 0
+    let u_us: i64 = 0
+    let s_us: i64 = 0
+    let rss: i64 = 0
+    let rc = Raw.wait4(pid, if nohang { 1 } else { 0 }, mut code, mut sig, mut u_us, mut s_us, mut rss)
+    if rc < 0 {
+        fail PosixError { code: -rc, op: "wait4" }
+    }
+    WaitResult {
+        exited: rc > 0,
+        exit_code: code,
+        signal: sig,
+        user_us: u_us,
+        sys_us: s_us,
+        peak_rss_bytes: rss,
+    }
+}
+
+pub fn write_all_fd(fd: i32, data: [u8]) needs { Raw } fails { PosixError } {
+    let off: u64 = 0
+    while off < data.len {
+        let n = Raw.fd_write(fd, data[off..data.len])
+        if n < 0 {
+            let err = -n
+            if err == EAGAIN {
+                Raw.sleep_ms(1)
+            } else {
+                fail PosixError { code: err.to_i32(), op: "write" }
+            }
+        } else if n == 0 {
+            fail PosixError { code: 32, op: "write" }
+        } else {
+            off = off + n.to_u64()
+        }
+    }
+}
+
+pub fn asset_schema_json() -> Vec<u8> needs { Raw } {
+    let n = Raw.asset_schema_json_len()
+    let buf = Vec.filled(n, 0u8)
+    let _ = Raw.asset_schema_json_copy(mut buf.items.slice_mut(0u64, n))
+    buf
+}
+
+pub fn asset_openapi_json() -> Vec<u8> needs { Raw } {
+    let n = Raw.asset_openapi_json_len()
+    let buf = Vec.filled(n, 0u8)
+    let _ = Raw.asset_openapi_json_copy(mut buf.items.slice_mut(0u64, n))
+    buf
+}
+
+pub fn asset_index_html() -> Vec<u8> needs { Raw } {
+    let n = Raw.asset_index_html_len()
+    let buf = Vec.filled(n, 0u8)
+    let _ = Raw.asset_index_html_copy(mut buf.items.slice_mut(0u64, n))
+    buf
+}
+
+pub fn asset_app_js() -> Vec<u8> needs { Raw } {
+    let n = Raw.asset_app_js_len()
+    let buf = Vec.filled(n, 0u8)
+    let _ = Raw.asset_app_js_copy(mut buf.items.slice_mut(0u64, n))
+    buf
+}
+
+pub fn asset_style_css() -> Vec<u8> needs { Raw } {
+    let n = Raw.asset_style_css_len()
+    let buf = Vec.filled(n, 0u8)
+    let _ = Raw.asset_style_css_copy(mut buf.items.slice_mut(0u64, n))
+    buf
+}
+
+pub fn signal_name(sig: i32) -> str {
+    match sig {
+        1 => "hangup",
+        2 => "interrupt",
+        3 => "quit",
+        6 => "aborted",
+        9 => "killed",
+        10 => "user defined signal 1",
+        12 => "user defined signal 2",
+        13 => "broken pipe",
+        14 => "alarm clock",
+        15 => "terminated",
+        _ => "signal $sig",
+    }
+}
+
+pub fn parse_stop_signal(name: str) -> i32 fails { std.Malformed } {
+    let upper = to_ascii_upper(name)
+    let trimmed: view str = if upper.starts_with("SIG") { upper[3..upper.len()] } else { upper }
+    match trimmed {
+        "TERM" => SIGTERM,
+        "INT" => SIGINT,
+        "HUP" => SIGHUP,
+        "QUIT" => SIGQUIT,
+        "USR1" => SIGUSR1,
+        "USR2" => SIGUSR2,
+        "KILL" => SIGKILL,
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+pub fn to_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}

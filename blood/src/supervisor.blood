@@ -1,0 +1,1380 @@
+namespace minicrond.supervisor
+
+priv const ACTIVE_POLL_US: i64 = 50_000
+priv const IDLE_POLL_US: i64 = 10_000_000
+priv const EXHAUSTION_BACKOFF_MIN_US: i64 = 1_000_000
+priv const EXHAUSTION_BACKOFF_MAX_US: i64 = 30_000_000
+priv const TERMINAL_BACKOFF_MIN_US: i64 = 500_000
+priv const TERMINAL_BACKOFF_MAX_US: i64 = 30_000_000
+priv const MAX_EXHAUSTED_EVENTS: u64 = 4096u64
+
+@derive(Eq)
+pub struct WorkerState {
+    pub held: bool = false
+    pub active: bool = false
+    pub failures: i64 = 0
+    pub status: str = "stopped"
+    pub exhaustion: Option<minicrond.model.WorkerExhaustion> = .None
+    pub exhaustion_pending: bool = false
+}
+
+pub fn encode_worker_state_json(st: WorkerState) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"held\":")
+    if st.held { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"active\":")
+    if st.active { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"failures\":")
+    out.push_i64(st.failures)
+    out.push_str(",\"status\":")
+    minicrond.model.push_json_str_go(mut out, st.status)
+    if st.exhaustion is .Some(ex) {
+        out.push_str(",\"exhaustion\":")
+        out.push_str(minicrond.model.encode_worker_exhaustion_json(ex))
+    }
+    if st.exhaustion_pending {
+        out.push_str(",\"exhaustion_pending\":true")
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+@derive(Eq)
+pub struct ExhaustedEvent {
+    pub def: minicrond.model.Definition
+    pub outcome: minicrond.model.WorkerExhaustion
+}
+
+@derive(Copy, Eq)
+priv enum WorkerPhase {
+    Scheduled
+    Running
+    Stopping
+    AwaitingTerminal
+}
+
+priv struct ManagedWorker {
+    def: minicrond.model.Definition
+    def_hash: str
+    phase: WorkerPhase
+    run_id: str = ""
+    last_run_id: str = ""
+    next_start_mono_us: i64 = 0
+    replace_def: Option<minicrond.model.Definition> = .None
+    replace_hash: str = ""
+    settle_on_stop: bool = false
+    term_backoff_us: i64 = TERMINAL_BACKOFF_MIN_US
+    term_next_mono_us: i64 = 0
+}
+
+priv struct PendingExhaustion {
+    def: minicrond.model.Definition
+    outcome: minicrond.model.WorkerExhaustion
+    epoch: u64
+    backoff_us: i64
+    next_try_mono_us: i64
+}
+
+priv struct SupervisorInner {
+    wake_fd: i32
+    closing: bool
+    epoch_base: u64
+    epoch_seq: u64
+    epochs: Map<str, u64>
+    holds: Map<str, bool>
+    failures: Map<str, i64>
+    exhausted: Map<str, minicrond.model.WorkerExhaustion>
+    exhaustion_pending: Map<str, PendingExhaustion>
+    settled: Map<str, minicrond.model.Definition>
+    workers: Map<str, ManagedWorker>
+    exhausted_events: Vec<ExhaustedEvent>
+}
+
+pub linear struct Supervisor {
+    priv store: minicrond.store.Store
+    priv exec: minicrond.executor.Executor
+    priv inner: std.sync.Shared<std.sync.Mutex<SupervisorInner>>
+    priv state_gate: std.sync.Shared<std.sync.Semaphore>
+    priv lifecycle_gate: std.sync.Shared<std.sync.Semaphore>
+}
+
+pub fn Supervisor.new(
+    store: minicrond.store.Store,
+    exec: minicrond.executor.Executor,
+) -> Supervisor needs { minicrond.posix.Raw } {
+    let wake_fd = minicrond.posix.Raw.eventfd()
+    let inner = SupervisorInner {
+        wake_fd,
+        closing: false,
+        epoch_base: 0u64,
+        epoch_seq: 0u64,
+        epochs: Map.new(),
+        holds: Map.new(),
+        failures: Map.new(),
+        exhausted: Map.new(),
+        exhaustion_pending: Map.new(),
+        settled: Map.new(),
+        workers: Map.new(),
+        exhausted_events: [],
+    }
+    Supervisor {
+        store: store.share(),
+        exec: exec.share(),
+        inner: std.sync.Shared.new_mutex(move inner),
+        state_gate: std.sync.Shared.new(std.sync.Semaphore.new(1u64)),
+        lifecycle_gate: std.sync.Shared.new(std.sync.Semaphore.new(1u64)),
+    }
+}
+
+pub fn Supervisor.share(s: Supervisor) -> Supervisor {
+    Supervisor {
+        store: s.store.share(),
+        exec: s.exec.share(),
+        inner: s.inner.share(),
+        state_gate: s.state_gate.share(),
+        lifecycle_gate: s.lifecycle_gate.share(),
+    }
+}
+
+pub fn Supervisor.release(move s: Supervisor) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let Supervisor { store, exec, inner, state_gate, lifecycle_gate } = move s
+    std.sync.Shared.release_mutex_with(move inner, { move st =>
+        if st.wake_fd >= 0 {
+            let _ = minicrond.posix.Raw.fd_close(st.wake_fd)
+        }
+    })
+    std.sync.Shared.release(move state_gate)
+    std.sync.Shared.release(move lifecycle_gate)
+    exec.release()
+    store.release()
+}
+
+priv fn signal_wake_fd(fd: i32) needs { minicrond.posix.Raw } {
+    if fd >= 0 {
+        let _ = minicrond.posix.Raw.eventfd_signal(fd)
+    }
+}
+
+priv fn acquire_gate(sem: std.sync.Shared<std.sync.Semaphore>) {
+    let got = std.sync.Shared.with(sem, { g => g.try_acquire_one() })
+    if got {
+        return
+    }
+    loop {
+        let ok = std.sync.Shared.with(sem, { g =>
+            g.acquire_timeout(1u64, std.time.Duration { ns: 25_000_000 })
+        })
+        if ok {
+            return
+        }
+    }
+}
+
+priv fn release_gate(sem: std.sync.Shared<std.sync.Semaphore>) {
+    std.sync.Shared.with(sem, { g => g.release(1u64) })
+}
+
+priv fn same_worker_def(a: minicrond.model.Definition, b: minicrond.model.Definition) -> bool {
+    let (_, ah) = minicrond.model.canonical_definition(a)
+    let (_, bh) = minicrond.model.canonical_definition(b)
+    a.id == b.id && a.revision == b.revision && ah == bh
+}
+
+priv fn epoch_locked(st: SupervisorInner, name: str) -> u64 {
+    match st.epochs.get_view(name) {
+        .Some(ep) => ep,
+        .None => st.epoch_base,
+    }
+}
+
+pub fn restart_delay_us(d: minicrond.model.Definition, failures: i64) -> i64 {
+    let delay_s = d.restart_delay
+    if delay_s <= 0 {
+        return 0
+    }
+    let limit_s = d.restart_backoff_max
+    if limit_s <= 0 {
+        return delay_s * 1_000_000
+    }
+    let cur = delay_s
+    let i: i64 = 1
+    while i < failures && cur < limit_s {
+        if cur > limit_s / 2 {
+            cur = limit_s
+            break
+        }
+        cur = cur * 2
+        i += 1
+    }
+    std.num.min(cur, limit_s) * 1_000_000
+}
+
+priv fn format_exhaustion_reason(failures: i64, end_reason: str) -> str {
+    let reason = "restart attempts exhausted after $failures failures: $end_reason"
+    if reason.len() > 512u64 {
+        let cut = reason.floor_char_boundary(512u64)
+        let prefix: view str = reason[0u64..cut]
+        return prefix.to_owned()
+    }
+    reason
+}
+
+priv fn reset_exhaustion_inner(
+    s: Supervisor,
+    name: str,
+    ignore_db_err: bool,
+) -> Option<minicrond.store.StoreError> needs { std.sys.Fs } {
+    acquire_gate(s.state_gate)
+    defer release_gate(s.state_gate)
+
+    let closing = std.sync.Shared.with_mutex(s.inner, { mut st => st.closing })
+    if closing {
+        return .None
+    }
+
+    let clear_res = try s.store.clear_worker_exhaustion(name)
+    if clear_res is .Err(se) {
+        if !ignore_db_err {
+            return .Some(se)
+        }
+    }
+
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        st.epoch_seq = st.epoch_seq + 1u64
+        if name.is_empty() {
+            st.epoch_base = st.epoch_seq
+            st.epochs.clear()
+            st.failures.clear()
+            st.exhausted.clear()
+            st.exhaustion_pending.clear()
+        } else {
+            st.epochs.insert(name.clone(), st.epoch_seq)
+            st.failures.insert(name.clone(), 0)
+            let _ = st.exhausted.remove(name)
+            let _ = st.exhaustion_pending.remove(name)
+        }
+    })
+    .None
+}
+
+priv fn reset_exhaustion_best_effort(
+    s: Supervisor,
+    name: str,
+) needs { std.sys.Fs } {
+    let _ = reset_exhaustion_inner(s, name, true)
+}
+
+priv fn reset_exhaustion(
+    s: Supervisor,
+    name: str,
+    ignore_db_err: bool,
+) needs { std.sys.Fs } fails { minicrond.store.StoreError } {
+    if reset_exhaustion_inner(s, name, ignore_db_err) is .Some(se) {
+        fail se
+    }
+}
+
+priv fn state_locked(st: SupervisorInner, name: str) -> WorkerState {
+    let held = st.holds.get_view(name) ?? false
+    let failures = st.failures.get_view(name) ?? 0
+    let active = false
+    let status = "stopped"
+
+    if st.workers.get_view(name) is .Some(w) {
+        match w.phase {
+            WorkerPhase.Running => {
+                active = !w.run_id.is_empty()
+                status = if active { "running" } else { "restarting" }
+            },
+            WorkerPhase.Stopping => {
+                if !w.run_id.is_empty() {
+                    active = true
+                    status = "running"
+                } else if w.replace_def.is_some() {
+                    status = "restarting"
+                } else {
+                    status = "stopped"
+                }
+            },
+            WorkerPhase.Scheduled | WorkerPhase.AwaitingTerminal => {
+                status = "restarting"
+            },
+        }
+    }
+    if held {
+        status = "held"
+    }
+    let exhaustion: Option<minicrond.model.WorkerExhaustion> = .None
+    let exhaustion_pending = false
+    if st.exhausted.get_view(name) is .Some(ex) {
+        status = "exhausted"
+        exhaustion = .Some(ex.to_owned())
+        exhaustion_pending = st.exhaustion_pending.contains(name)
+    }
+
+    WorkerState {
+        held,
+        active,
+        failures,
+        status,
+        exhaustion,
+        exhaustion_pending,
+    }
+}
+
+pub fn Supervisor.state(s: Supervisor, name: str) -> WorkerState {
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        state_locked(st, name)
+    })
+}
+
+pub fn Supervisor.states(s: Supervisor, names: [str]) -> Map<str, WorkerState> {
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let out: Map<str, WorkerState> = Map.new()
+        for name in names {
+            out.insert(name.clone(), state_locked(st, name))
+        }
+        out
+    })
+}
+
+pub fn Supervisor.read_states(s: Supervisor, names: [str]) -> Map<str, WorkerState> needs { std.sys.Fs } {
+    let db_res = try s.store.worker_exhaustions()
+    let out = s.states(names)
+    if db_res is .Ok(outcomes) {
+        for name in names {
+            if outcomes.get_view(name) is .Some(ex) {
+                if out.remove(name) is .Some(ws) {
+                    if ws.exhaustion.is_none() {
+                        ws.status = "exhausted"
+                        ws.exhaustion = .Some(ex.to_owned())
+                        ws.failures = ex.attempts
+                    }
+                    out.insert(name.clone(), move ws)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn Supervisor.drain_exhausted_events(s: Supervisor) -> Vec<ExhaustedEvent> {
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        std.mem.take(mut st.exhausted_events)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Reload (ADR-25 explicit operator reset) & Reconcile (ADR-25 quiet edit)
+// ---------------------------------------------------------------------------
+
+pub fn Supervisor.reload(
+    s: Supervisor,
+    defs: [minicrond.model.Definition],
+) needs { std.sys.Fs, minicrond.posix.Raw } {
+    acquire_gate(s.lifecycle_gate)
+    defer release_gate(s.lifecycle_gate)
+
+    let desired: Map<str, minicrond.model.Definition> = Map.new()
+    for d in defs {
+        if d.kind == minicrond.model.KIND_WORKER && d.is_enabled() && d.does_autostart() {
+            desired.insert(d.name.clone(), d.clone())
+        }
+    }
+
+    let closing = std.sync.Shared.with_mutex(s.inner, { mut st => st.closing })
+    if closing {
+        return
+    }
+
+    // ADR-16: reset all exhaustions; DB failure does not prevent starting workers.
+    reset_exhaustion_best_effort(s, "")
+
+    let (stop_ids, wake_fd) = std.sync.Shared.with_mutex(s.inner, { mut st =>
+        if st.closing {
+            let empty: Vec<str> = []
+            return (move empty, -1i32)
+        }
+        let prev_holds = std.mem.take(mut st.holds)
+        st.settled.clear()
+
+        let to_stop: Vec<str> = []
+        let existing_names: Vec<str> = []
+        for k in st.workers.keys_view() {
+            existing_names.push(k.clone())
+        }
+        for name in existing_names {
+            let .Some(w) = st.workers.remove(name) else { continue }
+            let was_held = prev_holds.get_view(name) ?? false
+            let want_opt = desired.get_view(name)
+            match want_opt {
+                .Some(want) => {
+                    let is_active_unchanged = (w.phase == WorkerPhase.Running || w.phase == WorkerPhase.Scheduled || w.phase == WorkerPhase.AwaitingTerminal)
+                        && same_worker_def(w.def, want.to_owned())
+                        && !was_held
+                    if is_active_unchanged {
+                        let _ = desired.remove(name)
+                        st.workers.insert(name.clone(), move w)
+                    } else if !w.run_id.is_empty() {
+                        to_stop.push(w.run_id.clone())
+                        let want_owned = want.to_owned()
+                        let (_, whash) = minicrond.model.canonical_definition(want_owned)
+                        w.phase = WorkerPhase.Stopping
+                        w.replace_def = .Some(move want_owned)
+                        w.replace_hash = whash
+                        w.settle_on_stop = false
+                        let _ = desired.remove(name)
+                        st.workers.insert(name.clone(), move w)
+                    } else {
+                        // No active run: drop old entry so desired inserts fresh Scheduled below.
+                    }
+                },
+                .None => {
+                    if !w.run_id.is_empty() {
+                        to_stop.push(w.run_id.clone())
+                        w.phase = WorkerPhase.Stopping
+                        w.replace_def = .None
+                        w.replace_hash = ""
+                        w.settle_on_stop = false
+                        st.workers.insert(name.clone(), move w)
+                    }
+                },
+            }
+        }
+
+        // Start all remaining desired enabled+autostart workers immediately.
+        let desired_names: Vec<str> = []
+        for k in desired.keys_view() {
+            desired_names.push(k.clone())
+        }
+        for name in desired_names {
+            if desired.remove(name) is .Some(d) {
+                let (_, dhash) = minicrond.model.canonical_definition(d)
+                st.failures.insert(name.clone(), 0)
+                st.workers.insert(name.clone(), ManagedWorker {
+                    def: move d,
+                    def_hash: dhash,
+                    phase: WorkerPhase.Scheduled,
+                    next_start_mono_us: 0,
+                })
+            }
+        }
+        (move to_stop, st.wake_fd)
+    })
+
+    for rid in stop_ids {
+        let _ = s.exec.stop_run(rid, false)
+    }
+    signal_wake_fd(wake_fd)
+}
+
+pub fn Supervisor.reconcile(
+    s: Supervisor,
+    defs: [minicrond.model.Definition],
+) needs { std.sys.Fs, minicrond.posix.Raw } {
+    acquire_gate(s.lifecycle_gate)
+    defer release_gate(s.lifecycle_gate)
+
+    let enabled: Map<str, minicrond.model.Definition> = Map.new()
+    let desired: Map<str, minicrond.model.Definition> = Map.new()
+    for d in defs {
+        if d.kind == minicrond.model.KIND_WORKER && d.is_enabled() {
+            enabled.insert(d.name.clone(), d.clone())
+            if d.does_autostart() {
+                desired.insert(d.name.clone(), d.clone())
+            }
+        }
+    }
+
+    let (stop_ids, to_start, wake_fd_pre) = std.sync.Shared.with_mutex(s.inner, { mut st =>
+        if st.closing {
+            let empty_s: Vec<str> = []
+            let empty_d: Vec<minicrond.model.Definition> = []
+            return (move empty_s, move empty_d, -1i32)
+        }
+        let to_stop: Vec<str> = []
+        let start_defs: Vec<minicrond.model.Definition> = []
+
+        let existing_names: Vec<str> = []
+        for k in st.workers.keys_view() {
+            existing_names.push(k.clone())
+        }
+        for name in existing_names {
+            let .Some(w) = st.workers.remove(name) else { continue }
+            match enabled.get_view(name) {
+                .Some(want_view) => {
+                    let want = want_view.to_owned()
+                    if w.phase == WorkerPhase.Stopping {
+                        match w.replace_def.clone() {
+                            .Some(rdef) => {
+                                if same_worker_def(rdef, want) {
+                                    let _ = desired.remove(name)
+                                    st.workers.insert(name.clone(), move w)
+                                } else {
+                                    w.replace_def = .None
+                                    w.replace_hash = ""
+                                    w.settle_on_stop = false
+                                    if desired.contains(name) {
+                                        start_defs.push(want.clone())
+                                        let _ = desired.remove(name)
+                                    }
+                                    if !w.run_id.is_empty() {
+                                        st.workers.insert(name.clone(), move w)
+                                    }
+                                }
+                            },
+                            .None => {
+                                if same_worker_def(w.def, want) {
+                                    // Unchanged worker already stopping (e.g. operator stop); leave alone.
+                                    let _ = desired.remove(name)
+                                    st.workers.insert(name.clone(), move w)
+                                } else {
+                                    w.settle_on_stop = false
+                                    if desired.contains(name) {
+                                        start_defs.push(want.clone())
+                                        let _ = desired.remove(name)
+                                    }
+                                    if !w.run_id.is_empty() {
+                                        st.workers.insert(name.clone(), move w)
+                                    }
+                                }
+                            },
+                        }
+                    } else if same_worker_def(w.def, want) {
+                        // Unchanged running/restarting worker (including manual autostart=false): keep!
+                        let _ = desired.remove(name)
+                        st.workers.insert(name.clone(), move w)
+                    } else {
+                        // Definition changed: stop old, start new if desired.
+                        let _ = st.holds.remove(name)
+                        let _ = st.settled.remove(name)
+                        st.failures.insert(name.clone(), 0)
+                        if desired.contains(name) {
+                            start_defs.push(want.clone())
+                            let _ = desired.remove(name)
+                        }
+                        if !w.run_id.is_empty() {
+                            to_stop.push(w.run_id.clone())
+                            w.phase = WorkerPhase.Stopping
+                            w.replace_def = .None
+                            w.replace_hash = ""
+                            w.settle_on_stop = false
+                            st.workers.insert(name.clone(), move w)
+                        }
+                    }
+                },
+                .None => {
+                    // Removed or disabled worker.
+                    let _ = st.holds.remove(name)
+                    let _ = st.settled.remove(name)
+                    if !w.run_id.is_empty() {
+                        to_stop.push(w.run_id.clone())
+                        w.phase = WorkerPhase.Stopping
+                        w.replace_def = .None
+                        w.replace_hash = ""
+                        w.settle_on_stop = false
+                        st.workers.insert(name.clone(), move w)
+                    }
+                },
+            }
+        }
+
+        // Remove settled/holds for workers that are no longer enabled.
+        let settled_names: Vec<str> = []
+        for k in st.settled.keys_view() {
+            settled_names.push(k.clone())
+        }
+        for name in settled_names {
+            if !enabled.contains(name) {
+                let _ = st.settled.remove(name)
+                let _ = st.holds.remove(name)
+            }
+        }
+
+        // Check remaining desired workers: skip unchanged settled workers, start new/changed ones.
+        let desired_names: Vec<str> = []
+        for k in desired.keys_view() {
+            desired_names.push(k.clone())
+        }
+        for name in desired_names {
+            if desired.remove(name) is .Some(d) {
+                let is_same_settled = match st.settled.get_view(name) {
+                    .Some(prev) => same_worker_def(prev.to_owned(), d),
+                    .None => false,
+                }
+                if !is_same_settled {
+                    start_defs.push(move d)
+                }
+            }
+        }
+
+        (move to_stop, move start_defs, st.wake_fd)
+    })
+
+    for rid in stop_ids {
+        let _ = s.exec.stop_run(rid, false)
+    }
+
+    // Clear stored exhaustion for new/changed workers before starting them (ADR-16: ignore DB errors).
+    for d in to_start {
+        reset_exhaustion_best_effort(s, d.name)
+    }
+
+    let wake_fd = std.sync.Shared.with_mutex(s.inner, { mut st =>
+        if st.closing {
+            return -1i32
+        }
+        for d in to_start {
+            let name = d.name.clone()
+            let (_, dhash) = minicrond.model.canonical_definition(d)
+            let _ = st.holds.remove(name)
+            let _ = st.settled.remove(name)
+            st.failures.insert(name.clone(), 0)
+            if st.workers.remove(name) is .Some(w) {
+                if !w.run_id.is_empty() {
+                    w.phase = WorkerPhase.Stopping
+                    w.replace_def = .Some(d.clone())
+                    w.replace_hash = dhash
+                    w.settle_on_stop = false
+                    st.workers.insert(move name, move w)
+                    continue
+                }
+            }
+            st.workers.insert(move name, ManagedWorker {
+                def: d.clone(),
+                def_hash: dhash,
+                phase: WorkerPhase.Scheduled,
+                next_start_mono_us: 0,
+            })
+        }
+        st.wake_fd
+    })
+    if wake_fd >= 0 {
+        signal_wake_fd(wake_fd)
+    } else if wake_fd_pre >= 0 {
+        signal_wake_fd(wake_fd_pre)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operator controls: Start / Stop / Restart / Shutdown
+// ---------------------------------------------------------------------------
+
+pub fn Supervisor.start_worker(
+    s: Supervisor,
+    d: minicrond.model.Definition,
+) needs { std.sys.Fs, minicrond.posix.Raw } fails { minicrond.store.StoreError } {
+    acquire_gate(s.lifecycle_gate)
+    defer release_gate(s.lifecycle_gate)
+
+    let closing = std.sync.Shared.with_mutex(s.inner, { mut st => st.closing })
+    if closing {
+        return
+    }
+
+    // Durable exhaustion clear MUST succeed before starting.
+    reset_exhaustion(s, d.name, false)?
+
+    let wake_fd = std.sync.Shared.with_mutex(s.inner, { mut st =>
+        if st.closing {
+            return -1i32
+        }
+        let name = d.name.clone()
+        let _ = st.holds.remove(name)
+        let _ = st.settled.remove(name)
+        st.failures.insert(name.clone(), 0)
+
+        if d.kind == minicrond.model.KIND_WORKER && d.is_enabled() {
+            let (_, dhash) = minicrond.model.canonical_definition(d)
+            match st.workers.remove(name) {
+                .Some(w) => {
+                    if w.phase == WorkerPhase.Running && !w.run_id.is_empty() {
+                        // Already running: keep running.
+                        st.workers.insert(move name, move w)
+                    } else if w.phase == WorkerPhase.Stopping && !w.run_id.is_empty() {
+                        // Old run still stopping: start fresh once it finishes.
+                        w.replace_def = .Some(d.clone())
+                        w.replace_hash = dhash
+                        w.settle_on_stop = false
+                        st.workers.insert(move name, move w)
+                    } else {
+                        // Was waiting in backoff or idle: start immediately.
+                        st.workers.insert(move name, ManagedWorker {
+                            def: d.clone(),
+                            def_hash: dhash,
+                            phase: WorkerPhase.Scheduled,
+                            next_start_mono_us: 0,
+                        })
+                    }
+                },
+                .None => {
+                    st.workers.insert(move name, ManagedWorker {
+                        def: d.clone(),
+                        def_hash: dhash,
+                        phase: WorkerPhase.Scheduled,
+                        next_start_mono_us: 0,
+                    })
+                },
+            }
+        }
+        st.wake_fd
+    })
+    signal_wake_fd(wake_fd)
+}
+
+pub fn Supervisor.stop_worker(
+    s: Supervisor,
+    name: str,
+) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let (stop_id, wake_fd) = std.sync.Shared.with_mutex(s.inner, { mut st =>
+        st.holds.insert(name.clone(), true)
+        let rid = ""
+        if st.workers.remove(name) is .Some(w) {
+            w.replace_def = .None
+            w.replace_hash = ""
+            if !w.run_id.is_empty() {
+                rid = w.run_id.clone()
+                w.phase = WorkerPhase.Stopping
+                w.settle_on_stop = true
+                st.workers.insert(name.clone(), move w)
+            } else {
+                st.settled.insert(name.clone(), w.def.clone())
+            }
+        }
+        (rid, st.wake_fd)
+    })
+    if !stop_id.is_empty() {
+        let _ = s.exec.stop_run(stop_id, false)
+    }
+    signal_wake_fd(wake_fd)
+}
+
+pub fn Supervisor.restart_worker(
+    s: Supervisor,
+    d: minicrond.model.Definition,
+) needs { std.sys.Fs, minicrond.posix.Raw } fails { minicrond.store.StoreError } {
+    acquire_gate(s.lifecycle_gate)
+    defer release_gate(s.lifecycle_gate)
+
+    let closing = std.sync.Shared.with_mutex(s.inner, { mut st => st.closing })
+    if closing {
+        return
+    }
+
+    reset_exhaustion(s, d.name, false)?
+
+    let (stop_id, wake_fd) = std.sync.Shared.with_mutex(s.inner, { mut st =>
+        if st.closing {
+            return ("", -1i32)
+        }
+        let name = d.name.clone()
+        let _ = st.holds.remove(name)
+        let _ = st.settled.remove(name)
+        st.failures.insert(name.clone(), 0)
+
+        let rid = ""
+        let can_run = d.kind == minicrond.model.KIND_WORKER && d.is_enabled()
+        let (_, dhash) = minicrond.model.canonical_definition(d)
+
+        match st.workers.remove(name) {
+            .Some(w) if !w.run_id.is_empty() => {
+                rid = w.run_id.clone()
+                w.phase = WorkerPhase.Stopping
+                w.settle_on_stop = false
+                if can_run {
+                    w.replace_def = .Some(d.clone())
+                    w.replace_hash = dhash
+                } else {
+                    w.replace_def = .None
+                    w.replace_hash = ""
+                }
+                st.workers.insert(move name, move w)
+            },
+            _ => {
+                if can_run {
+                    st.workers.insert(move name, ManagedWorker {
+                        def: d.clone(),
+                        def_hash: dhash,
+                        phase: WorkerPhase.Scheduled,
+                        next_start_mono_us: 0,
+                    })
+                }
+            },
+        }
+        (rid, st.wake_fd)
+    })
+
+    if !stop_id.is_empty() {
+        let _ = s.exec.stop_run(stop_id, false)
+    }
+    signal_wake_fd(wake_fd)
+}
+
+pub fn Supervisor.begin_shutdown(s: Supervisor) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let (stop_ids, wake_fd) = std.sync.Shared.with_mutex(s.inner, { mut st =>
+        st.closing = true
+        let ids: Vec<str> = []
+        let keys: Vec<str> = []
+        for k in st.workers.keys_view() {
+            keys.push(k.clone())
+        }
+        for name in keys {
+            if st.workers.remove(name) is .Some(w) {
+                w.replace_def = .None
+                w.replace_hash = ""
+                w.settle_on_stop = false
+                if !w.run_id.is_empty() {
+                    ids.push(w.run_id.clone())
+                    w.phase = WorkerPhase.Stopping
+                }
+                st.workers.insert(name.clone(), move w)
+            }
+        }
+        (move ids, st.wake_fd)
+    })
+    for rid in stop_ids {
+        let _ = s.exec.stop_run(rid, true)
+    }
+    signal_wake_fd(wake_fd)
+}
+
+pub fn Supervisor.shutdown(s: Supervisor) needs { std.sys.Fs, minicrond.posix.Raw } {
+    s.begin_shutdown()
+    let wake_fd = std.sync.Shared.with_mutex(s.inner, { mut st =>
+        st.workers.clear()
+        st.wake_fd
+    })
+    signal_wake_fd(wake_fd)
+}
+
+// ---------------------------------------------------------------------------
+// Restart Policy Evaluation & Exhaustion Persistence
+// ---------------------------------------------------------------------------
+
+priv fn apply_restart_policy_locked(
+    mut st: SupervisorInner,
+    name: str,
+    move w: ManagedWorker,
+    healthy: bool,
+    last_run_id: str,
+    end_reason: str,
+    now_mono: i64,
+    now_us: i64,
+) {
+    let held = st.holds.get_view(name) ?? false
+    if held || st.closing || w.def.restart == "never" {
+        if !st.closing {
+            st.settled.insert(name.clone(), w.def.clone())
+        }
+        return
+    }
+
+    let failures = if healthy {
+        0i64
+    } else {
+        (st.failures.get_view(name) ?? 0) + 1
+    }
+    st.failures.insert(name.clone(), failures)
+
+    if w.def.restart_backoff_max > 0 {
+        // Backoff mode never retires.
+        let delay = restart_delay_us(w.def, failures)
+        w.phase = WorkerPhase.Scheduled
+        w.run_id = ""
+        w.last_run_id = last_run_id.clone()
+        w.next_start_mono_us = now_mono + delay
+        st.workers.insert(name.clone(), move w)
+        return
+    }
+
+    if failures >= w.def.max_restart_attempts {
+        // Retire mode: record exhaustion immediately and queue durable DB save.
+        let epoch = epoch_locked(st, name)
+        let reason = format_exhaustion_reason(failures, end_reason)
+        let outcome = minicrond.model.WorkerExhaustion {
+            reason,
+            last_run_id: last_run_id.clone(),
+            attempts: failures,
+            revision: w.def.revision,
+            at_us: now_us,
+        }
+        st.exhausted.insert(name.clone(), outcome.clone())
+        st.exhaustion_pending.insert(name.clone(), PendingExhaustion {
+            def: w.def.clone(),
+            outcome: move outcome,
+            epoch,
+            backoff_us: EXHAUSTION_BACKOFF_MIN_US,
+            next_try_mono_us: now_mono,
+        })
+        st.settled.insert(name.clone(), w.def.clone())
+        return
+    }
+
+    let delay = restart_delay_us(w.def, failures)
+    w.phase = WorkerPhase.Scheduled
+    w.run_id = ""
+    w.last_run_id = last_run_id.clone()
+    w.next_start_mono_us = now_mono + delay
+    st.workers.insert(name.clone(), move w)
+}
+
+priv fn apply_terminal_run_locked(
+    mut st: SupervisorInner,
+    name: str,
+    move w: ManagedWorker,
+    run: minicrond.model.Run,
+    now_mono: i64,
+    now_us: i64,
+) {
+    let held = st.holds.get_view(name) ?? false
+    if held || st.closing {
+        if !st.closing {
+            st.settled.insert(name.clone(), w.def.clone())
+        }
+        return
+    }
+    if w.def.restart == "never" || (w.def.restart == "on-failure" && run.status == minicrond.model.STATUS_SUCCEEDED) {
+        st.settled.insert(name.clone(), w.def.clone())
+        return
+    }
+
+    let healthy_after_us = w.def.healthy_after * 1_000_000
+    let healthy = if run.status == minicrond.model.STATUS_SUCCEEDED {
+        true
+    } else {
+        match (run.started_us, run.ended_us) {
+            (.Some(s_us), .Some(e_us)) => (e_us - s_us) >= healthy_after_us,
+            _ => false,
+        }
+    }
+
+    apply_restart_policy_locked(mut st, name, move w, healthy, run.id, run.end_reason, now_mono, now_us)
+}
+
+priv fn flush_pending_exhaustions(s: Supervisor, now_mono: i64) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let due_names: Vec<str> = std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let names: Vec<str> = []
+        if st.closing {
+            return names
+        }
+        st.exhaustion_pending.for_each({ name, p =>
+            if now_mono >= p.next_try_mono_us {
+                names.push(name.clone())
+            }
+        })
+        names
+    })
+
+    for name in due_names {
+        acquire_gate(s.state_gate)
+        let pending_opt: Option<PendingExhaustion> = std.sync.Shared.with_mutex(s.inner, { mut st =>
+            if st.closing {
+                return .None
+            }
+            match st.exhaustion_pending.get_view(name) {
+                .Some(p) => {
+                    if epoch_locked(st, name) == p.epoch {
+                        .Some(p.to_owned())
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        })
+        match pending_opt {
+            .None => {
+                release_gate(s.state_gate)
+            },
+            .Some(item) => {
+                let save_res = try s.store.save_worker_exhaustion(item.def, item.outcome)
+                let retry_mono = minicrond.posix.Raw.now_mono_us()
+                std.sync.Shared.with_mutex(s.inner, { mut st =>
+                    let still_same_epoch = epoch_locked(st, name) == item.epoch
+                    match save_res {
+                        .Ok(_) => {
+                            let _ = st.exhaustion_pending.remove(name)
+                            if still_same_epoch {
+                                if st.exhausted_events.len() >= MAX_EXHAUSTED_EVENTS {
+                                    st.exhausted_events.drop_front(1u64)
+                                }
+                                st.exhausted_events.push(ExhaustedEvent {
+                                    def: item.def.clone(),
+                                    outcome: item.outcome.clone(),
+                                })
+                            }
+                        },
+                        .Err(se) if se.kind == minicrond.store.StoreErrorKind.RevisionConflict => {
+                            let _ = st.exhaustion_pending.remove(name)
+                            if still_same_epoch {
+                                let _ = st.exhausted.remove(name)
+                            }
+                        },
+                        .Err(_) => {
+                            if still_same_epoch && st.exhaustion_pending.remove(name) is .Some(cur) {
+                                let delay = cur.backoff_us
+                                cur.next_try_mono_us = retry_mono + delay
+                                cur.backoff_us = std.num.min(delay * 2, EXHAUSTION_BACKOFF_MAX_US)
+                                st.exhaustion_pending.insert(name.clone(), move cur)
+                            }
+                        },
+                    }
+                })
+                release_gate(s.state_gate)
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single Event-Driven Supervision Loop
+// ---------------------------------------------------------------------------
+
+priv struct FinishedCheck {
+    name: str
+    run_id: str
+    is_stopping: bool
+}
+
+priv struct LaunchSpec {
+    name: str
+    def: minicrond.model.Definition
+    def_hash: str
+    last_run_id: str
+}
+
+pub fn Supervisor.run_loop(
+    s: Supervisor,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Random, minicrond.posix.Raw } {
+    let wake_fd = std.sync.Shared.with_mutex(s.inner, { mut st => st.wake_fd })
+
+    loop {
+        if wake_fd >= 0 {
+            let _ = minicrond.posix.Raw.eventfd_drain(wake_fd)
+        }
+
+        let stop_flag = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.SeqCst) })
+        if stop_flag {
+            s.begin_shutdown()
+            break
+        }
+
+        let is_closing = std.sync.Shared.with_mutex(s.inner, { mut st => st.closing })
+        if is_closing {
+            break
+        }
+
+        // Snapshot currently active executor run IDs once per tick.
+        let targets = s.exec.active_targets()
+        let active_ids: Set<str> = Set.new()
+        for t in targets {
+            let _ = active_ids.insert(t.run_id.clone())
+        }
+
+        let now_mono = minicrond.posix.Raw.now_mono_us()
+
+        // Step A: Find running/stopping workers whose run exited, plus due AwaitingTerminal checks.
+        let (finished_checks, awaiting_checks) = std.sync.Shared.with_mutex(s.inner, { mut st =>
+            let fin: Vec<FinishedCheck> = []
+            let await_list: Vec<(str, str)> = []
+            let keys: Vec<str> = []
+            for k in st.workers.keys_view() {
+                keys.push(k.clone())
+            }
+            for name in keys {
+                let .Some(w) = st.workers.remove(name) else { continue }
+                match w.phase {
+                    WorkerPhase.Running => {
+                        if !w.run_id.is_empty() && !active_ids.contains(w.run_id) {
+                            fin.push(FinishedCheck { name: name.clone(), run_id: w.run_id.clone(), is_stopping: false })
+                        }
+                        st.workers.insert(name.clone(), move w)
+                    },
+                    WorkerPhase.Stopping => {
+                        if w.run_id.is_empty() {
+                            let held = st.holds.get_view(name) ?? false
+                            if !held && !st.closing && w.replace_def is .Some(next_def) {
+                                w.def = next_def.clone()
+                                w.def_hash = w.replace_hash.clone()
+                                w.phase = WorkerPhase.Scheduled
+                                w.replace_def = .None
+                                w.replace_hash = ""
+                                w.settle_on_stop = false
+                                w.next_start_mono_us = 0
+                                st.workers.insert(name.clone(), move w)
+                            } else if w.settle_on_stop && !st.closing {
+                                st.settled.insert(name.clone(), w.def.clone())
+                            }
+                        } else if !active_ids.contains(w.run_id) {
+                            fin.push(FinishedCheck { name: name.clone(), run_id: w.run_id.clone(), is_stopping: true })
+                            st.workers.insert(name.clone(), move w)
+                        } else {
+                            st.workers.insert(name.clone(), move w)
+                        }
+                    },
+                    WorkerPhase.AwaitingTerminal => {
+                        if now_mono >= w.term_next_mono_us {
+                            await_list.push((name.clone(), w.run_id.clone()))
+                        }
+                        st.workers.insert(name.clone(), move w)
+                    },
+                    WorkerPhase.Scheduled => {
+                        st.workers.insert(name.clone(), move w)
+                    },
+                }
+            }
+            (move fin, move await_list)
+        })
+
+        // Process finished runs outside mutex.
+        for fc in finished_checks {
+            let outcome_opt = s.exec.take_outcome(fc.run_id)
+            let cur_mono = minicrond.posix.Raw.now_mono_us()
+            let cur_us = minicrond.posix.Raw.now_unix_us()
+            std.sync.Shared.with_mutex(s.inner, { mut st =>
+                let .Some(w) = st.workers.remove(fc.name) else { return }
+                if w.run_id != fc.run_id {
+                    st.workers.insert(fc.name.clone(), move w)
+                    return
+                }
+                if w.phase == WorkerPhase.Stopping {
+                    let held = st.holds.get_view(fc.name) ?? false
+                    if !held && !st.closing && w.replace_def is .Some(next_def) {
+                        w.def = next_def.clone()
+                        w.def_hash = w.replace_hash.clone()
+                        w.phase = WorkerPhase.Scheduled
+                        w.run_id = ""
+                        w.replace_def = .None
+                        w.replace_hash = ""
+                        w.settle_on_stop = false
+                        w.next_start_mono_us = 0
+                        st.workers.insert(fc.name.clone(), move w)
+                    } else if w.settle_on_stop && !st.closing {
+                        st.settled.insert(fc.name.clone(), w.def.clone())
+                    }
+                    return
+                }
+                if w.phase == WorkerPhase.Running {
+                    match outcome_opt {
+                        .Some(run) => {
+                            apply_terminal_run_locked(mut st, fc.name, move w, run, cur_mono, cur_us)
+                        },
+                        .None => {
+                            w.phase = WorkerPhase.AwaitingTerminal
+                            w.term_backoff_us = TERMINAL_BACKOFF_MIN_US
+                            w.term_next_mono_us = cur_mono
+                            st.workers.insert(fc.name.clone(), move w)
+                        },
+                    }
+                } else {
+                    st.workers.insert(fc.name.clone(), move w)
+                }
+            })
+        }
+
+        // Process AwaitingTerminal fallbacks (when outcome was missing from executor LRU).
+        for pair in awaiting_checks {
+            let (name, run_id) = pair
+            let finalizing = s.exec.is_finalizing(run_id)
+            let read_res = try s.store.run_by_id(run_id)
+            let cur_mono = minicrond.posix.Raw.now_mono_us()
+            let cur_us = minicrond.posix.Raw.now_unix_us()
+            std.sync.Shared.with_mutex(s.inner, { mut st =>
+                let .Some(w) = st.workers.remove(name) else { return }
+                if w.phase != WorkerPhase.AwaitingTerminal || w.run_id != run_id {
+                    st.workers.insert(name.clone(), move w)
+                    return
+                }
+                match read_res {
+                    .Ok(cur) => {
+                        if minicrond.model.is_terminal(cur.status) {
+                            apply_terminal_run_locked(mut st, name, move w, cur, cur_mono, cur_us)
+                        } else if !finalizing {
+                            apply_restart_policy_locked(mut st, name, move w, false, run_id, "terminal persistence abandoned", cur_mono, cur_us)
+                        } else {
+                            let delay = w.term_backoff_us
+                            w.term_next_mono_us = cur_mono + delay
+                            w.term_backoff_us = std.num.min(delay * 2, TERMINAL_BACKOFF_MAX_US)
+                            st.workers.insert(name.clone(), move w)
+                        }
+                    },
+                    .Err(_) => {
+                        let delay = w.term_backoff_us
+                        w.term_next_mono_us = cur_mono + delay
+                        w.term_backoff_us = std.num.min(delay * 2, TERMINAL_BACKOFF_MAX_US)
+                        st.workers.insert(name.clone(), move w)
+                    },
+                }
+            })
+        }
+
+        // Step B: Persist any due pending worker exhaustions to DB.
+        flush_pending_exhaustions(s, minicrond.posix.Raw.now_mono_us())
+
+        // Step C: Launch any Scheduled workers whose next_start_mono_us <= now_mono.
+        let launch_now_mono = minicrond.posix.Raw.now_mono_us()
+        let launches: Vec<LaunchSpec> = std.sync.Shared.with_mutex(s.inner, { mut st =>
+            let out: Vec<LaunchSpec> = []
+            if st.closing {
+                return out
+            }
+            st.workers.for_each({ name, w =>
+                if w.phase == WorkerPhase.Scheduled && w.next_start_mono_us <= launch_now_mono {
+                    let held = st.holds.get_view(name) ?? false
+                    if !held {
+                        out.push(LaunchSpec {
+                            name: name.clone(),
+                            def: w.def.clone(),
+                            def_hash: w.def_hash.clone(),
+                            last_run_id: w.last_run_id.clone(),
+                        })
+                    }
+                }
+            })
+            out
+        })
+
+        let shutdown_hit = for spec in launches {
+            let stop_now = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.SeqCst) })
+            if stop_now {
+                break true
+            }
+            let trig_res = try s.exec.trigger(spec.def, spec.def_hash, minicrond.model.TRIGGER_STARTUP, .None, .None)
+            let cur_mono = minicrond.posix.Raw.now_mono_us()
+            let cur_us = minicrond.posix.Raw.now_unix_us()
+
+            match trig_res {
+                .Ok((run, _)) => {
+                    let must_stop_id = std.sync.Shared.with_mutex(s.inner, { mut st =>
+                        let held = st.holds.get_view(spec.name) ?? false
+                        match st.workers.remove(spec.name) {
+                            .Some(w) => {
+                                if w.phase == WorkerPhase.Scheduled && same_worker_def(w.def, spec.def) && !held && !st.closing {
+                                    w.last_run_id = run.id.clone()
+                                    if minicrond.model.is_terminal(run.status) {
+                                        apply_terminal_run_locked(mut st, spec.name, move w, run, cur_mono, cur_us)
+                                        ""
+                                    } else {
+                                        w.phase = WorkerPhase.Running
+                                        w.run_id = run.id.clone()
+                                        st.workers.insert(spec.name.clone(), move w)
+                                        ""
+                                    }
+                                } else {
+                                    // Worker was stopped, held, or changed while trigger was in flight.
+                                    if w.phase == WorkerPhase.Stopping && w.run_id.is_empty() && !minicrond.model.is_terminal(run.status) {
+                                        w.run_id = run.id.clone()
+                                        st.workers.insert(spec.name.clone(), move w)
+                                    } else {
+                                        st.workers.insert(spec.name.clone(), move w)
+                                    }
+                                    if !minicrond.model.is_terminal(run.status) { run.id.clone() } else { "" }
+                                }
+                            },
+                            .None => {
+                                if !minicrond.model.is_terminal(run.status) { run.id.clone() } else { "" }
+                            },
+                        }
+                    })
+                    if !must_stop_id.is_empty() {
+                        let _ = s.exec.stop_run(must_stop_id, false)
+                    }
+                },
+                .Err(ee) => {
+                    if ee.kind == minicrond.executor.ExecErrorKind.Shutdown {
+                        break true
+                    }
+                    std.sync.Shared.with_mutex(s.inner, { mut st =>
+                        let .Some(w) = st.workers.remove(spec.name) else { return }
+                        if w.phase == WorkerPhase.Scheduled && same_worker_def(w.def, spec.def) {
+                            apply_restart_policy_locked(
+                                mut st,
+                                spec.name,
+                                move w,
+                                false,
+                                spec.last_run_id,
+                                "start_error: ${ee.message}",
+                                cur_mono,
+                                cur_us,
+                            )
+                        } else {
+                            st.workers.insert(spec.name.clone(), move w)
+                        }
+                    })
+                },
+            }
+        } else {
+            false
+        }
+
+        if shutdown_hit {
+            s.begin_shutdown()
+            break
+        }
+
+        // Flush any exhaustions newly created by start errors above.
+        flush_pending_exhaustions(s, minicrond.posix.Raw.now_mono_us())
+
+        // Step D: Compute next poll timeout.
+        let poll_now_mono = minicrond.posix.Raw.now_mono_us()
+        let (closing_now, sleep_us) = std.sync.Shared.with_mutex(s.inner, { mut st =>
+            if st.closing {
+                return (true, 0i64)
+            }
+            let has_work = st.workers.len() > 0u64 || st.exhaustion_pending.len() > 0u64
+            let min_wait = if has_work { ACTIVE_POLL_US } else { IDLE_POLL_US }
+
+            st.workers.for_each({ _, w =>
+                match w.phase {
+                    WorkerPhase.Scheduled => {
+                        let rem = w.next_start_mono_us - poll_now_mono
+                        if rem <= 0 {
+                            min_wait = 0
+                        } else if rem < min_wait {
+                            min_wait = rem
+                        }
+                    },
+                    WorkerPhase.AwaitingTerminal => {
+                        let rem = w.term_next_mono_us - poll_now_mono
+                        if rem <= 0 {
+                            min_wait = 0
+                        } else if rem < min_wait {
+                            min_wait = rem
+                        }
+                    },
+                    WorkerPhase.Running | WorkerPhase.Stopping => {},
+                }
+            })
+
+            st.exhaustion_pending.for_each({ _, p =>
+                let rem = p.next_try_mono_us - poll_now_mono
+                if rem <= 0 {
+                    min_wait = 0
+                } else if rem < min_wait {
+                    min_wait = rem
+                }
+            })
+
+            (false, min_wait)
+        })
+
+        let stop_check = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.SeqCst) })
+        if closing_now || stop_check {
+            if stop_check {
+                s.begin_shutdown()
+            }
+            break
+        }
+
+        if sleep_us > 0 {
+            let sleep_ms = (sleep_us + 999) / 1000
+            let clamped_ms = std.num.clamp(sleep_ms, 1i64, 10_000i64)
+            if wake_fd >= 0 {
+                let _ = minicrond.posix.Raw.poll_readable(wake_fd, clamped_ms.to_i32())
+            } else {
+                minicrond.posix.Raw.sleep_ms(clamped_ms.to_i32())
+            }
+        }
+    }
+}

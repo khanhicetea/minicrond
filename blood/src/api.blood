@@ -1,0 +1,3161 @@
+namespace minicrond.api
+
+pub const MAX_SSE_STREAMS: u64 = 64u64
+pub const DEFAULT_SSE_POLL_US: i64 = 2_000_000
+pub const SSE_HEARTBEAT_US: i64 = 15_000_000
+pub const MONITOR_LIMIT: u64 = 256u64
+pub const MONITOR_TTL_US: i64 = 3_000_000
+pub const METRICS_CACHE_TTL_US: i64 = 3_000_000
+pub const MAX_METRICS_CACHE_ENTRIES: u64 = 64u64
+pub const CONN_QUEUE_CAP: u64 = 128u64
+pub const SOCK_READ_TIMEOUT_MS: i32 = 15000
+pub const SOCK_WRITE_TIMEOUT_MS: i32 = 30000
+pub const RELOAD_TIMEOUT_MS: i64 = 30000
+
+priv const TAG_WAKE: u64 = 1u64
+priv const TAG_TCP: u64 = 2u64
+priv const TAG_UNIX: u64 = 3u64
+priv const RECONCILE_ATTEMPTS: i64 = 4
+priv const RECONCILE_BACKOFF_MS: i64 = 200
+priv const MONITOR_COST_BYTES: i64 = 1_048_576
+priv const LOG_PAGE_MAX_BYTES: i64 = 1_048_576
+
+@derive(Eq, Show)
+pub struct ApiError {
+    pub message: str
+    pub code: i32 = 0
+}
+
+pub struct ServerConfig {
+    pub version: str = "0.7.1-blood"
+    pub data_dir: str = ""
+    pub bind: str = "127.0.0.1:7423"
+    pub socket_path: str = ""
+    pub tcp_enabled: bool = true
+    pub unix_enabled: bool = true
+    pub base_path: str = ""
+    pub allow_iframe: bool = false
+    pub timezone: str = "UTC"
+    pub job_defaults: minicrond.model.Definition = minicrond.model.Definition {}
+    pub read_slots: i64 = 4
+    pub read_budget_bytes: i64 = 33554432
+    pub read_work_timeout_ms: i64 = 20000
+}
+
+@derive(Eq)
+pub struct ReloadRequest {
+    pub requested: bool = false
+    pub done: bool = false
+    pub error_msg: str = ""
+}
+
+@derive(Copy, Eq)
+priv struct AcceptedConn {
+    fd: i32
+    is_local: bool
+}
+
+priv struct CachedMetrics {
+    at_mono_us: i64
+    json: str
+}
+
+priv struct ServerState {
+    cfg: ServerConfig
+    base_path: str
+    started_mono_us: i64
+    token_hash: str
+    tcp_fd: i32
+    unix_fd: i32
+    unix_bound: bool
+    wake_fd: i32
+    assets: minicrond.http_wire.AssetsCache
+    openapi_json: Vec<u8>
+    monitor_collecting: bool
+    monitor_at_mono_us: i64
+    monitor_json: str
+    metrics_cache: Map<str, CachedMetrics>
+}
+
+priv struct SseClient {
+    fd: i32
+    run_id: str
+    after: u64
+    backlog_done: bool
+    last_write_mono_us: i64
+    next_poll_mono_us: i64
+}
+
+priv struct SseState {
+    wake_fd: i32
+    poll_interval_us: i64
+    clients: Vec<SseClient>
+}
+
+priv linear struct ReloadState {
+    req: ReloadRequest
+    taken: bool
+    in_flight: bool
+    wait_flag: std.sync.Shared<std.sync.WaitFlag>
+}
+
+pub linear struct Server {
+    priv store: minicrond.store.Store
+    priv logs: minicrond.logstore.LogStore
+    priv exec: minicrond.executor.Executor
+    priv sched: minicrond.scheduler.Scheduler
+    priv super: minicrond.supervisor.Supervisor
+    priv alerts: minicrond.alerts.Dispatcher
+    priv read_gate: minicrond.http_wire.ReadGate
+    priv state: std.sync.Shared<std.sync.Mutex<ServerState>>
+    priv sse: std.sync.Shared<std.sync.Mutex<SseState>>
+    priv reload_state: std.sync.Shared<std.sync.Mutex<ReloadState>>
+    priv ready: std.sync.Shared<std.sync.Atomic<bool>>
+    priv closing: std.sync.Shared<std.sync.Atomic<bool>>
+    priv conn_ch: std.sync.Shared<std.sync.Channel<AcceptedConn>>
+    priv idem_gate: std.sync.Shared<std.sync.Semaphore>
+    priv token_gate: std.sync.Shared<std.sync.Semaphore>
+    priv reconcile_gate: std.sync.Shared<std.sync.Semaphore>
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn release_wait_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move flag, { move f => std.sync.WaitFlag.close(move f) })
+}
+
+priv fn signal_efd(fd: i32) needs { minicrond.posix.Raw } {
+    if fd >= 0 {
+        let _ = minicrond.posix.Raw.eventfd_signal(fd)
+    }
+}
+
+priv fn acquire_sem(sem: std.sync.Shared<std.sync.Semaphore>) {
+    let got = std.sync.Shared.with(sem, { g => g.try_acquire_one() })
+    if got {
+        return
+    }
+    loop {
+        let ok = std.sync.Shared.with(sem, { g =>
+            g.acquire_timeout(1u64, std.time.Duration { ns: 25_000_000 })
+        })
+        if ok {
+            return
+        }
+    }
+}
+
+priv fn release_sem(sem: std.sync.Shared<std.sync.Semaphore>) {
+    std.sync.Shared.with(sem, { g => g.release(1u64) })
+}
+
+priv fn write_stderr_msg(msg: str) needs { minicrond.posix.Raw } {
+    let line = "$msg\n"
+    let b = std.bytes.of_str(line)
+    let _ = minicrond.posix.Raw.fd_write(2i32, b.view_of())
+}
+
+priv fn clone_server_config(cfg: ServerConfig) -> ServerConfig {
+    ServerConfig {
+        version: cfg.version.clone(),
+        data_dir: cfg.data_dir.clone(),
+        bind: cfg.bind.clone(),
+        socket_path: cfg.socket_path.clone(),
+        tcp_enabled: cfg.tcp_enabled,
+        unix_enabled: cfg.unix_enabled,
+        base_path: cfg.base_path.clone(),
+        allow_iframe: cfg.allow_iframe,
+        timezone: cfg.timezone.clone(),
+        job_defaults: cfg.job_defaults.clone(),
+        read_slots: cfg.read_slots,
+        read_budget_bytes: cfg.read_budget_bytes,
+        read_work_timeout_ms: cfg.read_work_timeout_ms,
+    }
+}
+
+priv fn normalize_base_path_lenient(raw: str) -> str {
+    if raw.ends_with("/") {
+        let v: view str = raw[0u64..(raw.len() - 1u64)]
+        v.to_owned()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn parse_bind_addr(bind: str) -> (str, u16) fails { ApiError } {
+    if bind.is_empty() {
+        fail ApiError { message: "empty TCP bind address" }
+    }
+    let host = ""
+    let port_str = ""
+    if bind.starts_with("[") {
+        let rb = bind.find("]") catch {
+            NotFound { .. } => fail ApiError { message: "invalid IPv6 bind address: $bind" }
+        }
+        let hv: view str = bind[1u64..rb]
+        host = hv.to_owned()
+        if rb + 1u64 >= bind.len() || bind.byte(rb + 1u64) != ':' {
+            fail ApiError { message: "missing port in bind address: $bind" }
+        }
+        let pv: view str = bind[(rb + 2u64)..bind.len()]
+        port_str = pv.to_owned()
+    } else {
+        let colon = bind.find(":") catch {
+            NotFound { .. } => fail ApiError { message: "missing port in bind address: $bind" }
+        }
+        let hv: view str = bind[0u64..colon]
+        let pv: view str = bind[(colon + 1u64)..bind.len()]
+        host = hv.to_owned()
+        port_str = pv.to_owned()
+    }
+    let p = std.num.parse_u64(port_str) catch {
+        _ => fail ApiError { message: "invalid port in bind address: $bind" }
+    }
+    if p > 65535u64 {
+        fail ApiError { message: "port out of range in bind address: $bind" }
+    }
+    (host, p.to_u16())
+}
+
+priv fn parse_positive_etag_rev(raw: str) -> Option<i64> {
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    while start < end && raw.byte(start) == '"' {
+        start = start + 1u64
+    }
+    while end > start && raw.byte(end - 1u64) == '"' {
+        end = end - 1u64
+    }
+    if start >= end {
+        return .None
+    }
+    let trimmed: view str = raw[start..end]
+    let v = std.num.parse_i64(trimmed.to_owned()) catch {
+        _ => return .None
+    }
+    if v <= 0 {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn parse_timeout_seconds(raw: str) -> i64 {
+    if raw.is_empty() {
+        return 120
+    }
+    let n = std.num.parse_i64(raw) catch {
+        _ => 0
+    }
+    if n <= 0 {
+        return 120
+    }
+    std.num.min(n, 240)
+}
+
+priv fn resp_with_header(move resp: minicrond.http_wire.HttpResponse, k: str, v: str) -> minicrond.http_wire.HttpResponse {
+    resp.headers.push((k.clone(), v.clone()))
+    resp
+}
+
+priv fn resp_read_busy() -> minicrond.http_wire.HttpResponse {
+    let r = minicrond.http_wire.resp_error_json(
+        503u16,
+        "read_busy",
+        "too many expensive reads in progress; retry shortly",
+    )
+    resp_with_header(move r, "Retry-After", "1")
+}
+
+priv fn resp_method_not_allowed(allow: str) -> minicrond.http_wire.HttpResponse {
+    minicrond.http_wire.HttpResponse {
+        status: 405u16,
+        content_type: "text/plain; charset=utf-8",
+        headers: [("Allow", allow.clone())],
+        body: std.bytes.of_str("method not allowed\n"),
+    }
+}
+
+priv fn resp_plain_not_found() -> minicrond.http_wire.HttpResponse {
+    minicrond.http_wire.resp_text(404u16, "404 page not found\n")
+}
+
+// ---------------------------------------------------------------------------
+// Server Construction, Sharing, Lifecycle
+// ---------------------------------------------------------------------------
+
+pub fn Server.new(
+    store: minicrond.store.Store,
+    logs: minicrond.logstore.LogStore,
+    exec: minicrond.executor.Executor,
+    sched: minicrond.scheduler.Scheduler,
+    super: minicrond.supervisor.Supervisor,
+    alerts: minicrond.alerts.Dispatcher,
+    cfg: ServerConfig,
+) -> Server needs { minicrond.posix.Raw } {
+    minicrond.posix.Raw.ignore_sigpipe()
+    let cfg_copy = clone_server_config(cfg)
+    let base_path = normalize_base_path_lenient(cfg_copy.base_path)
+    let wake_fd = minicrond.posix.Raw.eventfd()
+    let sse_wake_fd = minicrond.posix.Raw.eventfd()
+    let assets = minicrond.http_wire.AssetsCache.load()
+    let openapi_json = minicrond.posix.asset_openapi_json()
+    let read_gate = minicrond.http_wire.ReadGate.new(
+        cfg_copy.read_slots,
+        cfg_copy.read_budget_bytes,
+        cfg_copy.read_work_timeout_ms,
+    )
+    let state = ServerState {
+        cfg: move cfg_copy,
+        base_path,
+        started_mono_us: minicrond.posix.Raw.now_mono_us(),
+        token_hash: "",
+        tcp_fd: -1i32,
+        unix_fd: -1i32,
+        unix_bound: false,
+        wake_fd,
+        assets,
+        openapi_json,
+        monitor_collecting: false,
+        monitor_at_mono_us: 0,
+        monitor_json: "",
+        metrics_cache: Map.new(),
+    }
+    let sse = SseState {
+        wake_fd: sse_wake_fd,
+        poll_interval_us: DEFAULT_SSE_POLL_US,
+        clients: [],
+    }
+    let reload_state = ReloadState {
+        req: ReloadRequest {},
+        taken: false,
+        in_flight: false,
+        wait_flag: std.sync.Shared.new(std.sync.WaitFlag.new()),
+    }
+    Server {
+        store: store.share(),
+        logs: logs.share(),
+        exec: exec.share(),
+        sched: sched.share(),
+        super: super.share(),
+        alerts: alerts.share(),
+        read_gate: move read_gate,
+        state: std.sync.Shared.new_mutex(move state),
+        sse: std.sync.Shared.new_mutex(move sse),
+        reload_state: std.sync.Shared.new_mutex(move reload_state),
+        ready: std.sync.Shared.new_atomic(false),
+        closing: std.sync.Shared.new_atomic(false),
+        conn_ch: std.sync.Shared.new(std.sync.Channel.new<AcceptedConn>(CONN_QUEUE_CAP)),
+        idem_gate: std.sync.Shared.new(std.sync.Semaphore.new(1u64)),
+        token_gate: std.sync.Shared.new(std.sync.Semaphore.new(1u64)),
+        reconcile_gate: std.sync.Shared.new(std.sync.Semaphore.new(1u64)),
+    }
+}
+
+pub fn Server.share(s: Server) -> Server {
+    Server {
+        store: s.store.share(),
+        logs: s.logs.share(),
+        exec: s.exec.share(),
+        sched: s.sched.share(),
+        super: s.super.share(),
+        alerts: s.alerts.share(),
+        read_gate: s.read_gate.share(),
+        state: s.state.share(),
+        sse: s.sse.share(),
+        reload_state: s.reload_state.share(),
+        ready: s.ready.share(),
+        closing: s.closing.share(),
+        conn_ch: s.conn_ch.share(),
+        idem_gate: s.idem_gate.share(),
+        token_gate: s.token_gate.share(),
+        reconcile_gate: s.reconcile_gate.share(),
+    }
+}
+
+pub fn Server.release(move s: Server) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let Server {
+        store,
+        logs,
+        exec,
+        sched,
+        super,
+        alerts,
+        read_gate,
+        state,
+        sse,
+        reload_state,
+        ready,
+        closing,
+        conn_ch,
+        idem_gate,
+        token_gate,
+        reconcile_gate,
+    } = move s
+
+    std.sync.Shared.release_mutex_with(move reload_state, { move st =>
+        let ReloadState { wait_flag, .. } = move st
+        release_wait_flag(move wait_flag)
+    })
+    std.sync.Shared.release_mutex_with(move sse, { move st =>
+        for c in st.clients {
+            if c.fd >= 0 {
+                let _ = minicrond.posix.Raw.fd_close(c.fd)
+            }
+        }
+        if st.wake_fd >= 0 {
+            let _ = minicrond.posix.Raw.fd_close(st.wake_fd)
+        }
+    })
+    std.sync.Shared.release_mutex_with(move state, { move st =>
+        if st.tcp_fd >= 0 {
+            let _ = minicrond.posix.Raw.fd_close(st.tcp_fd)
+        }
+        if st.unix_fd >= 0 {
+            let _ = minicrond.posix.Raw.fd_close(st.unix_fd)
+        }
+        if st.wake_fd >= 0 {
+            let _ = minicrond.posix.Raw.fd_close(st.wake_fd)
+        }
+    })
+    std.sync.Shared.release_with(move conn_ch, { move ch =>
+        loop {
+            match ch.try_recv() {
+                .Ok(conn) => {
+                    if conn.fd >= 0 {
+                        let _ = minicrond.posix.Raw.fd_close(conn.fd)
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+        std.sync.Channel.release(move ch)
+    })
+    std.sync.Shared.release_atomic(move ready)
+    std.sync.Shared.release_atomic(move closing)
+    std.sync.Shared.release(move idem_gate)
+    std.sync.Shared.release(move token_gate)
+    std.sync.Shared.release(move reconcile_gate)
+    minicrond.http_wire.ReadGate.release(move read_gate)
+    minicrond.alerts.Dispatcher.release(move alerts)
+    minicrond.supervisor.Supervisor.release(move super)
+    minicrond.scheduler.Scheduler.release(move sched)
+    minicrond.executor.Executor.release(move exec)
+    minicrond.logstore.LogStore.close(move logs)
+    minicrond.store.Store.release(move store)
+}
+
+pub fn Server.set_ready(s: Server, ready: bool) {
+    std.sync.Shared.with(s.ready, { a => a.store(ready, std.sync.Ordering.SeqCst) })
+}
+
+pub fn Server.is_ready(s: Server) -> bool {
+    std.sync.Shared.with(s.ready, { a => a.load(std.sync.Ordering.SeqCst) })
+}
+
+pub fn Server.is_closing(s: Server) -> bool {
+    std.sync.Shared.with(s.closing, { a => a.load(std.sync.Ordering.SeqCst) })
+}
+
+pub fn Server.set_sse_poll_interval_ms(s: Server, ms: i64) {
+    let us = if ms <= 0 { DEFAULT_SSE_POLL_US } else { ms * 1000 }
+    std.sync.Shared.with_mutex(s.sse, { mut st =>
+        st.poll_interval_us = us
+    })
+}
+
+pub fn Server.begin_shutdown(s: Server) needs { minicrond.posix.Raw } {
+    std.sync.Shared.with(s.closing, { a => a.store(true, std.sync.Ordering.SeqCst) })
+    std.sync.Shared.with(s.ready, { a => a.store(false, std.sync.Ordering.SeqCst) })
+    let wake_fd = std.sync.Shared.with_mutex(s.state, { mut st => st.wake_fd })
+    signal_efd(wake_fd)
+    let sse_wake = std.sync.Shared.with_mutex(s.sse, { mut st => st.wake_fd })
+    signal_efd(sse_wake)
+    for _ in 0u64..8u64 {
+        let _ = std.sync.Shared.with(s.conn_ch, { ch =>
+            ch.try_send(AcceptedConn { fd: -1i32, is_local: false })
+        })
+    }
+    let reload_flag = std.sync.Shared.with_mutex(s.reload_state, { mut st =>
+        st.wait_flag.share()
+    })
+    reload_flag.with { f => f.notify_all() }
+    release_wait_flag(move reload_flag)
+}
+
+pub fn Server.take_pending_reload(s: Server) -> bool {
+    std.sync.Shared.with_mutex(s.reload_state, { mut st =>
+        if st.req.requested && !st.taken {
+            st.taken = true
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub fn Server.complete_reload(
+    s: Server,
+    err_msg: Option<str>,
+    new_tz: str,
+    new_defaults: minicrond.model.Definition,
+) {
+    if err_msg.is_none() {
+        std.sync.Shared.with_mutex(s.state, { mut st =>
+            if !new_tz.is_empty() {
+                st.cfg.timezone = new_tz.clone()
+            }
+            st.cfg.job_defaults = new_defaults.clone()
+        })
+    }
+    let old_flag = std.sync.Shared.with_mutex(s.reload_state, { mut st =>
+        st.req.requested = false
+        st.req.done = true
+        st.req.error_msg = match err_msg {
+            .Some(m) => m.clone(),
+            .None => "",
+        }
+        st.taken = false
+        st.in_flight = false
+        std.mem.replace(mut st.wait_flag, std.sync.Shared.new(std.sync.WaitFlag.new()))
+    })
+    old_flag.with { f => f.notify_all() }
+    release_wait_flag(move old_flag)
+}
+
+// ---------------------------------------------------------------------------
+// Token initialization & rotation
+// ---------------------------------------------------------------------------
+
+pub fn Server.initialize_token(s: Server) needs { std.sys.Fs, std.sys.Random, minicrond.posix.Raw } fails { minicrond.store.StoreError } {
+    let (tcp_enabled, data_dir) = std.sync.Shared.with_mutex(s.state, { mut st =>
+        (st.cfg.tcp_enabled, st.cfg.data_dir.clone())
+    })
+    if !tcp_enabled {
+        return
+    }
+    let existing = s.store.meta_get("token_hash")?
+    if existing is .Some(hash) {
+        std.sync.Shared.with_mutex(s.state, { mut st =>
+            st.token_hash = hash.clone()
+        })
+        return
+    }
+    acquire_sem(s.token_gate)
+    defer release_sem(s.token_gate)
+
+    let (token, hash) = minicrond.http_wire.generate_token() catch {
+        e => fail minicrond.store.store_err(minicrond.store.StoreErrorKind.Db, "generate initial token failed: errno ${e.code}")
+    }
+    s.store.meta_set("token_hash", hash)?
+    std.sync.Shared.with_mutex(s.state, { mut st =>
+        st.token_hash = hash.clone()
+    })
+    if !data_dir.is_empty() {
+        let token_path = std.path.join(data_dir, "initial-token")
+        let content = "$token\n"
+        std.sys.Fs.write(token_path, std.bytes.of_str(content)) catch {
+            e => fail minicrond.store.store_err(minicrond.store.StoreErrorKind.Db, "write initial-token failed: ${e.path}")
+        }
+        minicrond.posix.chmod_path(token_path, 0o600u32) catch {
+            e => fail minicrond.store.store_err(minicrond.store.StoreErrorKind.Db, "chmod initial-token failed: errno ${e.code}")
+        }
+    }
+}
+
+priv fn rotate_token_internal(s: Server) -> (str, str) needs { std.sys.Fs, std.sys.Random } fails { minicrond.store.StoreError } {
+    acquire_sem(s.token_gate)
+    defer release_sem(s.token_gate)
+
+    let (token, hash) = minicrond.http_wire.generate_token() catch {
+        e => fail minicrond.store.store_err(minicrond.store.StoreErrorKind.Db, "generate token failed: errno ${e.code}")
+    }
+    s.store.meta_set("token_hash", hash)?
+    std.sync.Shared.with_mutex(s.state, { mut st =>
+        st.token_hash = hash.clone()
+    })
+    (token, minicrond.http_wire.token_fingerprint(hash))
+}
+
+pub fn Server.current_token_hash(s: Server) -> str {
+    std.sync.Shared.with_mutex(s.state, { mut st => st.token_hash.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// Listeners (TCP + Unix socket)
+// ---------------------------------------------------------------------------
+
+pub fn Server.start_listeners(s: Server) needs { minicrond.posix.Raw } fails { ApiError } {
+    minicrond.posix.Raw.ignore_sigpipe()
+    let (tcp_enabled, bind, unix_enabled, socket_path, raw_base_path) = std.sync.Shared.with_mutex(s.state, { mut st =>
+        (
+            st.cfg.tcp_enabled,
+            st.cfg.bind.clone(),
+            st.cfg.unix_enabled,
+            st.cfg.socket_path.clone(),
+            st.cfg.base_path.clone(),
+        )
+    })
+    let validated_base = minicrond.http_wire.validate_base_path(raw_base_path) catch {
+        e => fail ApiError { message: e.message }
+    }
+    std.sync.Shared.with_mutex(s.state, { mut st =>
+        st.base_path = validated_base.clone()
+    })
+
+    let want_unix = unix_enabled && !socket_path.is_empty()
+    if !tcp_enabled && !want_unix {
+        fail ApiError { message: "no HTTP listener enabled" }
+    }
+
+    let tcp_fd: i32 = -1i32
+    if tcp_enabled {
+        let (host, port) = parse_bind_addr(bind)?
+        let hb = std.bytes.of_str(host)
+        let fd = minicrond.posix.Raw.tcp_listen(hb.view_of(), port)
+        if fd < 0 {
+            fail ApiError { message: "listen tcp $bind failed (errno ${-fd})", code: -fd }
+        }
+        let _ = minicrond.posix.Raw.fd_set_nonblock(fd, 1i32)
+        tcp_fd = fd
+    }
+
+    let unix_fd: i32 = -1i32
+    let unix_bound = false
+    if want_unix {
+        let sb = std.bytes.of_str(socket_path)
+        let fd = minicrond.posix.Raw.unix_listen(sb.view_of(), 0o600u32)
+        if fd < 0 {
+            let err_code = -fd
+            if err_code == minicrond.posix.EROFS || err_code == minicrond.posix.EACCES {
+                // ADR-16: unwritable data directory must not stop execution.
+                write_stderr_msg("minicrond: Unix socket unavailable at $socket_path (errno $err_code); continuing without Unix socket")
+            } else {
+                if tcp_fd >= 0 {
+                    let _ = minicrond.posix.Raw.fd_close(tcp_fd)
+                }
+                fail ApiError { message: "listen unix $socket_path failed (errno $err_code)", code: err_code }
+            }
+        } else {
+            let _ = minicrond.posix.Raw.fd_set_nonblock(fd, 1i32)
+            unix_fd = fd
+            unix_bound = true
+        }
+    }
+
+    std.sync.Shared.with_mutex(s.state, { mut st =>
+        st.tcp_fd = tcp_fd
+        st.unix_fd = unix_fd
+        st.unix_bound = unix_bound
+    })
+}
+
+pub fn Server.tcp_fd(s: Server) -> i32 {
+    std.sync.Shared.with_mutex(s.state, { mut st => st.tcp_fd })
+}
+
+pub fn Server.unix_fd(s: Server) -> i32 {
+    std.sync.Shared.with_mutex(s.state, { mut st => st.unix_fd })
+}
+
+pub fn Server.close_listeners(s: Server) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let (tcp_fd, unix_fd, unix_bound, socket_path, wake_fd) = std.sync.Shared.with_mutex(s.state, { mut st =>
+        let t = st.tcp_fd
+        let u = st.unix_fd
+        let b = st.unix_bound
+        st.tcp_fd = -1i32
+        st.unix_fd = -1i32
+        st.unix_bound = false
+        (t, u, b, st.cfg.socket_path.clone(), st.wake_fd)
+    })
+    signal_efd(wake_fd)
+    if tcp_fd >= 0 {
+        let _ = minicrond.posix.Raw.fd_close(tcp_fd)
+    }
+    if unix_fd >= 0 {
+        let _ = minicrond.posix.Raw.fd_close(unix_fd)
+    }
+    if unix_bound && !socket_path.is_empty() {
+        let _ = try std.sys.Fs.remove(socket_path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Accept Loop (single epoll loop over tcp_fd, unix_fd, wake_fd)
+// ---------------------------------------------------------------------------
+
+pub fn Server.run_accept_loop(
+    s: Server,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { minicrond.posix.Raw } {
+    let (tcp_fd, unix_fd, wake_fd) = std.sync.Shared.with_mutex(s.state, { mut st =>
+        (st.tcp_fd, st.unix_fd, st.wake_fd)
+    })
+    let epfd = minicrond.posix.Raw.epoll_create()
+    if epfd < 0 {
+        return
+    }
+    defer {
+        let _ = minicrond.posix.Raw.fd_close(epfd)
+    }
+
+    if wake_fd >= 0 {
+        let _ = minicrond.posix.Raw.epoll_add(epfd, wake_fd, minicrond.posix.EPOLLIN, TAG_WAKE)
+    }
+    if tcp_fd >= 0 {
+        let _ = minicrond.posix.Raw.epoll_add(epfd, tcp_fd, minicrond.posix.EPOLLIN, TAG_TCP)
+    }
+    if unix_fd >= 0 {
+        let _ = minicrond.posix.Raw.epoll_add(epfd, unix_fd, minicrond.posix.EPOLLIN, TAG_UNIX)
+    }
+
+    let my_uid = minicrond.posix.Raw.geteuid()
+    let tags = Vec.filled(64u64, 0u64)
+    let events = Vec.filled(64u64, 0u32)
+
+    loop {
+        let stopped = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.SeqCst) })
+        if stopped || s.is_closing() {
+            break
+        }
+        let n = minicrond.posix.Raw.epoll_wait(
+            epfd,
+            mut tags.items.slice_mut(0u64, 64u64),
+            mut events.items.slice_mut(0u64, 64u64),
+            64i32,
+            10_000i32,
+        )
+        if n <= 0 {
+            continue
+        }
+        for i in 0u64..n.to_u64() {
+            let tag = tags[i]
+            if tag == TAG_WAKE {
+                if wake_fd >= 0 {
+                    let _ = minicrond.posix.Raw.eventfd_drain(wake_fd)
+                }
+            } else if tag == TAG_TCP && tcp_fd >= 0 {
+                loop {
+                    let cfd = minicrond.posix.Raw.accept(tcp_fd)
+                    if cfd < 0 {
+                        break
+                    }
+                    let sent = std.sync.Shared.with(s.conn_ch, { ch =>
+                        ch.try_send(AcceptedConn { fd: cfd, is_local: false })
+                    })
+                    if sent.is_err() {
+                        let _ = minicrond.posix.Raw.fd_close(cfd)
+                    }
+                }
+            } else if tag == TAG_UNIX && unix_fd >= 0 {
+                loop {
+                    let cfd = minicrond.posix.Raw.accept(unix_fd)
+                    if cfd < 0 {
+                        break
+                    }
+                    let peer_uid: u32 = 0u32
+                    let rc = minicrond.posix.Raw.unix_peer_uid(cfd, mut peer_uid)
+                    if rc < 0 || (peer_uid != my_uid && peer_uid != 0u32) {
+                        let _ = minicrond.posix.Raw.fd_close(cfd)
+                        continue
+                    }
+                    let sent = std.sync.Shared.with(s.conn_ch, { ch =>
+                        ch.try_send(AcceptedConn { fd: cfd, is_local: true })
+                    })
+                    if sent.is_err() {
+                        let _ = minicrond.posix.Raw.fd_close(cfd)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker Loop (HTTP/1.1 keep-alive, chunked raw log, SSE handoff)
+// ---------------------------------------------------------------------------
+
+pub fn Server.run_worker_loop(
+    s: Server,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, minicrond.posix.Raw } {
+    loop {
+        let stopped = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.SeqCst) })
+        if stopped || s.is_closing() {
+            break
+        }
+        let recvd = std.sync.Shared.with(s.conn_ch, { ch =>
+            ch.recv_timeout(10_000_000_000u64)
+        })
+        match recvd {
+            .Ok(conn) => {
+                if conn.fd < 0 {
+                    break
+                }
+                serve_connection(s, conn.fd, conn.is_local, stop)
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+priv fn serve_connection(
+    s: Server,
+    fd: i32,
+    is_local: bool,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, minicrond.posix.Raw } {
+    let allow_iframe = std.sync.Shared.with_mutex(s.state, { mut st => st.cfg.allow_iframe })
+    let _ = minicrond.posix.Raw.set_sock_timeouts(fd, SOCK_READ_TIMEOUT_MS, SOCK_WRITE_TIMEOUT_MS)
+    let leftover: Vec<u8> = []
+    let owned_fd = true
+    defer {
+        if owned_fd && fd >= 0 {
+            let _ = minicrond.posix.Raw.fd_close(fd)
+        }
+    }
+
+    loop {
+        let stopped = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.SeqCst) })
+        if stopped || s.is_closing() {
+            break
+        }
+        let req_res = try minicrond.http_wire.read_http_request(fd, mut leftover, is_local)
+        match move req_res {
+            .Ok(.None) => break,
+            .Err(err) => {
+                match err {
+                    minicrond.http_wire.HttpParseError.UriTooLong => {
+                        let resp = minicrond.http_wire.resp_error_json(414u16, "request_too_large", "URL exceeds 2 KiB")
+                        let _ = try minicrond.http_wire.write_http_response(fd, resp, allow_iframe, false)
+                    },
+                    minicrond.http_wire.HttpParseError.HeadersTooLarge => {
+                        let resp = minicrond.http_wire.resp_error_json(431u16, "request_too_large", "request headers exceed 32 KiB")
+                        let _ = try minicrond.http_wire.write_http_response(fd, resp, allow_iframe, false)
+                    },
+                    minicrond.http_wire.HttpParseError.BodyTooLarge => {
+                        let resp = minicrond.http_wire.resp_error_json(413u16, "request_too_large", "request body exceeds 1 MiB")
+                        let _ = try minicrond.http_wire.write_http_response(fd, resp, allow_iframe, false)
+                    },
+                    minicrond.http_wire.HttpParseError.Malformed { message } => {
+                        let resp = minicrond.http_wire.resp_error_json(400u16, "bad_request", message)
+                        let _ = try minicrond.http_wire.write_http_response(fd, resp, allow_iframe, false)
+                    },
+                    minicrond.http_wire.HttpParseError.Io { .. } => {},
+                }
+                break
+            },
+            .Ok(.Some(req)) => {
+                let keep_alive = req.keep_alive
+                match check_request_access(s, req) {
+                    AccessDecision.Early(resp) => {
+                        if (try minicrond.http_wire.write_http_response(fd, resp, allow_iframe, keep_alive)).is_err() {
+                            break
+                        }
+                        if !keep_alive {
+                            break
+                        }
+                    },
+                    AccessDecision.Proceed(path) => {
+                        let segs = split_path_segments(path)
+                        // Streaming route 1: GET /api/v1/runs/{id}/log/stream
+                        if req.method == "GET" && is_run_log_stream_path(segs.view_of()) {
+                            let run_id = segs[3].clone()
+                            if require_run(s, run_id) is .Some(err_resp) {
+                                let _ = try minicrond.http_wire.write_http_response(fd, err_resp, allow_iframe, keep_alive)
+                                if !keep_alive { break }
+                                continue
+                            }
+                            let after = parse_stream_after(req)
+                            match handoff_sse_client(s, fd, run_id, after, allow_iframe) {
+                                SseHandoff.HandedOff => {
+                                    owned_fd = false
+                                    return
+                                },
+                                SseHandoff.Rejected(err_resp) => {
+                                    let _ = try minicrond.http_wire.write_http_response(fd, err_resp, allow_iframe, keep_alive)
+                                    if !keep_alive { break }
+                                    continue
+                                },
+                                SseHandoff.WriteFailed => {
+                                    break
+                                },
+                            }
+                        }
+                        // Streaming route 2: GET /api/v1/runs/{id}/log/raw
+                        if req.method == "GET" && is_run_log_raw_path(segs.view_of()) {
+                            let run_id = segs[3].clone()
+                            serve_raw_log_chunked(s, fd, run_id, allow_iframe)
+                            break
+                        }
+                        // Extend write timeout for waited triggers
+                        let extended = false
+                        if req.method == "POST" && is_job_trigger_path(segs.view_of()) {
+                            if req.query_param("wait") == .Some("true") {
+                                let ts = parse_timeout_seconds(req.query_param("timeout") ?? "")
+                                let _ = minicrond.posix.Raw.set_sock_timeouts(fd, SOCK_READ_TIMEOUT_MS, ((ts + 30) * 1000).to_i32())
+                                extended = true
+                            }
+                        }
+                        let resp = route_checked_request(s, req, path, segs.view_of())
+                        if extended {
+                            let _ = minicrond.posix.Raw.set_sock_timeouts(fd, SOCK_READ_TIMEOUT_MS, SOCK_WRITE_TIMEOUT_MS)
+                        }
+                        if (try minicrond.http_wire.write_http_response(fd, resp, allow_iframe, keep_alive)).is_err() {
+                            break
+                        }
+                        if !keep_alive {
+                            break
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SSE Manager & Single-Thread Pump Loop (up to 64 concurrent streams)
+// ---------------------------------------------------------------------------
+
+priv enum SseHandoff {
+    HandedOff
+    Rejected(minicrond.http_wire.HttpResponse)
+    WriteFailed
+}
+
+priv fn parse_stream_after(req: minicrond.http_wire.HttpRequest) -> u64 {
+    let after: u64 = 0u64
+    if req.header("last-event-id") is .Some(hdr) {
+        after = std.num.parse_u64(hdr.trim()) catch { _ => 0u64 }
+    }
+    if req.query_param("after") is .Some(q) {
+        let qv = std.num.parse_u64(q.trim()) catch { _ => 0u64 }
+        if qv > after {
+            after = qv
+        }
+    }
+    after
+}
+
+priv fn handoff_sse_client(
+    s: Server,
+    fd: i32,
+    run_id: str,
+    after: u64,
+    allow_iframe: bool,
+) -> SseHandoff needs { minicrond.posix.Raw } {
+    if s.is_closing() {
+        return SseHandoff.Rejected(minicrond.http_wire.resp_error_json(503u16, "not_ready", "daemon is shutting down"))
+    }
+    let has_cap = std.sync.Shared.with_mutex(s.sse, { mut st =>
+        st.clients.len() < MAX_SSE_STREAMS
+    })
+    if !has_cap {
+        return SseHandoff.Rejected(minicrond.http_wire.resp_error_json(503u16, "stream_capacity", "too many active log streams"))
+    }
+
+    let _ = minicrond.posix.Raw.set_sock_timeouts(fd, 1000i32, SOCK_WRITE_TIMEOUT_MS)
+    if (try minicrond.http_wire.write_sse_head(fd, allow_iframe)).is_err() {
+        return SseHandoff.WriteFailed
+    }
+
+    let now_mono = minicrond.posix.Raw.now_mono_us()
+    let wake_fd: i32 = -1i32
+    let inserted = std.sync.Shared.with_mutex(s.sse, { mut st =>
+        if st.clients.len() >= MAX_SSE_STREAMS {
+            return false
+        }
+        st.clients.push(SseClient {
+            fd,
+            run_id: run_id.clone(),
+            after,
+            backlog_done: false,
+            last_write_mono_us: now_mono,
+            next_poll_mono_us: 0,
+        })
+        wake_fd = st.wake_fd
+        true
+    })
+    if !inserted {
+        // Headers already sent; abort socket cleanly.
+        return SseHandoff.WriteFailed
+    }
+    signal_efd(wake_fd)
+    SseHandoff.HandedOff
+}
+
+priv fn is_run_still_active(s: Server, run_id: str) -> bool needs { std.sys.Fs } {
+    if s.logs.writer_sequence(run_id) > 0u64 {
+        return true
+    }
+    let targets = s.exec.active_targets()
+    for t in targets {
+        if t.run_id == run_id {
+            return true
+        }
+    }
+    match try s.store.read_run_by_id(run_id) {
+        .Ok(r) => !minicrond.model.is_terminal(r.status),
+        .Err(_) => false,
+    }
+}
+
+priv fn is_client_socket_dead(fd: i32) -> bool needs { minicrond.posix.Raw } {
+    let rc = minicrond.posix.Raw.poll_readable(fd, 0i32)
+    if rc <= 0 {
+        return false
+    }
+    let probe = Vec.filled(16u64, 0u8)
+    let _ = minicrond.posix.Raw.fd_set_nonblock(fd, 1i32)
+    let n = minicrond.posix.Raw.fd_read(fd, mut probe.items.slice_mut(0u64, 16u64))
+    let _ = minicrond.posix.Raw.fd_set_nonblock(fd, 0i32)
+    if n == 0 {
+        return true
+    }
+    if n < 0 && -n != minicrond.posix.EAGAIN {
+        return true
+    }
+    false
+}
+
+priv fn pump_sse_client(
+    s: Server,
+    mut client: SseClient,
+    now_mono: i64,
+    poll_interval_us: i64,
+) -> bool needs { std.sys.Fs, minicrond.posix.Raw } {
+    if is_client_socket_dead(client.fd) {
+        return false
+    }
+    // Check activity BEFORE reading so final tail is always drained before "done".
+    let active = is_run_still_active(s, client.run_id)
+
+    loop {
+        let frames = s.logs.read_page(client.run_id, client.after, 5000, LOG_PAGE_MAX_BYTES) catch {
+            _ => return false
+        }
+        if frames.is_empty() {
+            break
+        }
+        if client.after > 0u64 && frames[0].sequence > client.after + 1u64 {
+            let first_seq = frames[0].sequence
+            let gap_id = "${first_seq - 1u64}"
+            let gap_data = "{\"after\":${client.after},\"first\":$first_seq}"
+            if (try minicrond.http_wire.write_sse_event(client.fd, gap_id, "gap", gap_data)).is_err() {
+                return false
+            }
+        }
+        for f in frames {
+            let ev_id = "${f.sequence}"
+            let ev_data = minicrond.logstore.encode_frame_json(f)
+            if (try minicrond.http_wire.write_sse_event(client.fd, ev_id, "line", ev_data)).is_err() {
+                return false
+            }
+            client.after = f.sequence
+        }
+        client.last_write_mono_us = minicrond.posix.Raw.now_mono_us()
+    }
+
+    if !client.backlog_done {
+        client.backlog_done = true
+        if (try minicrond.http_wire.write_sse_event(client.fd, "", "backlog_done", "{}")).is_err() {
+            return false
+        }
+        client.last_write_mono_us = minicrond.posix.Raw.now_mono_us()
+    }
+
+    if !active {
+        let _ = try minicrond.http_wire.write_sse_event(client.fd, "", "done", "{}")
+        return false
+    }
+
+    let after_mono = minicrond.posix.Raw.now_mono_us()
+    if after_mono - client.last_write_mono_us >= SSE_HEARTBEAT_US {
+        if (try minicrond.http_wire.write_sse_heartbeat(client.fd)).is_err() {
+            return false
+        }
+        client.last_write_mono_us = after_mono
+    }
+    client.next_poll_mono_us = after_mono + poll_interval_us
+    true
+}
+
+pub fn Server.run_sse_loop(
+    s: Server,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let wake_fd = std.sync.Shared.with_mutex(s.sse, { mut st => st.wake_fd })
+    loop {
+        if wake_fd >= 0 {
+            let _ = minicrond.posix.Raw.eventfd_drain(wake_fd)
+        }
+        let stopped = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.SeqCst) })
+        if stopped || s.is_closing() {
+            std.sync.Shared.with_mutex(s.sse, { mut st =>
+                for c in st.clients {
+                    if c.fd >= 0 {
+                        let _ = minicrond.posix.Raw.fd_close(c.fd)
+                    }
+                }
+                st.clients.clear()
+            })
+            break
+        }
+
+        let now_mono = minicrond.posix.Raw.now_mono_us()
+        let (due, poll_interval_us) = std.sync.Shared.with_mutex(s.sse, { mut st =>
+            let due_list: Vec<SseClient> = []
+            let keep_list: Vec<SseClient> = []
+            let all = std.mem.take(mut st.clients)
+            for c in all {
+                if now_mono >= c.next_poll_mono_us {
+                    due_list.push(c.clone())
+                } else {
+                    keep_list.push(c.clone())
+                }
+            }
+            st.clients = move keep_list
+            (move due_list, st.poll_interval_us)
+        })
+
+        let survivors: Vec<SseClient> = []
+        for c in due {
+            let stopped_inner = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.SeqCst) })
+            if stopped_inner || s.is_closing() {
+                let _ = minicrond.posix.Raw.fd_close(c.fd)
+                continue
+            }
+            let client = c.clone()
+            let keep = pump_sse_client(s, mut client, minicrond.posix.Raw.now_mono_us(), poll_interval_us)
+            if keep {
+                survivors.push(move client)
+            } else {
+                let _ = minicrond.posix.Raw.fd_close(client.fd)
+            }
+        }
+
+        let next_wait_us: i64 = 10_000_000
+        let post_mono = minicrond.posix.Raw.now_mono_us()
+        std.sync.Shared.with_mutex(s.sse, { mut st =>
+            for c in survivors {
+                st.clients.push(c.clone())
+            }
+            for c in st.clients {
+                let rem = c.next_poll_mono_us - post_mono
+                if rem <= 0 {
+                    next_wait_us = 0
+                } else if rem < next_wait_us {
+                    next_wait_us = rem
+                }
+            }
+        })
+
+        if next_wait_us > 0 {
+            let ms = std.num.clamp((next_wait_us + 999) / 1000, 1i64, 10_000i64)
+            if wake_fd >= 0 {
+                let _ = minicrond.posix.Raw.poll_readable(wake_fd, ms.to_i32())
+            } else {
+                minicrond.posix.Raw.sleep_ms(ms.to_i32())
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chunked Raw Log Download (streaming page-by-page)
+// ---------------------------------------------------------------------------
+
+priv fn serve_raw_log_chunked(
+    s: Server,
+    fd: i32,
+    run_id: str,
+    allow_iframe: bool,
+) needs { std.sys.Fs, minicrond.posix.Raw } {
+    if require_run(s, run_id) is .Some(err_resp) {
+        let _ = try minicrond.http_wire.write_http_response(fd, err_resp, allow_iframe, false)
+        return
+    }
+    let permit = s.read_gate.acquire(minicrond.http_wire.RAW_PAGE_COST, true, minicrond.http_wire.READ_ADMIT_WAIT_MS) catch {
+        minicrond.http_wire.ReadBusyError { .. } => {
+            let _ = try minicrond.http_wire.write_http_response(fd, resp_read_busy(), allow_iframe, false)
+            return
+        }
+    }
+    defer s.read_gate.release_permit(move permit)
+
+    let headers_sent = false
+    let after: u64 = 0u64
+    let disp = "attachment; filename=\"$run_id.log\""
+    let extra: Vec<(str, str)> = [("Content-Disposition", disp)]
+
+    loop {
+        let frames_res = try s.logs.read_page(run_id, after, 5000, LOG_PAGE_MAX_BYTES)
+        match move frames_res {
+            .Err(_) => {
+                if !headers_sent {
+                    let err_resp = minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+                    let _ = try minicrond.http_wire.write_http_response(fd, err_resp, allow_iframe, false)
+                }
+                return
+            },
+            .Ok(frames) => {
+                if !headers_sent {
+                    headers_sent = true
+                    if (try minicrond.http_wire.write_chunked_head(fd, 200u16, "text/plain; charset=utf-8", extra.view_of(), allow_iframe)).is_err() {
+                        return
+                    }
+                }
+                if frames.is_empty() {
+                    let _ = try minicrond.http_wire.write_chunk_end(fd)
+                    return
+                }
+                let page_buf = std.bytes.Bytes.with_capacity(4096u64)
+                for f in frames {
+                    let line = minicrond.logstore.format_raw_line(f)
+                    page_buf.push_bytes(line.view_of())
+                    after = f.sequence
+                }
+                let _ = minicrond.posix.Raw.set_sock_timeouts(fd, SOCK_READ_TIMEOUT_MS, SOCK_WRITE_TIMEOUT_MS)
+                if (try minicrond.http_wire.write_chunk(fd, page_buf.view_of())).is_err() {
+                    return
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Request Router (non-streaming + unit-testable)
+// ---------------------------------------------------------------------------
+
+priv enum AccessDecision {
+    Early(minicrond.http_wire.HttpResponse)
+    Proceed(str)
+}
+
+priv fn check_request_access(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+) -> AccessDecision {
+    if req.raw_target.len() > minicrond.http_wire.MAX_URI_LEN {
+        return AccessDecision.Early(minicrond.http_wire.resp_error_json(414u16, "request_too_large", "URL exceeds 2 KiB"))
+    }
+    let (base_path, token_hash) = std.sync.Shared.with_mutex(s.state, { mut st =>
+        (st.base_path.clone(), st.token_hash.clone())
+    })
+    let stripped = match minicrond.http_wire.strip_base_path(base_path, req.path, req.query) {
+        minicrond.http_wire.BasePathMatch.Ok(p) => p,
+        minicrond.http_wire.BasePathMatch.Redirect(loc) => {
+            return AccessDecision.Early(minicrond.http_wire.HttpResponse {
+                status: 301u16,
+                content_type: "text/html; charset=utf-8",
+                headers: [("Location", loc)],
+                body: [],
+            })
+        },
+        minicrond.http_wire.BasePathMatch.NotFound => {
+            return AccessDecision.Early(resp_plain_not_found())
+        },
+    }
+
+    let is_api = stripped.starts_with("/api/") || stripped == "/openapi.json"
+    if is_api && s.is_closing() {
+        return AccessDecision.Early(minicrond.http_wire.resp_error_json(503u16, "not_ready", "daemon is shutting down"))
+    }
+    if is_api && !req.is_local {
+        let auth = req.header("authorization") ?? ""
+        if !minicrond.http_wire.verify_bearer(auth, token_hash) {
+            let unauth = minicrond.http_wire.resp_error_json(401u16, "unauthorized", "valid bearer token required")
+            return AccessDecision.Early(resp_with_header(move unauth, "WWW-Authenticate", "Bearer"))
+        }
+    }
+    AccessDecision.Proceed(stripped)
+}
+
+priv fn split_path_segments(path: str) -> Vec<str> {
+    if path.is_empty() || path == "/" {
+        return []
+    }
+    let trimmed: view str = if path.starts_with("/") { path[1u64..path.len()] } else { path }
+    trimmed.to_owned().split("/")
+}
+
+priv fn is_run_log_raw_path(segs: [str]) -> bool {
+    segs.len == 6u64 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "runs" && !segs[3].is_empty() && segs[4] == "log" && segs[5] == "raw"
+}
+
+priv fn is_run_log_stream_path(segs: [str]) -> bool {
+    segs.len == 6u64 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "runs" && !segs[3].is_empty() && segs[4] == "log" && segs[5] == "stream"
+}
+
+priv fn is_job_trigger_path(segs: [str]) -> bool {
+    segs.len == 5u64 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "jobs" && !segs[3].is_empty() && segs[4] == "trigger"
+}
+
+pub fn Server.handle_request(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, minicrond.posix.Raw } {
+    match check_request_access(s, req) {
+        AccessDecision.Early(resp) => resp,
+        AccessDecision.Proceed(path) => {
+            let segs = split_path_segments(path)
+            route_checked_request(s, req, path, segs.view_of())
+        },
+    }
+}
+
+priv fn route_checked_request(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+    path: str,
+    segs: [str],
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, minicrond.posix.Raw } {
+    let method = req.method.clone()
+
+    // 2. GET /healthz
+    if path == "/healthz" {
+        if method != "GET" { return resp_method_not_allowed("GET") }
+        return minicrond.http_wire.resp_text(200u16, "ok\n")
+    }
+    // 3. GET /readyz
+    if path == "/readyz" {
+        if method != "GET" { return resp_method_not_allowed("GET") }
+        if !s.is_ready() {
+            return minicrond.http_wire.resp_error_json(503u16, "not_ready", "daemon is not ready")
+        }
+        return minicrond.http_wire.resp_text(200u16, "ready\n")
+    }
+    // 5. GET /openapi.json
+    if path == "/openapi.json" {
+        if method != "GET" { return resp_method_not_allowed("GET") }
+        let body = std.sync.Shared.with_mutex(s.state, { mut st => st.openapi_json.clone() })
+        return minicrond.http_wire.resp_bytes(200u16, "application/json", move body)
+    }
+
+    // 34. GET /assets/{name}
+    if segs.len == 2u64 && segs[0] == "assets" && !segs[1].is_empty() {
+        if method != "GET" { return resp_method_not_allowed("GET") }
+        let name = segs[1].clone()
+        let ae = req.header("accept-encoding") ?? ""
+        let inm = req.header("if-none-match") ?? ""
+        let resp_opt = std.sync.Shared.with_mutex(s.state, { mut st =>
+            st.assets.serve_asset(name, ae, inm)
+        })
+        return match resp_opt {
+            .Some(r) => r,
+            .None => resp_plain_not_found(),
+        }
+    }
+
+    // API v1 routes
+    if segs.len >= 3u64 && segs[0] == "api" && segs[1] == "v1" {
+        let resource = segs[2].clone()
+        if resource == "daemon" {
+            if segs.len == 3u64 {
+                if method != "GET" { return resp_method_not_allowed("GET") }
+                return handle_daemon(s)
+            }
+            if segs.len == 4u64 && segs[3] == "reload" {
+                if method != "POST" { return resp_method_not_allowed("POST") }
+                return handle_daemon_reload(s)
+            }
+        } else if resource == "jobs" {
+            if segs.len == 3u64 {
+                if method == "GET" { return handle_list_jobs(s) }
+                if method == "POST" { return handle_put_job(s, req, "") }
+                return resp_method_not_allowed("GET, POST")
+            }
+            if segs.len == 4u64 && !segs[3].is_empty() {
+                let name = segs[3].clone()
+                if method == "GET" { return handle_get_job(s, name) }
+                if method == "PUT" { return handle_put_job(s, req, name) }
+                if method == "DELETE" { return handle_delete_job(s, name) }
+                return resp_method_not_allowed("GET, PUT, DELETE")
+            }
+            if segs.len == 5u64 && !segs[3].is_empty() {
+                let name = segs[3].clone()
+                let action = segs[4].clone()
+                if action == "trigger" {
+                    if method != "POST" { return resp_method_not_allowed("POST") }
+                    return handle_trigger_job(s, req, name)
+                }
+                if action == "enable" {
+                    if method != "POST" { return resp_method_not_allowed("POST") }
+                    return handle_set_enabled(s, name, true)
+                }
+                if action == "disable" {
+                    if method != "POST" { return resp_method_not_allowed("POST") }
+                    return handle_set_enabled(s, name, false)
+                }
+            }
+        } else if resource == "workers" {
+            if segs.len == 4u64 && segs[3] == "states" {
+                if method != "GET" { return resp_method_not_allowed("GET") }
+                return handle_worker_states(s)
+            }
+            if segs.len == 5u64 && !segs[3].is_empty() {
+                let name = segs[3].clone()
+                let action = segs[4].clone()
+                if action == "start" {
+                    if method != "POST" { return resp_method_not_allowed("POST") }
+                    return handle_worker_start(s, name)
+                }
+                if action == "stop" {
+                    if method != "POST" { return resp_method_not_allowed("POST") }
+                    return handle_worker_stop(s, name)
+                }
+                if action == "restart" {
+                    if method != "POST" { return resp_method_not_allowed("POST") }
+                    return handle_worker_restart(s, name)
+                }
+            }
+        } else if resource == "monitor" {
+            if segs.len == 3u64 {
+                if method != "GET" { return resp_method_not_allowed("GET") }
+                return handle_monitor(s)
+            }
+        } else if resource == "metrics" {
+            if segs.len == 4u64 && segs[3] == "runs" {
+                if method != "GET" { return resp_method_not_allowed("GET") }
+                return handle_run_metrics(s, req)
+            }
+            if segs.len == 4u64 && segs[3] == "alerts" {
+                if method != "GET" { return resp_method_not_allowed("GET") }
+                return handle_alert_metrics(s)
+            }
+        } else if resource == "alert-channels" {
+            if segs.len == 3u64 {
+                if method != "GET" { return resp_method_not_allowed("GET") }
+                return handle_list_alert_channels(s)
+            }
+            if segs.len == 4u64 && !segs[3].is_empty() {
+                let name = segs[3].clone()
+                if method == "PUT" { return handle_put_alert_channel(s, req, name) }
+                if method == "DELETE" { return handle_delete_alert_channel(s, req, name) }
+                return resp_method_not_allowed("PUT, DELETE")
+            }
+            if segs.len == 5u64 && !segs[3].is_empty() && segs[4] == "test" {
+                if method != "POST" { return resp_method_not_allowed("POST") }
+                return handle_test_alert_channel(s, segs[3].clone())
+            }
+        } else if resource == "runs" {
+            if segs.len == 3u64 {
+                if method != "GET" { return resp_method_not_allowed("GET") }
+                return handle_list_runs(s, req)
+            }
+            if segs.len == 4u64 && !segs[3].is_empty() {
+                if method != "GET" { return resp_method_not_allowed("GET") }
+                return handle_get_run(s, segs[3].clone())
+            }
+            if segs.len == 5u64 && !segs[3].is_empty() {
+                let id = segs[3].clone()
+                let sub = segs[4].clone()
+                if sub == "alerts" {
+                    if method != "GET" { return resp_method_not_allowed("GET") }
+                    return handle_run_alerts(s, id)
+                }
+                if sub == "stop" {
+                    if method != "POST" { return resp_method_not_allowed("POST") }
+                    return handle_stop_run(s, id)
+                }
+                if sub == "log" {
+                    if method != "GET" { return resp_method_not_allowed("GET") }
+                    return handle_run_log(s, req, id)
+                }
+            }
+            if segs.len == 6u64 && !segs[3].is_empty() && segs[4] == "log" {
+                let id = segs[3].clone()
+                if segs[5] == "raw" {
+                    if method != "GET" { return resp_method_not_allowed("GET") }
+                    return handle_run_log_raw_buffered(s, id)
+                }
+                if segs[5] == "stream" {
+                    if method != "GET" { return resp_method_not_allowed("GET") }
+                    return handle_run_log_stream_snapshot(s, req, id)
+                }
+            }
+        } else if resource == "token" {
+            if segs.len == 4u64 && segs[3] == "rotate" {
+                if method != "POST" { return resp_method_not_allowed("POST") }
+                return handle_token_rotate(s, req)
+            }
+        } else if resource == "export" {
+            if segs.len == 3u64 {
+                if method != "GET" { return resp_method_not_allowed("GET") }
+                return handle_export(s, req)
+            }
+        } else if resource == "import" {
+            if segs.len == 4u64 && segs[3] == "preview" {
+                if method != "POST" { return resp_method_not_allowed("POST") }
+                return handle_import_preview(s, req)
+            }
+            if segs.len == 4u64 && segs[3] == "apply" {
+                if method != "POST" { return resp_method_not_allowed("POST") }
+                return handle_import_apply(s, req)
+            }
+        }
+    }
+
+    // 35. Unknown /api/* returns JSON 404; other GET paths return SPA shell.
+    if path.starts_with("/api/") {
+        return minicrond.http_wire.resp_error_json(404u16, "not_found", "unknown API endpoint")
+    }
+    if method == "GET" {
+        return std.sync.Shared.with_mutex(s.state, { mut st =>
+            st.assets.serve_ui_response(st.base_path)
+        })
+    }
+    resp_method_not_allowed("GET")
+}
+
+// ---------------------------------------------------------------------------
+// Post-commit Reconcile & Shared Helpers
+// ---------------------------------------------------------------------------
+
+priv fn reconcile_committed(s: Server) needs { std.sys.Fs, std.sys.Random, minicrond.posix.Raw } fails { minicrond.store.StoreError } {
+    acquire_sem(s.reconcile_gate)
+    defer release_sem(s.reconcile_gate)
+
+    let attempt: i64 = 0
+    loop {
+        if attempt > 0 {
+            if s.is_closing() {
+                fail minicrond.store.store_err(minicrond.store.StoreErrorKind.Db, "reconcile aborted during shutdown")
+            }
+            let shift = attempt - 1
+            let wait_ms = RECONCILE_BACKOFF_MS << shift
+            minicrond.posix.Raw.sleep_ms(wait_ms.to_i32())
+        }
+        let defs_res = try s.store.definitions()
+        match defs_res {
+            .Ok(defs) => {
+                s.sched.reload(defs.view_of())
+                s.super.reconcile(defs.view_of())
+                return
+            },
+            .Err(e) => {
+                attempt = attempt + 1
+                if attempt >= RECONCILE_ATTEMPTS {
+                    fail e
+                }
+            },
+        }
+    }
+}
+
+priv fn validate_alerts_refs(
+    s: Server,
+    defs: [minicrond.model.Definition],
+) needs { std.sys.Fs } fails { ApiError } {
+    let channels = s.store.alert_channels() catch {
+        e => fail ApiError { message: e.message }
+    }
+    let available: Set<str> = Set.new()
+    for ch in channels {
+        let _ = available.insert(ch.name.clone())
+    }
+    for d in defs {
+        let seen: Set<str> = Set.new()
+        for name in d.alerts {
+            if !available.contains(name) {
+                fail ApiError { message: "${d.name}.alerts: unknown channel \"$name\"" }
+            }
+            if seen.contains(name) {
+                fail ApiError { message: "${d.name}.alerts: duplicate channel \"$name\"" }
+            }
+            let _ = seen.insert(name.clone())
+        }
+    }
+}
+
+priv fn require_run(
+    s: Server,
+    id: str,
+) -> Option<minicrond.http_wire.HttpResponse> needs { std.sys.Fs } {
+    if !minicrond.model.is_canonical_uuid(id) {
+        return .Some(minicrond.http_wire.resp_error_json(400u16, "invalid_run_id", "run ID must be a canonical UUID"))
+    }
+    match try s.store.read_run_by_id(id) {
+        .Ok(_) => .None,
+        .Err(se) => {
+            if se.kind == minicrond.store.StoreErrorKind.NotFound {
+                .Some(minicrond.http_wire.resp_error_json(404u16, "not_found", "run not found"))
+            } else {
+                .Some(minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error"))
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Route 6 & 7: Daemon Metadata & Reload
+// ---------------------------------------------------------------------------
+
+priv fn push_pool_stats_json(mut out: std.bytes.Bytes, writer_ops: u64, reader_ops: u64) {
+    out.push_str("{\"writer\":{\"open\":1,\"in_use\":0,\"wait_count\":0,\"wait_ms\":0,\"ops\":")
+    out.push_u64(writer_ops)
+    out.push_str("},\"reader\":{\"open\":1,\"in_use\":0,\"wait_count\":0,\"wait_ms\":0,\"ops\":")
+    out.push_u64(reader_ops)
+    out.push_str("}}")
+}
+
+priv fn push_bool_json(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn handle_daemon(s: Server) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, minicrond.posix.Raw } {
+    let (version, tcp_enabled, token_hash, timezone, started_mono) = std.sync.Shared.with_mutex(s.state, { mut st =>
+        (
+            st.cfg.version.clone(),
+            st.cfg.tcp_enabled,
+            st.token_hash.clone(),
+            st.cfg.timezone.clone(),
+            st.started_mono_us,
+        )
+    })
+    let now_mono = minicrond.posix.Raw.now_mono_us()
+    let uptime_s = if now_mono > started_mono { (now_mono - started_mono) / 1_000_000 } else { 0 }
+    let is_root = minicrond.posix.Raw.geteuid() == 0u32
+
+    let pool = s.store.pool_stats()
+    let logdb_opt = s.logs.logdb_stats()
+    let arch_stats = s.logs.archive_stats()
+    let stor_stats = s.logs.storage_stats()
+    let queue_diag = s.exec.queue_diagnostics()
+    let retry_diag = s.exec.retry_diagnostics()
+    let fin_diag = s.exec.finalizer_diagnostics()
+    let hist_diag = s.exec.run_history_diagnostics()
+    let exhaustions_res = try s.store.worker_exhaustions()
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"version\":")
+    minicrond.model.push_json_str_go(mut out, version)
+    out.push_str(",\"schema_version\":")
+    out.push_i64(minicrond.store.SCHEMA_VERSION)
+    out.push_str(",\"uptime_s\":")
+    out.push_i64(uptime_s)
+    out.push_str(",\"capabilities\":[\"local\",\"file-logs\",\"sqlite-log-archive\"")
+    if is_root {
+        out.push_str(",\"run-as\"")
+    }
+    out.push_str("],\"tcp_enabled\":")
+    push_bool_json(mut out, tcp_enabled)
+    if tcp_enabled {
+        out.push_str(",\"token_fingerprint\":")
+        minicrond.model.push_json_str_go(mut out, minicrond.http_wire.token_fingerprint(token_hash))
+    }
+    if !timezone.is_empty() {
+        out.push_str(",\"timezone\":")
+        minicrond.model.push_json_str_go(mut out, timezone)
+    }
+
+    match exhaustions_res {
+        .Ok(ex_map) => {
+            out.push_str(",\"worker_exhaustions\":{")
+            let keys: Vec<str> = []
+            for k in ex_map.keys_view() {
+                keys.push(k.clone())
+            }
+            keys.sort()
+            for i in 0u64..keys.len() {
+                if i > 0u64 { out.push_byte(',') }
+                minicrond.model.push_json_str_go(mut out, keys[i])
+                out.push_byte(':')
+                if ex_map.get_view(keys[i]) is .Some(w) {
+                    out.push_str(minicrond.model.encode_worker_exhaustion_json(w.to_owned()))
+                } else {
+                    out.push_str("{}")
+                }
+            }
+            out.push_byte('}')
+        },
+        .Err(se) => {
+            out.push_str(",\"worker_exhaustions_error\":")
+            minicrond.model.push_json_str_go(mut out, se.message)
+        },
+    }
+
+    // diagnostics
+    out.push_str(",\"diagnostics\":{\"databases\":{\"metadata\":")
+    push_pool_stats_json(mut out, pool.writer_ops, pool.reader_ops)
+    if logdb_opt is .Some(ls) {
+        out.push_str(",\"logs\":{\"writer\":{\"open\":1,\"in_use\":0,\"wait_count\":0,\"wait_ms\":0},\"reader\":{\"open\":1,\"in_use\":0,\"wait_count\":0,\"wait_ms\":0},\"runs\":")
+        out.push_i64(ls.runs)
+        out.push_str(",\"chunks\":")
+        out.push_i64(ls.chunks)
+        out.push_str(",\"bytes\":")
+        out.push_i64(ls.blob_bytes + ls.file_bytes)
+        out.push_byte('}')
+    }
+    out.push_str("},\"log_archive_backlog\":")
+    out.push_i64(arch_stats.sealed_runs)
+
+    out.push_str(",\"log_archive\":{\"queued\":")
+    out.push_i64(arch_stats.queued)
+    out.push_str(",\"overflow\":")
+    push_bool_json(mut out, arch_stats.overflow)
+    out.push_str(",\"overflow_total\":")
+    out.push_i64(arch_stats.overflow_total)
+    out.push_str(",\"sealed_runs\":")
+    out.push_i64(arch_stats.sealed_runs)
+    out.push_str(",\"sealed_bytes\":")
+    out.push_i64(arch_stats.sealed_bytes)
+    out.push_str(",\"archived_from_image\":")
+    out.push_i64(arch_stats.archived_from_image)
+    out.push_str(",\"truncated\":")
+    push_bool_json(mut out, arch_stats.truncated)
+    out.push_byte('}')
+
+    // log_storage
+    let u = stor_stats.disk.usage
+    out.push_str(",\"log_storage\":{\"disk\":{\"hot_bytes\":")
+    out.push_i64(u.hot_bytes)
+    out.push_str(",\"hot_runs\":")
+    out.push_i64(u.hot_runs)
+    out.push_str(",\"sealed_bytes\":")
+    out.push_i64(u.sealed_bytes)
+    out.push_str(",\"sealed_runs\":")
+    out.push_i64(u.sealed_runs)
+    out.push_str(",\"archive_bytes\":")
+    out.push_i64(u.archive_bytes)
+    out.push_str(",\"archive_wal_bytes\":")
+    out.push_i64(u.archive_wal_bytes)
+    out.push_str(",\"quarantine_bytes\":")
+    out.push_i64(u.quarantine_bytes)
+    out.push_str(",\"quarantine_entries\":")
+    out.push_i64(u.quarantine_entries)
+    out.push_str(",\"log_bytes\":")
+    out.push_i64(u.log_bytes())
+    out.push_str(",\"free_bytes\":")
+    out.push_u64(stor_stats.disk.free_bytes)
+    out.push_str(",\"total_bytes\":")
+    out.push_u64(stor_stats.disk.total_bytes)
+    out.push_str(",\"min_free_bytes\":")
+    out.push_i64(stor_stats.disk.min_free_bytes)
+    out.push_str(",\"budget_bytes\":")
+    out.push_i64(stor_stats.disk.budget_bytes)
+    out.push_str(",\"pressure\":")
+    push_bool_json(mut out, stor_stats.disk.pressure)
+    out.push_str(",\"insufficient\":")
+    push_bool_json(mut out, stor_stats.disk.insufficient)
+    out.push_str(",\"pruned_runs\":")
+    out.push_i64(stor_stats.disk.pruned_runs)
+    out.push_str(",\"pruned_chunks\":")
+    out.push_i64(stor_stats.disk.pruned_chunks)
+    out.push_str(",\"pruned_bytes\":")
+    out.push_i64(stor_stats.disk.pruned_bytes)
+    out.push_str(",\"sealed_runs_deleted\":")
+    out.push_i64(stor_stats.disk.sealed_runs_deleted)
+    out.push_str(",\"sealed_bytes_deleted\":")
+    out.push_i64(stor_stats.disk.sealed_bytes_deleted)
+    out.push_str("},\"capture\":{\"active_writers\":")
+    out.push_i64(stor_stats.active_writers)
+    out.push_str(",\"degraded_writers\":")
+    out.push_i64(stor_stats.degraded_writers)
+    out.push_str(",\"failures_total\":")
+    out.push_i64(stor_stats.capture_failures)
+    out.push_str(",\"dropped_frames\":")
+    out.push_i64(stor_stats.dropped_frames)
+    out.push_str(",\"dropped_bytes\":")
+    out.push_i64(stor_stats.dropped_bytes)
+    out.push_str(",\"sync_failures\":")
+    out.push_i64(stor_stats.sync_failures)
+    out.push_str(",\"fsync_count\":")
+    out.push_i64(stor_stats.fsync_count)
+    out.push_str("},\"maintenance\":{},\"writer_lock_waits\":{\"count\":0,\"total_ms\":0}}")
+
+    // terminal_persistence
+    out.push_str(",\"terminal_persistence\":{\"persisted\":0,\"last_ms\":0,\"max_ms\":0,\"pending\":")
+    out.push_i64(fin_diag.pending)
+    out.push_str(",\"pending_oldest_age_ms\":0}")
+
+    // execution_queue
+    out.push_str(",\"execution_queue\":{\"enabled\":")
+    push_bool_json(mut out, queue_diag.enabled)
+    out.push_str(",\"depth\":")
+    out.push_i64(queue_diag.depth)
+    out.push_str(",\"bytes\":")
+    out.push_i64(queue_diag.bytes)
+    out.push_str(",\"oldest_age_s\":")
+    out.push_i64(queue_diag.oldest_age_s)
+    out.push_str(",\"full_rejects\":")
+    out.push_i64(queue_diag.full_rejects)
+    out.push_str(",\"unavailable\":")
+    out.push_i64(queue_diag.unavailable)
+    out.push_str(",\"expired\":")
+    out.push_i64(queue_diag.expired)
+    out.push_byte('}')
+
+    // pending_retries
+    out.push_str(",\"pending_retries\":{\"count\":")
+    out.push_i64(retry_diag.pending)
+    out.push_str(",\"max\":500,\"dropped\":")
+    out.push_i64(retry_diag.dropped)
+    out.push_byte('}')
+
+    // finalizers
+    out.push_str(",\"finalizers\":{\"background\":")
+    out.push_i64(fin_diag.pending)
+    out.push_str(",\"inline\":0,\"max\":1024,\"dropped\":")
+    out.push_i64(fin_diag.dropped)
+    out.push_byte('}')
+
+    // run_history
+    out.push_str(",\"run_history\":{\"storage_degraded\":")
+    push_bool_json(mut out, hist_diag.storage_degraded || s.store.is_read_only())
+    out.push_str(",\"read_only\":")
+    push_bool_json(mut out, hist_diag.read_only)
+    out.push_str(",\"deferred\":")
+    out.push_i64(hist_diag.deferred)
+    out.push_str(",\"dropped\":")
+    out.push_i64(hist_diag.dropped)
+    out.push_str(",\"pending\":")
+    out.push_i64(hist_diag.pending)
+    out.push_str("}}}")
+
+    minicrond.http_wire.resp_json(200u16, out.to_str() ?? "{}")
+}
+
+priv fn handle_daemon_reload(s: Server) -> minicrond.http_wire.HttpResponse needs { minicrond.posix.Raw } {
+    let wait_flag = std.sync.Shared.with_mutex(s.reload_state, { mut st =>
+        if !st.in_flight {
+            st.in_flight = true
+            st.taken = false
+            st.req = ReloadRequest { requested: true, done: false, error_msg: "" }
+            let old = std.mem.replace(mut st.wait_flag, std.sync.Shared.new(std.sync.WaitFlag.new()))
+            release_wait_flag(move old)
+        }
+        st.wait_flag.share()
+    })
+    defer release_wait_flag(move wait_flag)
+
+    let deadline_mono = minicrond.posix.Raw.now_mono_us() + RELOAD_TIMEOUT_MS * 1000
+    loop {
+        if s.is_closing() {
+            return minicrond.http_wire.resp_error_json(503u16, "not_ready", "daemon is shutting down")
+        }
+        let now_mono = minicrond.posix.Raw.now_mono_us()
+        if now_mono >= deadline_mono {
+            std.sync.Shared.with_mutex(s.reload_state, { mut st =>
+                if !st.req.done {
+                    st.in_flight = false
+                    st.taken = false
+                    st.req.requested = false
+                }
+            })
+            return minicrond.http_wire.resp_error_json(500u16, "internal_error", "reload timed out")
+        }
+        let rem_us = deadline_mono - now_mono
+        let wait_ns = std.num.min(rem_us.to_u64() * 1000u64, 250_000_000u64)
+        let signaled = wait_flag.with { f => f.wait_timeout(wait_ns) }
+        if signaled {
+            let (done, err_msg) = std.sync.Shared.with_mutex(s.reload_state, { mut st =>
+                (st.req.done, st.req.error_msg.clone())
+            })
+            if done {
+                if !err_msg.is_empty() {
+                    return minicrond.http_wire.resp_error_json(422u16, "validation_failed", err_msg)
+                }
+                return minicrond.http_wire.resp_json(200u16, "{\"reloaded\":true}")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Routes 8–13: Jobs CRUD, Trigger, Enable/Disable
+// ---------------------------------------------------------------------------
+
+priv fn handle_list_jobs(s: Server) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs } {
+    let defs = s.store.read_definitions() catch {
+        _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let sched_next = s.sched.next_fire_map()
+    let db_next = (try s.store.schedule_next_batch()).ok() ?? Map.new()
+
+    let worker_names: Vec<str> = []
+    for d in defs {
+        if d.kind == minicrond.model.KIND_WORKER {
+            worker_names.push(d.name.clone())
+        }
+    }
+    let states = s.super.read_states(worker_names.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(256u64 + defs.len() * 256u64)
+    out.push_str("{\"items\":[")
+    for i in 0u64..defs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let d = defs[i].clone()
+        if d.kind == minicrond.model.KIND_JOB && d.is_enabled() && !d.schedule.is_empty() {
+            match sched_next.get_view(d.name) {
+                .Some(nf) => d.next_fire_at = .Some(nf),
+                .None => {
+                    if db_next.get_view(d.id) is .Some(nf) {
+                        d.next_fire_at = .Some(nf)
+                    }
+                },
+            }
+        }
+        let enc = minicrond.model.encode_definition_json(d)
+        if d.kind == minicrond.model.KIND_WORKER {
+            if states.get_view(d.name) is .Some(ws) {
+                if enc.ends_with("}") {
+                    let prefix: view str = enc[0u64..(enc.len() - 1u64)]
+                    out.push_str(prefix.to_owned())
+                    out.push_str(",\"worker_state\":")
+                    out.push_str(minicrond.supervisor.encode_worker_state_json(ws.to_owned()))
+                    out.push_byte('}')
+                } else {
+                    out.push_str(enc)
+                }
+            } else {
+                out.push_str(enc)
+            }
+        } else {
+            out.push_str(enc)
+        }
+    }
+    out.push_str("]}")
+    minicrond.http_wire.resp_json(200u16, out.to_str() ?? "{\"items\":[]}")
+}
+
+priv fn handle_get_job(s: Server, name: str) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs } {
+    let (d, hash) = s.store.read_definition(name) catch {
+        se => {
+            if se.kind == minicrond.store.StoreErrorKind.NotFound {
+                return minicrond.http_wire.resp_error_json(404u16, "not_found", "definition not found")
+            }
+            return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+        }
+    }
+    let defaults = std.sync.Shared.with_mutex(s.state, { mut st => st.cfg.job_defaults.clone() })
+    let editable = minicrond.config.editable_input_json(d, defaults)
+    let active_runs = s.exec.active_count(d.name)
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"definition\":")
+    out.push_str(editable)
+    out.push_str(",\"hash\":")
+    minicrond.model.push_json_str_go(mut out, hash)
+    out.push_str(",\"active_runs\":")
+    out.push_i64(active_runs)
+
+    if d.kind == minicrond.model.KIND_JOB && d.is_enabled() && !d.schedule.is_empty() {
+        let sched_next = s.sched.next_fire_map()
+        let next_us: Option<i64> = match sched_next.get_view(d.name) {
+            .Some(nf) => .Some(nf),
+            .None => {
+                match try s.store.schedule_state(d.id) {
+                    .Ok(ss) => ss.next_fire_us,
+                    .Err(_) => .None,
+                }
+            },
+        }
+        if next_us is .Some(nf) {
+            out.push_str(",\"next_fire_at\":")
+            minicrond.model.push_json_str_go(mut out, minicrond.model.format_rfc3339_us(nf))
+        }
+    }
+    if d.kind == minicrond.model.KIND_WORKER {
+        let states = s.super.read_states([d.name.clone()])
+        let ws = match states.get_view(d.name) {
+            .Some(v) => v.to_owned(),
+            .None => minicrond.supervisor.WorkerState {},
+        }
+        out.push_str(",\"worker_state\":")
+        out.push_str(minicrond.supervisor.encode_worker_state_json(ws))
+    }
+    out.push_byte('}')
+
+    let resp = minicrond.http_wire.resp_json(200u16, out.to_str() ?? "{}")
+    resp_with_header(move resp, "ETag", "${d.revision}")
+}
+
+priv fn handle_put_job(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+    path_name: str,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, minicrond.posix.Raw } {
+    let raw_body = std.text.from_utf8_slice(req.body.view_of()) catch {
+        std.Malformed { .. } => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", "invalid UTF-8 JSON body")
+    }
+    let (def, has_timeout, has_retries) = minicrond.model.decode_definition_json_strict(raw_body) catch {
+        e => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", "invalid JSON: expected ${e.expected}")
+    }
+    if !path_name.is_empty() {
+        def.name = path_name.clone()
+    }
+    if def.kind.is_empty() {
+        def.kind = minicrond.model.KIND_JOB
+    }
+    def.source = ""
+
+    let defaults = std.sync.Shared.with_mutex(s.state, { mut st => st.cfg.job_defaults.clone() })
+    let ex = minicrond.config.ExplicitFlags { timeout: has_timeout, retries: has_retries }
+    minicrond.config.validate_definition_input(mut def, defaults, ex) catch {
+        e => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", e.message)
+    }
+    validate_alerts_refs(s, [def.clone()]) catch {
+        e => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", e.message)
+    }
+
+    let if_none_match = req.header("if-none-match") ?? ""
+    let if_match = req.header("if-match") ?? ""
+    let create_only = !if_none_match.is_empty()
+    if create_only && if_none_match != "*" {
+        return minicrond.http_wire.resp_error_json(400u16, "invalid_precondition", "If-None-Match must be *")
+    }
+    if create_only && !if_match.is_empty() {
+        return minicrond.http_wire.resp_error_json(400u16, "invalid_precondition", "If-Match and If-None-Match cannot be combined")
+    }
+    let expected_rev: i64 = 0
+    if !if_match.is_empty() {
+        let Some(rev) = parse_positive_etag_rev(if_match) else {
+            return minicrond.http_wire.resp_error_json(400u16, "invalid_precondition", "If-Match must be a positive revision")
+        }
+        expected_rev = rev
+    }
+
+    let saved = s.store.put_definition(def, expected_rev, create_only, "api") catch {
+        se => {
+            match se.kind {
+                minicrond.store.StoreErrorKind.ReadOnly => return minicrond.http_wire.resp_error_json(403u16, "read_only", se.message),
+                minicrond.store.StoreErrorKind.UnknownAlertChannel => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", se.message),
+                minicrond.store.StoreErrorKind.RevisionConflict => return minicrond.http_wire.resp_error_json(412u16, "revision_conflict", se.message),
+                _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error"),
+            }
+        }
+    }
+    if (try reconcile_committed(s)).is_err() {
+        return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    minicrond.http_wire.resp_json(200u16, minicrond.model.encode_definition_json(saved))
+}
+
+priv fn handle_delete_job(
+    s: Server,
+    name: str,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, minicrond.posix.Raw } {
+    s.store.delete_definition(name, "api") catch {
+        se => {
+            match se.kind {
+                minicrond.store.StoreErrorKind.ReadOnly => return minicrond.http_wire.resp_error_json(403u16, "read_only", se.message),
+                minicrond.store.StoreErrorKind.NotFound => return minicrond.http_wire.resp_error_json(404u16, "not_found", "definition not found"),
+                _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error"),
+            }
+        }
+    }
+    if (try reconcile_committed(s)).is_err() {
+        return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    minicrond.http_wire.resp_json(200u16, "{\"deleted\":true}")
+}
+
+priv fn handle_set_enabled(
+    s: Server,
+    name: str,
+    enabled: bool,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, minicrond.posix.Raw } {
+    s.store.set_enabled(name, enabled) catch {
+        se => {
+            match se.kind {
+                minicrond.store.StoreErrorKind.ReadOnly => return minicrond.http_wire.resp_error_json(403u16, "read_only", se.message),
+                minicrond.store.StoreErrorKind.NotFound => return minicrond.http_wire.resp_error_json(404u16, "not_found", "definition not found"),
+                _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error"),
+            }
+        }
+    }
+    if (try reconcile_committed(s)).is_err() {
+        return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let body = if enabled { "{\"enabled\":true}" } else { "{\"enabled\":false}" }
+    minicrond.http_wire.resp_json(200u16, body)
+}
+
+priv enum BeginTriggerOutcome {
+    Started { run: minicrond.model.Run, replayed: bool }
+    ErrResp(minicrond.http_wire.HttpResponse)
+}
+
+priv fn begin_trigger(
+    s: Server,
+    name: str,
+    key: str,
+    req_hash: str,
+) -> BeginTriggerOutcome needs { std.sys.Fs, std.sys.Random, minicrond.posix.Raw } {
+    acquire_sem(s.idem_gate)
+    defer release_sem(s.idem_gate)
+
+    if !key.is_empty() {
+        let now_us = minicrond.posix.Raw.now_unix_us()
+        match try s.store.idempotent_run("admin", "trigger", key, req_hash, now_us) {
+            .Ok(existing_id) => {
+                match try s.store.run_by_id(existing_id) {
+                    .Ok(existing) => return BeginTriggerOutcome.Started { run: existing, replayed: true },
+                    .Err(_) => return BeginTriggerOutcome.ErrResp(minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")),
+                }
+            },
+            .Err(se) => {
+                if se.kind == minicrond.store.StoreErrorKind.IdempotencyConflict || se.kind == minicrond.store.StoreErrorKind.IdempotencyKeyExists {
+                    return BeginTriggerOutcome.ErrResp(minicrond.http_wire.resp_error_json(409u16, "idempotency_conflict", se.message))
+                }
+                if se.kind != minicrond.store.StoreErrorKind.NotFound {
+                    return BeginTriggerOutcome.ErrResp(minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error"))
+                }
+            },
+        }
+    }
+
+    let (d, hash) = s.store.definition(name) catch {
+        se => {
+            if se.kind == minicrond.store.StoreErrorKind.NotFound {
+                return BeginTriggerOutcome.ErrResp(minicrond.http_wire.resp_error_json(404u16, "not_found", "definition not found"))
+            }
+            return BeginTriggerOutcome.ErrResp(minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error"))
+        }
+    }
+    if d.source == "config" {
+        return BeginTriggerOutcome.ErrResp(minicrond.http_wire.resp_error_json(403u16, "read_only", "config-owned definition is view only"))
+    }
+    if d.kind == minicrond.model.KIND_WORKER {
+        return BeginTriggerOutcome.ErrResp(minicrond.http_wire.resp_error_json(409u16, "trigger_rejected", "workers must be controlled through worker lifecycle endpoints"))
+    }
+
+    let idem_opt: Option<minicrond.store.Idempotency> = if !key.is_empty() {
+        .Some(minicrond.store.Idempotency {
+            principal: "admin",
+            operation: "trigger",
+            key: key.clone(),
+            request_hash: req_hash.clone(),
+        })
+    } else {
+        .None
+    }
+
+    match try s.exec.trigger(d, hash, minicrond.model.TRIGGER_MANUAL, .None, idem_opt) {
+        .Ok((run, replayed)) => BeginTriggerOutcome.Started { run, replayed },
+        .Err(ee) => {
+            match ee.kind {
+                minicrond.executor.ExecErrorKind.IdempotencyConflict => {
+                    BeginTriggerOutcome.ErrResp(minicrond.http_wire.resp_error_json(409u16, "idempotency_conflict", ee.message))
+                },
+                minicrond.executor.ExecErrorKind.Disabled => {
+                    BeginTriggerOutcome.ErrResp(minicrond.http_wire.resp_error_json(409u16, "trigger_rejected", ee.message))
+                },
+                minicrond.executor.ExecErrorKind.Shutdown => {
+                    BeginTriggerOutcome.ErrResp(minicrond.http_wire.resp_error_json(503u16, "not_ready", "daemon is shutting down"))
+                },
+                minicrond.executor.ExecErrorKind.QueueFull => {
+                    let r = minicrond.http_wire.resp_error_json(429u16, "queue_full", ee.message)
+                    BeginTriggerOutcome.ErrResp(resp_with_header(move r, "Retry-After", "30"))
+                },
+                minicrond.executor.ExecErrorKind.QueueUnavailable => {
+                    let r = minicrond.http_wire.resp_error_json(503u16, "queue_unavailable", "execution queue storage is unavailable")
+                    BeginTriggerOutcome.ErrResp(resp_with_header(move r, "Retry-After", "5"))
+                },
+                _ => BeginTriggerOutcome.ErrResp(minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")),
+            }
+        },
+    }
+}
+
+priv fn wait_for_run(
+    s: Server,
+    initial: minicrond.model.Run,
+    timeout_s: i64,
+) -> minicrond.model.Run needs { std.sys.Fs, minicrond.posix.Raw } {
+    let run = initial.clone()
+    let deadline_mono = minicrond.posix.Raw.now_mono_us() + timeout_s * 1_000_000
+    loop {
+        if s.is_closing() || minicrond.model.is_terminal(run.status) {
+            return run
+        }
+        let now_mono = minicrond.posix.Raw.now_mono_us()
+        if now_mono >= deadline_mono {
+            return run
+        }
+        let rem_ms = std.num.max((deadline_mono - now_mono + 999) / 1000, 1i64)
+        let slice_ms = std.num.min(rem_ms, 250i64)
+        let before_wait = minicrond.posix.Raw.now_mono_us()
+        if s.exec.wait_run(run.id, slice_ms) is .Some(done_run) {
+            run = done_run
+            if minicrond.model.is_terminal(run.status) {
+                return run
+            }
+        }
+        match try s.store.read_run_by_id(run.id) {
+            .Ok(cur) => {
+                run = cur
+                if minicrond.model.is_terminal(run.status) {
+                    return run
+                }
+            },
+            .Err(_) => return run,
+        }
+        if run.status != "queued" && run.status != "pending" && run.status != "running" {
+            return run
+        }
+        // Avoid busy-spinning while queued/pending with no active waiter yet.
+        let elapsed_us = minicrond.posix.Raw.now_mono_us() - before_wait
+        if elapsed_us < 50_000 {
+            let sleep_ms = std.num.min(rem_ms, 100i64)
+            minicrond.posix.Raw.sleep_ms(sleep_ms.to_i32())
+        }
+    }
+}
+
+priv fn handle_trigger_job(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+    name: str,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, std.sys.Random, minicrond.posix.Raw } {
+    let key = req.header("idempotency-key") ?? ""
+    let req_hash = minicrond.model.sha256_str_hex(name)
+    match begin_trigger(s, name, key, req_hash) {
+        BeginTriggerOutcome.ErrResp(r) => r,
+        BeginTriggerOutcome.Started { run, replayed } => {
+            if replayed {
+                return minicrond.http_wire.resp_json(200u16, minicrond.model.encode_run_json(run))
+            }
+            if req.query_param("wait") == .Some("true") {
+                let timeout_s = parse_timeout_seconds(req.query_param("timeout") ?? "")
+                let final_run = wait_for_run(s, run, timeout_s)
+                if minicrond.model.is_terminal(final_run.status) {
+                    return minicrond.http_wire.resp_json(200u16, minicrond.model.encode_run_json(final_run))
+                }
+                return minicrond.http_wire.resp_json(202u16, minicrond.model.encode_run_json(final_run))
+            }
+            minicrond.http_wire.resp_json(202u16, minicrond.model.encode_run_json(run))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Routes 14–15: Workers Lifecycle & States
+// ---------------------------------------------------------------------------
+
+priv fn handle_worker_states(s: Server) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs } {
+    let defs = s.store.read_definitions() catch {
+        _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let names: Vec<str> = []
+    for d in defs {
+        if d.kind == minicrond.model.KIND_WORKER {
+            names.push(d.name.clone())
+        }
+    }
+    names.sort()
+    let states = s.super.read_states(names.view_of())
+    let out = std.bytes.Bytes.with_capacity(64u64 + names.len() * 128u64)
+    out.push_str("{\"items\":{")
+    for i in 0u64..names.len() {
+        if i > 0u64 { out.push_byte(',') }
+        minicrond.model.push_json_str_go(mut out, names[i])
+        out.push_byte(':')
+        let ws = match states.get_view(names[i]) {
+            .Some(v) => v.to_owned(),
+            .None => minicrond.supervisor.WorkerState {},
+        }
+        out.push_str(minicrond.supervisor.encode_worker_state_json(ws))
+    }
+    out.push_str("}}")
+    minicrond.http_wire.resp_json(200u16, out.to_str() ?? "{\"items\":{}}")
+}
+
+priv fn lookup_worker_def(
+    s: Server,
+    name: str,
+) -> Option<minicrond.model.Definition> needs { std.sys.Fs } fails { minicrond.store.StoreError } {
+    match try s.store.definition(name) {
+        .Ok((d, _)) => {
+            if d.kind == minicrond.model.KIND_WORKER {
+                .Some(d)
+            } else {
+                .None
+            }
+        },
+        .Err(se) => {
+            if se.kind == minicrond.store.StoreErrorKind.NotFound {
+                .None
+            } else {
+                fail se
+            }
+        },
+    }
+}
+
+priv fn handle_worker_start(s: Server, name: str) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, minicrond.posix.Raw } {
+    let def_opt = lookup_worker_def(s, name) catch {
+        _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let .Some(d) = def_opt else {
+        return minicrond.http_wire.resp_error_json(404u16, "not_found", "worker not found")
+    }
+    if (try s.super.start_worker(d)).is_err() {
+        return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    minicrond.http_wire.resp_json(202u16, "{\"starting\":true}")
+}
+
+priv fn handle_worker_stop(s: Server, name: str) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, minicrond.posix.Raw } {
+    let def_opt = lookup_worker_def(s, name) catch {
+        _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    if def_opt.is_none() {
+        return minicrond.http_wire.resp_error_json(404u16, "not_found", "worker not found")
+    }
+    s.super.stop_worker(name)
+    minicrond.http_wire.resp_json(202u16, "{\"held\":true}")
+}
+
+priv fn handle_worker_restart(s: Server, name: str) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, minicrond.posix.Raw } {
+    let def_opt = lookup_worker_def(s, name) catch {
+        _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let .Some(d) = def_opt else {
+        return minicrond.http_wire.resp_error_json(404u16, "not_found", "worker not found")
+    }
+    if (try s.super.restart_worker(d)).is_err() {
+        return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    minicrond.http_wire.resp_json(202u16, "{\"restarting\":true}")
+}
+
+// ---------------------------------------------------------------------------
+// Route 16: Live Resource Monitoring (GET /api/v1/monitor)
+// ---------------------------------------------------------------------------
+
+priv struct MonitoredItem {
+    target: minicrond.executor.ActiveTarget
+    stats: Option<minicrond.procstats.Sample>
+}
+
+priv enum MonitorAcquire {
+    Cached(str)
+    Collect
+    Busy
+}
+
+priv fn compare_str(a: str, b: str) -> Ordering {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0u64..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return Ordering.Less }
+        if ab > bb { return Ordering.Greater }
+    }
+    if a.len() < b.len() {
+        Ordering.Less
+    } else if a.len() > b.len() {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn handle_monitor(s: Server) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, minicrond.posix.Raw } {
+    let permit = s.read_gate.acquire(MONITOR_COST_BYTES, false, 0) catch {
+        minicrond.http_wire.ReadBusyError { .. } => return resp_read_busy()
+    }
+
+    let now_mono = minicrond.posix.Raw.now_mono_us()
+    let step = std.sync.Shared.with_mutex(s.state, { mut st =>
+        if !st.monitor_json.is_empty() && now_mono >= st.monitor_at_mono_us && (now_mono - st.monitor_at_mono_us) < MONITOR_TTL_US {
+            return MonitorAcquire.Cached(st.monitor_json.clone())
+        }
+        if st.monitor_collecting {
+            return MonitorAcquire.Busy
+        }
+        st.monitor_collecting = true
+        MonitorAcquire.Collect
+    })
+
+    match step {
+        MonitorAcquire.Cached(json) => {
+            s.read_gate.release_permit(move permit)
+            return minicrond.http_wire.resp_json(200u16, json)
+        },
+        MonitorAcquire.Busy => {
+            s.read_gate.release_permit(move permit)
+            return resp_read_busy()
+        },
+        MonitorAcquire.Collect => {},
+    }
+
+    let now_us = minicrond.posix.Raw.now_unix_us()
+    let daemon_pid = minicrond.posix.Raw.getpid()
+    let daemon_sample = (try minicrond.procstats.read_sample(daemon_pid, "")).ok()
+    let all_targets = s.exec.active_targets()
+    let active_total = all_targets.len().to_i64()
+    let truncated = all_targets.len() > MONITOR_LIMIT
+    let take_n = std.num.min(all_targets.len(), MONITOR_LIMIT)
+
+    let items: Vec<MonitoredItem> = Vec.with_capacity(take_n)
+    for i in 0u64..take_n {
+        let t = all_targets[i].clone()
+        let st_opt: Option<minicrond.procstats.Sample> = if t.pid > 0 && !t.process_start_id.is_empty() {
+            (try minicrond.procstats.read_sample(t.pid, t.process_start_id)).ok()
+        } else {
+            .None
+        }
+        items.push(MonitoredItem { target: move t, stats: st_opt })
+    }
+    items.sort_by({ a, b =>
+        let c = compare_str(a.target.job, b.target.job)
+        if c != Ordering.Equal { c } else { compare_str(a.target.run_id, b.target.run_id) }
+    })
+
+    let out = std.bytes.Bytes.with_capacity(256u64 + items.len() * 192u64)
+    out.push_str("{\"supported\":")
+    push_bool_json(mut out, minicrond.procstats.SUPPORTED)
+    out.push_str(",\"sampled_at\":")
+    minicrond.model.push_json_str_go(mut out, minicrond.model.format_rfc3339_us(now_us))
+    out.push_str(",\"daemon\":")
+    match daemon_sample {
+        .Some(ds) => out.push_str(minicrond.procstats.encode_sample_json(ds)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"daemon_pid\":")
+    out.push_i64(daemon_pid.to_i64())
+    out.push_str(",\"heap_bytes\":0,\"goroutines\":1,\"items\":[")
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let it = items[i]
+        out.push_str("{\"run_id\":")
+        minicrond.model.push_json_str_go(mut out, it.target.run_id)
+        out.push_str(",\"job\":")
+        minicrond.model.push_json_str_go(mut out, it.target.job)
+        out.push_str(",\"kind\":")
+        minicrond.model.push_json_str_go(mut out, it.target.kind)
+        out.push_str(",\"pid\":")
+        out.push_i64(it.target.pid.to_i64())
+        out.push_str(",\"process_start_id\":")
+        minicrond.model.push_json_str_go(mut out, it.target.process_start_id)
+        out.push_str(",\"stats\":")
+        match it.stats {
+            .Some(sm) => out.push_str(minicrond.procstats.encode_sample_json(sm)),
+            .None => out.push_str("null"),
+        }
+        out.push_byte('}')
+    }
+    out.push_str("],\"active\":")
+    out.push_i64(active_total)
+    out.push_str(",\"truncated\":")
+    push_bool_json(mut out, truncated)
+    out.push_byte('}')
+    let json = out.to_str() ?? "{}"
+
+    let done_mono = minicrond.posix.Raw.now_mono_us()
+    std.sync.Shared.with_mutex(s.state, { mut st =>
+        st.monitor_collecting = false
+        st.monitor_at_mono_us = done_mono
+        st.monitor_json = json.clone()
+    })
+    s.read_gate.release_permit(move permit)
+    minicrond.http_wire.resp_json(200u16, json)
+}
+
+// ---------------------------------------------------------------------------
+// Routes 17–18: Run & Alert Metrics
+// ---------------------------------------------------------------------------
+
+priv fn encode_run_metrics_json(m: minicrond.store.RunMetrics) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64 + m.jobs.len() * 96u64 + m.buckets.len() * 64u64)
+    out.push_str("{\"total\":")
+    out.push_i64(m.total)
+    out.push_str(",\"succeeded\":")
+    out.push_i64(m.succeeded)
+    out.push_str(",\"failed\":")
+    out.push_i64(m.failed)
+    out.push_str(",\"active\":")
+    out.push_i64(m.active)
+    out.push_str(",\"queued\":")
+    out.push_i64(m.queued)
+    if m.duration_p50_ms is .Some(v) {
+        out.push_str(",\"duration_p50_ms\":")
+        out.push_i64(v)
+    }
+    if m.duration_p95_ms is .Some(v) {
+        out.push_str(",\"duration_p95_ms\":")
+        out.push_i64(v)
+    }
+    out.push_str(",\"jobs\":[")
+    for i in 0u64..m.jobs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let j = m.jobs[i]
+        out.push_str("{\"name\":")
+        minicrond.model.push_json_str_go(mut out, j.name)
+        out.push_str(",\"total\":")
+        out.push_i64(j.total)
+        out.push_str(",\"succeeded\":")
+        out.push_i64(j.succeeded)
+        out.push_str(",\"failed\":")
+        out.push_i64(j.failed)
+        out.push_str(",\"active\":")
+        out.push_i64(j.active)
+        if j.duration_p50_ms is .Some(v) {
+            out.push_str(",\"duration_p50_ms\":")
+            out.push_i64(v)
+        }
+        if j.duration_p95_ms is .Some(v) {
+            out.push_str(",\"duration_p95_ms\":")
+            out.push_i64(v)
+        }
+        out.push_byte('}')
+    }
+    out.push_str("],\"buckets\":[")
+    for i in 0u64..m.buckets.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let b = m.buckets[i]
+        out.push_str("{\"success\":")
+        out.push_i64(b.success)
+        out.push_str(",\"failure\":")
+        out.push_i64(b.failure)
+        out.push_str(",\"active\":")
+        out.push_i64(b.active)
+        out.push_str(",\"queued\":")
+        out.push_i64(b.queued)
+        if b.duration_p50_ms is .Some(v) {
+            out.push_str(",\"duration_p50_ms\":")
+            out.push_i64(v)
+        }
+        if b.duration_p95_ms is .Some(v) {
+            out.push_str(",\"duration_p95_ms\":")
+            out.push_i64(v)
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn handle_run_metrics(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, minicrond.posix.Raw } {
+    let range_key = req.query_param("range") ?? ""
+    let window_s: i64 = match range_key {
+        "15m" => 900,
+        "1h" => 3600,
+        "24h" => 86400,
+        "7d" => 604800,
+        "30d" => 2592000,
+        _ => 3600,
+    }
+    let buckets_raw = req.query_param("buckets") ?? ""
+    let buckets = if buckets_raw.is_empty() {
+        48
+    } else {
+        let parsed = std.num.parse_i64(buckets_raw) catch { _ => 0 }
+        if parsed == 0 { 48 } else { parsed }
+    }
+    buckets = std.num.clamp(buckets, 1i64, 288i64)
+
+    let cache_key = "$window_s:$buckets"
+    let now_mono = minicrond.posix.Raw.now_mono_us()
+    let cached_opt: Option<str> = std.sync.Shared.with_mutex(s.state, { mut st =>
+        match st.metrics_cache.get_view(cache_key) {
+            .Some(entry) if now_mono >= entry.at_mono_us && (now_mono - entry.at_mono_us) < METRICS_CACHE_TTL_US => {
+                .Some(entry.json.clone())
+            },
+            _ => .None,
+        }
+    })
+    if cached_opt is .Some(json) {
+        return minicrond.http_wire.resp_json(200u16, json)
+    }
+
+    let permit = s.read_gate.acquire(minicrond.http_wire.METRICS_COST, false, minicrond.http_wire.READ_ADMIT_WAIT_MS) catch {
+        minicrond.http_wire.ReadBusyError { .. } => return resp_read_busy()
+    }
+    defer s.read_gate.release_permit(move permit)
+
+    let now_us = minicrond.posix.Raw.now_unix_us()
+    let since_us = now_us - window_s * 1_000_000
+    let metrics = s.store.run_metrics(since_us, now_us, buckets) catch {
+        _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let json = encode_run_metrics_json(metrics)
+    let done_mono = minicrond.posix.Raw.now_mono_us()
+
+    std.sync.Shared.with_mutex(s.state, { mut st =>
+        if st.metrics_cache.len() >= MAX_METRICS_CACHE_ENTRIES {
+            // Evict expired entries; if still full, clear to bound memory.
+            let stale: Vec<str> = []
+            for k in st.metrics_cache.keys_view() {
+                if st.metrics_cache.get_view(k) is .Some(e) {
+                    if done_mono - e.at_mono_us >= METRICS_CACHE_TTL_US {
+                        stale.push(k.clone())
+                    }
+                }
+            }
+            for k in stale {
+                let _ = st.metrics_cache.remove(k)
+            }
+            if st.metrics_cache.len() >= MAX_METRICS_CACHE_ENTRIES {
+                st.metrics_cache.clear()
+            }
+        }
+        st.metrics_cache.insert(move cache_key, CachedMetrics { at_mono_us: done_mono, json: json.clone() })
+    })
+    minicrond.http_wire.resp_json(200u16, json)
+}
+
+priv fn handle_alert_metrics(s: Server) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs } {
+    let counts = s.store.alert_metrics() catch {
+        _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let depth = s.alerts.queue_depth()
+    let keys: Vec<str> = []
+    for k in counts.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"counts\":{")
+    for i in 0u64..keys.len() {
+        if i > 0u64 { out.push_byte(',') }
+        minicrond.model.push_json_str_go(mut out, keys[i])
+        out.push_byte(':')
+        out.push_i64(counts.get_view(keys[i]) ?? 0)
+    }
+    out.push_str("},\"queue_depth\":")
+    out.push_i64(depth)
+    out.push_byte('}')
+    minicrond.http_wire.resp_json(200u16, out.to_str() ?? "{}")
+}
+
+// ---------------------------------------------------------------------------
+// Routes 19–22: Alert Channels CRUD & Test
+// ---------------------------------------------------------------------------
+
+priv fn decode_alert_channel_input_strict(raw: str) -> minicrond.model.AlertChannel fails { std.json.Bad } {
+    let val = std.json.decode<std.json.Value>(raw)?
+    let ch = minicrond.model.AlertChannel {}
+    match val {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys.get(i)
+                let v = values.get(i)
+                match k {
+                    "type" => ch.channel_type = minicrond.model.json_str(v)?,
+                    "bot_token" => {
+                        match v {
+                            std.json.Value.Null => {},
+                            _ => ch.bot_token = minicrond.model.json_str(v)?,
+                        }
+                    },
+                    "chat_id" => ch.chat_id = minicrond.model.json_str(v)?,
+                    "disable_notification" => ch.disable_notification = minicrond.model.json_bool(v)?,
+                    "batch_window" => ch.batch_window = minicrond.model.json_i64(v)?,
+                    "notify_on" => {
+                        match v {
+                            std.json.Value.Null => {},
+                            _ => ch.notify_on = minicrond.model.json_str_vec(v)?,
+                        }
+                    },
+                    _ => fail minicrond.model.bad_json("known alert channel field"),
+                }
+            }
+        },
+        _ => fail minicrond.model.bad_json("object"),
+    }
+    ch
+}
+
+priv fn handle_list_alert_channels(s: Server) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs } {
+    let channels = s.store.alert_channels() catch {
+        _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64 + channels.len() * 192u64)
+    out.push_str("{\"items\":[")
+    for i in 0u64..channels.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(minicrond.model.encode_alert_channel_json(channels[i].redacted()))
+    }
+    out.push_str("]}")
+    minicrond.http_wire.resp_json(200u16, out.to_str() ?? "{\"items\":[]}")
+}
+
+priv fn handle_put_alert_channel(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+    name: str,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    let raw_body = std.text.from_utf8_slice(req.body.view_of()) catch {
+        std.Malformed { .. } => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", "invalid alert channel JSON")
+    }
+    let channel = decode_alert_channel_input_strict(raw_body) catch {
+        // Never echo malformed input or credentials.
+        _ => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", "invalid alert channel JSON")
+    }
+    channel.name = name.clone()
+
+    let check = channel.clone()
+    if check.bot_token.is_empty() {
+        if (try s.store.alert_channels()) is .Ok(existing_list) {
+            for ex in existing_list {
+                if ex.name == name {
+                    check.bot_token = ex.bot_token.clone()
+                    break
+                }
+            }
+        }
+    }
+    check.normalize() catch {
+        e => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", e.message)
+    }
+    channel.batch_window = check.batch_window
+    channel.notify_on = check.notify_on.clone()
+
+    s.store.put_alert_channel(channel, "api") catch {
+        se => {
+            match se.kind {
+                minicrond.store.StoreErrorKind.Validation => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", se.message),
+                minicrond.store.StoreErrorKind.AlertChannelLimit => return minicrond.http_wire.resp_error_json(409u16, "channel_limit", se.message),
+                _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error"),
+            }
+        }
+    }
+    if (try s.store.alert_channels()) is .Ok(updated) {
+        s.alerts.apply_channels(updated.view_of())
+    }
+    minicrond.http_wire.resp_json(200u16, minicrond.model.encode_alert_channel_json(check.redacted()))
+}
+
+priv fn handle_delete_alert_channel(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+    name: str,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, minicrond.posix.Raw } {
+    let raw = req.query_param("remove_from_definitions") ?? ""
+    if !raw.is_empty() && raw != "true" && raw != "false" {
+        return minicrond.http_wire.resp_error_json(422u16, "validation_failed", "remove_from_definitions must be true or false")
+    }
+    let remove_refs = raw == "true"
+    s.store.delete_alert_channel(name, remove_refs, "api") catch {
+        se => {
+            match se.kind {
+                minicrond.store.StoreErrorKind.NotFound => return minicrond.http_wire.resp_error_json(404u16, "not_found", "alert channel not found"),
+                minicrond.store.StoreErrorKind.AlertChannelReferenced => return minicrond.http_wire.resp_error_json(409u16, "channel_referenced", se.message),
+                minicrond.store.StoreErrorKind.ReadOnly => return minicrond.http_wire.resp_error_json(409u16, "read_only", se.message),
+                _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error"),
+            }
+        }
+    }
+    if (try s.store.alert_channels()) is .Ok(updated) {
+        s.alerts.apply_channels(updated.view_of())
+    }
+    if remove_refs {
+        let _ = try reconcile_committed(s)
+    }
+    minicrond.http_wire.resp_json(200u16, "{\"deleted\":true}")
+}
+
+priv fn handle_test_alert_channel(
+    s: Server,
+    name: str,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    // Ensure channel exists in store (and sync dispatcher if needed)
+    let channels = s.store.alert_channels() catch {
+        _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let found = false
+    for ch in channels {
+        if ch.name == name {
+            found = true
+            break
+        }
+    }
+    if !found {
+        return minicrond.http_wire.resp_error_json(404u16, "not_found", "alert channel not found")
+    }
+    match try s.alerts.test_channel(name) {
+        .Ok(_) => minicrond.http_wire.resp_json(200u16, "{\"sent\":true}"),
+        .Err(ae) => {
+            if ae.kind == minicrond.alerts.AlertErrorKind.NotFound {
+                minicrond.http_wire.resp_error_json(404u16, "not_found", "alert channel not found")
+            } else {
+                minicrond.http_wire.resp_error_json(502u16, "delivery_failed", "alert delivery failed")
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Routes 23–29: Runs, Alerts, Stop, Logs (JSON, Raw, SSE Snapshot)
+// ---------------------------------------------------------------------------
+
+priv fn handle_run_alerts(s: Server, id: str) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs } {
+    if (try s.store.read_run_by_id(id)) is .Err(se) {
+        if se.kind == minicrond.store.StoreErrorKind.NotFound {
+            return minicrond.http_wire.resp_error_json(404u16, "not_found", "run not found")
+        }
+        return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let items = s.store.run_alerts(id) catch {
+        _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64 + items.len() * 128u64)
+    out.push_str("{\"items\":[")
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(minicrond.model.encode_alert_delivery_json(items[i]))
+    }
+    out.push_str("]}")
+    minicrond.http_wire.resp_json(200u16, out.to_str() ?? "{\"items\":[]}")
+}
+
+priv fn handle_list_runs(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs } {
+    let limit_raw = req.query_param("limit") ?? ""
+    let limit = if limit_raw.is_empty() {
+        50
+    } else {
+        let p = std.num.parse_i64(limit_raw) catch { _ => 0 }
+        if p == 0 { 50 } else { p }
+    }
+    limit = std.num.clamp(limit, 1i64, 500i64)
+
+    let filter = req.query_param("filter") ?? ""
+    match filter {
+        "" | "failed" | "scheduled" | "manual" | "active" => {},
+        _ => return minicrond.http_wire.resp_error_json(400u16, "invalid_filter", "unknown run filter"),
+    }
+    let job = req.query_param("job") ?? ""
+    let before = req.query_param("before") ?? ""
+
+    let (runs, next_before) = s.store.runs_page(job, limit, before, filter) catch {
+        se => {
+            if se.kind == minicrond.store.StoreErrorKind.NotFound {
+                return minicrond.http_wire.resp_error_json(404u16, "not_found", "run cursor not found")
+            }
+            return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64 + runs.len() * 384u64)
+    out.push_str("{\"items\":[")
+    for i in 0u64..runs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(minicrond.model.encode_run_json(runs[i]))
+    }
+    out.push_str("],\"next_before\":")
+    minicrond.model.push_json_str_go(mut out, next_before)
+    out.push_byte('}')
+    minicrond.http_wire.resp_json(200u16, out.to_str() ?? "{\"items\":[],\"next_before\":\"\"}")
+}
+
+priv fn handle_get_run(s: Server, id: str) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs } {
+    let run = s.store.read_run_by_id(id) catch {
+        se => {
+            if se.kind == minicrond.store.StoreErrorKind.NotFound {
+                return minicrond.http_wire.resp_error_json(404u16, "not_found", "run not found")
+            }
+            return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+        }
+    }
+    minicrond.http_wire.resp_json(200u16, minicrond.model.encode_run_json(run))
+}
+
+priv fn handle_stop_run(s: Server, id: str) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, minicrond.posix.Raw } {
+    if !s.exec.stop_run(id, false) {
+        return minicrond.http_wire.resp_error_json(404u16, "not_found", "active run not found")
+    }
+    minicrond.http_wire.resp_json(202u16, "{\"stopping\":true}")
+}
+
+priv fn handle_run_log(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+    id: str,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs } {
+    if require_run(s, id) is .Some(err_resp) {
+        return err_resp
+    }
+    let after: u64 = match req.query_param("after") {
+        .Some(v) => std.num.parse_u64(v) catch { _ => 0u64 },
+        .None => 0u64,
+    }
+    let limit: i64 = match req.query_param("limit") {
+        .Some(v) => {
+            let p = std.num.parse_i64(v) catch { _ => 0 }
+            if p == 0 { 1000 } else { p }
+        },
+        .None => 1000,
+    }
+    limit = std.num.clamp(limit, 1i64, 5000i64)
+
+    let permit = s.read_gate.acquire(minicrond.http_wire.LOG_PAGE_COST, false, minicrond.http_wire.READ_ADMIT_WAIT_MS) catch {
+        minicrond.http_wire.ReadBusyError { .. } => return resp_read_busy()
+    }
+    defer s.read_gate.release_permit(move permit)
+
+    let frames = s.logs.read_page(id, after, limit, LOG_PAGE_MAX_BYTES) catch {
+        _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64 + frames.len() * 128u64)
+    out.push_str("{\"items\":[")
+    for i in 0u64..frames.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(minicrond.logstore.encode_frame_json(frames[i]))
+    }
+    out.push_str("]}")
+    minicrond.http_wire.resp_json(200u16, out.to_str() ?? "{\"items\":[]}")
+}
+
+priv fn handle_run_log_raw_buffered(s: Server, id: str) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs } {
+    if require_run(s, id) is .Some(err_resp) {
+        return err_resp
+    }
+    let permit = s.read_gate.acquire(minicrond.http_wire.RAW_PAGE_COST, true, minicrond.http_wire.READ_ADMIT_WAIT_MS) catch {
+        minicrond.http_wire.ReadBusyError { .. } => return resp_read_busy()
+    }
+    defer s.read_gate.release_permit(move permit)
+
+    let out = std.bytes.Bytes.new()
+    let after: u64 = 0u64
+    loop {
+        let frames = s.logs.read_page(id, after, 5000, LOG_PAGE_MAX_BYTES) catch {
+            _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+        }
+        if frames.is_empty() {
+            break
+        }
+        for f in frames {
+            let line = minicrond.logstore.format_raw_line(f)
+            out.push_bytes(line.view_of())
+            after = f.sequence
+        }
+    }
+    minicrond.http_wire.HttpResponse {
+        status: 200u16,
+        content_type: "text/plain; charset=utf-8",
+        headers: [("Content-Disposition", "attachment; filename=\"$id.log\"")],
+        body: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+priv fn handle_run_log_stream_snapshot(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+    id: str,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs } {
+    if require_run(s, id) is .Some(err_resp) {
+        return err_resp
+    }
+    let has_cap = std.sync.Shared.with_mutex(s.sse, { mut st => st.clients.len() < MAX_SSE_STREAMS })
+    if !has_cap {
+        return minicrond.http_wire.resp_error_json(503u16, "stream_capacity", "too many active log streams")
+    }
+    let after = parse_stream_after(req)
+    let active = is_run_still_active(s, id)
+    let out = std.bytes.Bytes.new()
+    loop {
+        let frames = s.logs.read_page(id, after, 5000, LOG_PAGE_MAX_BYTES) catch {
+            _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+        }
+        if frames.is_empty() {
+            break
+        }
+        if after > 0u64 && frames[0].sequence > after + 1u64 {
+            let first_seq = frames[0].sequence
+            out.push_str("id: ${first_seq - 1u64}\nevent: gap\ndata: {\"after\":$after,\"first\":$first_seq}\n\n")
+        }
+        for f in frames {
+            out.push_str("id: ${f.sequence}\nevent: line\ndata: ")
+            out.push_str(minicrond.logstore.encode_frame_json(f))
+            out.push_str("\n\n")
+            after = f.sequence
+        }
+    }
+    out.push_str("event: backlog_done\ndata: {}\n\n")
+    if !active {
+        out.push_str("event: done\ndata: {}\n\n")
+    }
+    minicrond.http_wire.HttpResponse {
+        status: 200u16,
+        content_type: "text/event-stream",
+        headers: [("Cache-Control", "no-cache, no-store")],
+        body: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Route 30: Token Rotation
+// ---------------------------------------------------------------------------
+
+priv fn handle_token_rotate(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, std.sys.Random } {
+    let tcp_enabled = std.sync.Shared.with_mutex(s.state, { mut st => st.cfg.tcp_enabled })
+    if !tcp_enabled {
+        return minicrond.http_wire.resp_error_json(404u16, "not_available", "bearer tokens are disabled while TCP is disabled")
+    }
+    if !req.is_local {
+        return minicrond.http_wire.resp_error_json(403u16, "local_only", "token rotation requires the Unix socket")
+    }
+    let (token, fp) = rotate_token_internal(s) catch {
+        _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"token\":")
+    minicrond.model.push_json_str_go(mut out, token)
+    out.push_str(",\"fingerprint\":")
+    minicrond.model.push_json_str_go(mut out, fp)
+    out.push_byte('}')
+    minicrond.http_wire.resp_json(200u16, out.to_str() ?? "{}")
+}
+
+// ---------------------------------------------------------------------------
+// Routes 31–33: Export, Import Preview, Import Apply
+// ---------------------------------------------------------------------------
+
+priv fn handle_export(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs } {
+    let defs = s.store.read_definitions() catch {
+        _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let editable: Vec<minicrond.model.Definition> = []
+    for d in defs {
+        if d.source != "config" {
+            let clean = d.clone()
+            clean.id = 0
+            clean.revision = 0
+            editable.push(move clean)
+        }
+    }
+    if req.query_param("format") == .Some("json") {
+        let defaults = std.sync.Shared.with_mutex(s.state, { mut st => st.cfg.job_defaults.clone() })
+        let out = std.bytes.Bytes.with_capacity(128u64 + editable.len() * 256u64)
+        out.push_str("{\"definitions\":[")
+        let idx: u64 = 0u64
+        for d in defs {
+            if d.source != "config" {
+                if idx > 0u64 { out.push_byte(',') }
+                out.push_str(minicrond.config.editable_input_json(d, defaults))
+                idx = idx + 1u64
+            }
+        }
+        out.push_str("]}")
+        return minicrond.http_wire.resp_json(200u16, out.to_str() ?? "{\"definitions\":[]}")
+    }
+    let body = minicrond.config.export_toml(editable.view_of())
+    minicrond.http_wire.HttpResponse {
+        status: 200u16,
+        content_type: "application/toml",
+        headers: [("Content-Disposition", "attachment; filename=\"minicrond-export.toml\"")],
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv struct ImportPayload {
+    content: str = ""
+    hash: str = ""
+}
+
+priv fn decode_import_payload_strict(raw: str) -> ImportPayload fails { std.json.Bad } {
+    let val = std.json.decode<std.json.Value>(raw)?
+    let out = ImportPayload {}
+    match val {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys.get(i)
+                let v = values.get(i)
+                match k {
+                    "content" => out.content = minicrond.model.json_str(v)?,
+                    "hash" => {
+                        match v {
+                            std.json.Value.Null => {},
+                            _ => out.hash = minicrond.model.json_str(v)?,
+                        }
+                    },
+                    _ => fail minicrond.model.bad_json("known import field"),
+                }
+            }
+        },
+        _ => fail minicrond.model.bad_json("object"),
+    }
+    out
+}
+
+priv fn handle_import_preview(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, minicrond.posix.Raw } {
+    let raw_body = std.text.from_utf8_slice(req.body.view_of()) catch {
+        std.Malformed { .. } => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", "invalid UTF-8 JSON body")
+    }
+    let payload = decode_import_payload_strict(raw_body) catch {
+        e => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", "invalid JSON: expected ${e.expected}")
+    }
+    let defaults = std.sync.Shared.with_mutex(s.state, { mut st => st.cfg.job_defaults.clone() })
+    let defs = minicrond.config.parse_import(payload.content, defaults) catch {
+        e => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", e.message)
+    }
+    validate_alerts_refs(s, defs.view_of()) catch {
+        e => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", e.message)
+    }
+    let hash = minicrond.model.sha256_str_hex(payload.content)
+    let out = std.bytes.Bytes.with_capacity(128u64 + defs.len() * 256u64)
+    out.push_str("{\"content_hash\":")
+    minicrond.model.push_json_str_go(mut out, hash)
+    out.push_str(",\"definitions\":[")
+    for i in 0u64..defs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(minicrond.model.encode_definition_json(defs[i]))
+    }
+    out.push_str("]}")
+    minicrond.http_wire.resp_json(200u16, out.to_str() ?? "{}")
+}
+
+priv fn handle_import_apply(
+    s: Server,
+    req: minicrond.http_wire.HttpRequest,
+) -> minicrond.http_wire.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, minicrond.posix.Raw } {
+    let raw_body = std.text.from_utf8_slice(req.body.view_of()) catch {
+        std.Malformed { .. } => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", "invalid UTF-8 JSON body")
+    }
+    let payload = decode_import_payload_strict(raw_body) catch {
+        e => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", "invalid JSON: expected ${e.expected}")
+    }
+    let actual = minicrond.model.sha256_str_hex(payload.content)
+    let actual_bytes = std.bytes.of_str(actual)
+    let req_hash_bytes = std.bytes.of_str(payload.hash)
+    if payload.hash.is_empty() || !minicrond.model.constant_time_eq(actual_bytes.view_of(), req_hash_bytes.view_of()) {
+        return minicrond.http_wire.resp_error_json(409u16, "content_hash_mismatch", "apply content does not match preview")
+    }
+    let defaults = std.sync.Shared.with_mutex(s.state, { mut st => st.cfg.job_defaults.clone() })
+    let defs = minicrond.config.parse_import(payload.content, defaults) catch {
+        e => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", e.message)
+    }
+    validate_alerts_refs(s, defs.view_of()) catch {
+        e => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", e.message)
+    }
+    s.store.import_definitions(defs.view_of(), "api:import") catch {
+        se => {
+            match se.kind {
+                minicrond.store.StoreErrorKind.UnknownAlertChannel => return minicrond.http_wire.resp_error_json(422u16, "validation_failed", se.message),
+                minicrond.store.StoreErrorKind.ReadOnly => return minicrond.http_wire.resp_error_json(403u16, "read_only", se.message),
+                _ => return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error"),
+            }
+        }
+    }
+    if (try reconcile_committed(s)).is_err() {
+        return minicrond.http_wire.resp_error_json(500u16, "internal_error", "internal server error")
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"content_hash\":")
+    minicrond.model.push_json_str_go(mut out, actual)
+    out.push_str(",\"applied\":")
+    out.push_u64(defs.len())
+    out.push_byte('}')
+    minicrond.http_wire.resp_json(200u16, out.to_str() ?? "{}")
+}

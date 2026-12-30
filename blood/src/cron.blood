@@ -1,0 +1,1074 @@
+namespace minicrond.cron
+
+priv const US_PER_SEC: i64 = 1_000_000
+priv const US_PER_HOUR: i64 = 3_600_000_000
+priv const MAX_I64_U64: u64 = 9_223_372_036_854_775_807u64
+priv const MAX_CATCH_UP_COUNT: i64 = 100_000
+priv const MAX_CATCH_UP_WINDOW: i64 = 100_000
+
+priv const ALL_MINS: u64 = 0x0fff_ffff_ffff_ffffu64
+priv const ALL_HOURS: u32 = 0x00ff_ffffu32
+priv const ALL_DOMS: u32 = 0xffff_fffeu32
+priv const ALL_MONTHS: u16 = 0x1ffeu16
+priv const ALL_DOWS: u8 = 0x7fu8
+
+@derive(Eq)
+pub struct CronError {
+    pub message: str
+}
+
+@derive(Copy, Eq)
+pub enum ParsedSchedule {
+    Every { interval_us: i64 }
+    Cron {
+        mins: u64
+        hours: u32
+        doms: u32
+        months: u16
+        dows: u8
+        dom_star: bool
+        dow_star: bool
+    }
+}
+
+@derive(Copy, Eq)
+pub struct OverdueResult {
+    pub latest_us: i64
+    pub count: i64
+    pub lower_bound: bool
+}
+
+priv fn pow10_u64(exp: u64) -> u64 {
+    let out: u64 = 1u64
+    for _ in 0u64..exp {
+        out = out * 10u64
+    }
+    out
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+pub fn parse_go_duration_us(s: str) -> i64 fails { CronError } {
+    let n = s.len()
+    if n == 0 {
+        fail CronError { message: "empty duration" }
+    }
+    let idx: u64 = 0u64
+    let neg = false
+    let first = s.byte(0)
+    if first == '+' || first == '-' {
+        neg = first == '-'
+        idx = 1u64
+    }
+    if idx >= n {
+        fail CronError { message: "invalid duration: $s" }
+    }
+    // Special case: bare "0" (with optional sign) is valid in Go as 0ns, rejected here as <= 0.
+    if idx + 1u64 == n && s.byte(idx) == '0' {
+        fail CronError { message: "duration must be positive: $s" }
+    }
+
+    let total_ns: u64 = 0u64
+    while idx < n {
+        let has_pre = false
+        let int_val: u64 = 0u64
+        while idx < n && is_ascii_digit(s.byte(idx)) {
+            has_pre = true
+            let d = (s.byte(idx) - '0').to_u64()
+            if int_val > (MAX_I64_U64 - d) / 10u64 {
+                fail CronError { message: "duration overflow: $s" }
+            }
+            int_val = int_val * 10u64 + d
+            idx += 1u64
+        }
+
+        let has_post = false
+        let frac_val: u64 = 0u64
+        let frac_digits: u64 = 0u64
+        if idx < n && s.byte(idx) == '.' {
+            idx += 1u64
+            while idx < n && is_ascii_digit(s.byte(idx)) {
+                has_post = true
+                let d = (s.byte(idx) - '0').to_u64()
+                // 12 fractional digits is more than enough for exact ns even for hours (36 * 10^11 ns).
+                if frac_digits < 12u64 {
+                    frac_val = frac_val * 10u64 + d
+                    frac_digits += 1u64
+                }
+                idx += 1u64
+            }
+        }
+
+        if !has_pre && !has_post {
+            fail CronError { message: "invalid duration: $s" }
+        }
+        if idx >= n {
+            fail CronError { message: "missing unit in duration: $s" }
+        }
+
+        // Parse unit: ns, us, µs (U+00B5), μs (U+03BC), ms, s, m, h.
+        // Represent unit_ns = coeff * 10^pow10 for overflow-free fractional scaling.
+        let unit_ns: u64 = 0u64
+        let coeff: u64 = 1u64
+        let pow10: u64 = 0u64
+        let b0 = s.byte(idx)
+        if b0 == 'n' {
+            if idx + 1u64 < n && s.byte(idx + 1u64) == 's' {
+                unit_ns = 1u64
+                coeff = 1u64
+                pow10 = 0u64
+                idx += 2u64
+            } else {
+                fail CronError { message: "unknown unit in duration: $s" }
+            }
+        } else if b0 == 'u' {
+            if idx + 1u64 < n && s.byte(idx + 1u64) == 's' {
+                unit_ns = 1_000u64
+                coeff = 1u64
+                pow10 = 3u64
+                idx += 2u64
+            } else {
+                fail CronError { message: "unknown unit in duration: $s" }
+            }
+        } else if b0 == 0xc2u8 {
+            // U+00B5 MICRO SIGN 'µ' = 0xC2 0xB5
+            if idx + 2u64 < n && s.byte(idx + 1u64) == 0xb5u8 && s.byte(idx + 2u64) == 's' {
+                unit_ns = 1_000u64
+                coeff = 1u64
+                pow10 = 3u64
+                idx += 3u64
+            } else {
+                fail CronError { message: "unknown unit in duration: $s" }
+            }
+        } else if b0 == 0xceu8 {
+            // U+03BC GREEK SMALL LETTER MU 'μ' = 0xCE 0xBC
+            if idx + 2u64 < n && s.byte(idx + 1u64) == 0xbcu8 && s.byte(idx + 2u64) == 's' {
+                unit_ns = 1_000u64
+                coeff = 1u64
+                pow10 = 3u64
+                idx += 3u64
+            } else {
+                fail CronError { message: "unknown unit in duration: $s" }
+            }
+        } else if b0 == 'm' {
+            if idx + 1u64 < n && s.byte(idx + 1u64) == 's' {
+                unit_ns = 1_000_000u64
+                coeff = 1u64
+                pow10 = 6u64
+                idx += 2u64
+            } else {
+                unit_ns = 60_000_000_000u64
+                coeff = 6u64
+                pow10 = 10u64
+                idx += 1u64
+            }
+        } else if b0 == 's' {
+            unit_ns = 1_000_000_000u64
+            coeff = 1u64
+            pow10 = 9u64
+            idx += 1u64
+        } else if b0 == 'h' {
+            unit_ns = 3_600_000_000_000u64
+            coeff = 36u64
+            pow10 = 11u64
+            idx += 1u64
+        } else {
+            fail CronError { message: "unknown unit in duration: $s" }
+        }
+
+        // Next character, if any, must start another numeric segment (digit or '.').
+        if idx < n && !is_ascii_digit(s.byte(idx)) && s.byte(idx) != '.' {
+            fail CronError { message: "invalid duration unit in: $s" }
+        }
+
+        if int_val > MAX_I64_U64 / unit_ns {
+            fail CronError { message: "duration overflow: $s" }
+        }
+        let int_ns = int_val * unit_ns
+        if int_ns > MAX_I64_U64 - total_ns {
+            fail CronError { message: "duration overflow: $s" }
+        }
+        total_ns += int_ns
+
+        if frac_digits > 0u64 && frac_val > 0u64 {
+            let scaled = frac_val * coeff
+            let frac_ns = if frac_digits <= pow10 {
+                scaled * pow10_u64(pow10 - frac_digits)
+            } else {
+                scaled / pow10_u64(frac_digits - pow10)
+            }
+            if frac_ns > MAX_I64_U64 - total_ns {
+                fail CronError { message: "duration overflow: $s" }
+            }
+            total_ns += frac_ns
+        }
+    }
+
+    if neg {
+        fail CronError { message: "duration must be positive: $s" }
+    }
+    let us = (total_ns / 1_000u64).to_i64()
+    if us <= 0 {
+        fail CronError { message: "duration must be at least 1us: $s" }
+    }
+    us
+}
+
+priv fn parse_uint_slice(s: str, start: u64, end: u64) -> u64 fails { CronError } {
+    if start >= end {
+        fail CronError { message: "expected integer in cron field" }
+    }
+    let val: u64 = 0u64
+    for i in start..end {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) {
+            fail CronError { message: "invalid integer in cron field" }
+        }
+        let d = (b - '0').to_u64()
+        if val > 100_000u64 {
+            fail CronError { message: "integer out of range in cron field" }
+        }
+        val = val * 10u64 + d
+    }
+    val
+}
+
+priv fn parse_month_name(s: str, start: u64, end: u64) -> Option<u64> {
+    if end - start != 3u64 {
+        return .None
+    }
+    let a = ascii_lower(s.byte(start))
+    let b = ascii_lower(s.byte(start + 1u64))
+    let c = ascii_lower(s.byte(start + 2u64))
+    if a == 'j' && b == 'a' && c == 'n' { return .Some(1u64) }
+    if a == 'f' && b == 'e' && c == 'b' { return .Some(2u64) }
+    if a == 'm' && b == 'a' && c == 'r' { return .Some(3u64) }
+    if a == 'a' && b == 'p' && c == 'r' { return .Some(4u64) }
+    if a == 'm' && b == 'a' && c == 'y' { return .Some(5u64) }
+    if a == 'j' && b == 'u' && c == 'n' { return .Some(6u64) }
+    if a == 'j' && b == 'u' && c == 'l' { return .Some(7u64) }
+    if a == 'a' && b == 'u' && c == 'g' { return .Some(8u64) }
+    if a == 's' && b == 'e' && c == 'p' { return .Some(9u64) }
+    if a == 'o' && b == 'c' && c == 't' { return .Some(10u64) }
+    if a == 'n' && b == 'o' && c == 'v' { return .Some(11u64) }
+    if a == 'd' && b == 'e' && c == 'c' { return .Some(12u64) }
+    .None
+}
+
+priv fn parse_dow_name(s: str, start: u64, end: u64) -> Option<u64> {
+    if end - start != 3u64 {
+        return .None
+    }
+    let a = ascii_lower(s.byte(start))
+    let b = ascii_lower(s.byte(start + 1u64))
+    let c = ascii_lower(s.byte(start + 2u64))
+    if a == 's' && b == 'u' && c == 'n' { return .Some(0u64) }
+    if a == 'm' && b == 'o' && c == 'n' { return .Some(1u64) }
+    if a == 't' && b == 'u' && c == 'e' { return .Some(2u64) }
+    if a == 'w' && b == 'e' && c == 'd' { return .Some(3u64) }
+    if a == 't' && b == 'h' && c == 'u' { return .Some(4u64) }
+    if a == 'f' && b == 'r' && c == 'i' { return .Some(5u64) }
+    if a == 's' && b == 'a' && c == 't' { return .Some(6u64) }
+    .None
+}
+
+priv fn parse_value(s: str, start: u64, end: u64, name_kind: u8) -> u64 fails { CronError } {
+    // name_kind: 0 = numeric only, 1 = month names, 2 = dow names
+    if name_kind == 1u8 {
+        if parse_month_name(s, start, end) is .Some(v) {
+            return v
+        }
+    } else if name_kind == 2u8 {
+        if parse_dow_name(s, start, end) is .Some(v) {
+            return v
+        }
+    }
+    parse_uint_slice(s, start, end)?
+}
+
+priv fn parse_cron_field(s: str, f_start: u64, f_end: u64, min_v: u64, max_v: u64, name_kind: u8, allow_dow7: bool) -> (u64, bool) fails { CronError } {
+    if f_start >= f_end {
+        fail CronError { message: "empty cron field" }
+    }
+    let bits: u64 = 0u64
+    let is_star = false
+    let pos = f_start
+
+    loop {
+        // Find next comma
+        let item_end = pos
+        while item_end < f_end && s.byte(item_end) != ',' {
+            item_end += 1u64
+        }
+        if item_end == pos {
+            fail CronError { message: "empty item in cron field" }
+        }
+
+        // Split item [pos, item_end) by '/'
+        let slash_pos = item_end
+        let slash_count: u64 = 0u64
+        for i in pos..item_end {
+            if s.byte(i) == '/' {
+                if slash_count == 0u64 {
+                    slash_pos = i
+                }
+                slash_count += 1u64
+            }
+        }
+        if slash_count > 1u64 {
+            fail CronError { message: "too many slashes in cron field" }
+        }
+        let has_step = slash_count == 1u64
+        let step: u64 = if has_step {
+            parse_uint_slice(s, slash_pos + 1u64, item_end)?
+        } else {
+            1u64
+        }
+        if step == 0u64 {
+            fail CronError { message: "cron step must be positive" }
+        }
+
+        // Split range [pos, slash_pos) by '-'
+        let range_end = slash_pos
+        let dash_pos = range_end
+        let dash_count: u64 = 0u64
+        for i in pos..range_end {
+            if s.byte(i) == '-' {
+                if dash_count == 0u64 {
+                    dash_pos = i
+                }
+                dash_count += 1u64
+            }
+        }
+        if dash_count > 1u64 {
+            fail CronError { message: "too many hyphens in cron field" }
+        }
+
+        let r_start: u64 = 0u64
+        let r_end: u64 = 0u64
+        let item_star = false
+
+        let is_wildcard = (range_end - pos == 1u64) && (s.byte(pos) == '*' || s.byte(pos) == '?')
+        if is_wildcard {
+            r_start = min_v
+            r_end = max_v
+            if step == 1u64 {
+                item_star = true
+            }
+        } else {
+            if dash_count == 0u64 {
+                r_start = parse_value(s, pos, range_end, name_kind)?
+                if has_step {
+                    // robfig/cron: "N/step" means "N-max/step"
+                    if allow_dow7 && r_start == 7u64 {
+                        r_end = 7u64
+                    } else {
+                        r_end = max_v
+                    }
+                } else {
+                    r_end = r_start
+                }
+            } else {
+                r_start = parse_value(s, pos, dash_pos, name_kind)?
+                r_end = parse_value(s, dash_pos + 1u64, range_end, name_kind)?
+            }
+        }
+
+        let upper_bound = if allow_dow7 { 7u64 } else { max_v }
+        if r_start < min_v || r_end > upper_bound || r_start > r_end {
+            fail CronError { message: "cron field value out of range" }
+        }
+
+        let v = r_start
+        while v <= r_end {
+            let bit_idx = if allow_dow7 && v == 7u64 { 0u64 } else { v }
+            bits = bits | (1u64 << bit_idx)
+            v += step
+        }
+        if item_star {
+            is_star = true
+        }
+
+        if item_end >= f_end {
+            break
+        }
+        pos = item_end + 1u64
+        if pos >= f_end {
+            fail CronError { message: "trailing comma in cron field" }
+        }
+    }
+
+    if bits == 0u64 {
+        fail CronError { message: "cron field matched no values" }
+    }
+    (bits, is_star)
+}
+
+pub fn parse_schedule(spec: str) -> ParsedSchedule fails { CronError } {
+    if spec.is_empty() {
+        fail CronError { message: "empty schedule" }
+    }
+
+    if spec.starts_with("@every ") {
+        let dur_str = spec[7..spec.len()]
+        let dur_us = parse_go_duration_us(dur_str)?
+        if dur_us < US_PER_SEC {
+            fail CronError { message: "minimum @every interval is 1s" }
+        }
+        return ParsedSchedule.Every { interval_us: dur_us }
+    }
+
+    if spec.byte(0) == '@' {
+        match spec {
+            "@yearly" | "@annually" => {
+                return ParsedSchedule.Cron {
+                    mins: 1u64,
+                    hours: 1u32,
+                    doms: 1u32 << 1u32,
+                    months: 1u16 << 1u16,
+                    dows: ALL_DOWS,
+                    dom_star: false,
+                    dow_star: true,
+                }
+            },
+            "@monthly" => {
+                return ParsedSchedule.Cron {
+                    mins: 1u64,
+                    hours: 1u32,
+                    doms: 1u32 << 1u32,
+                    months: ALL_MONTHS,
+                    dows: ALL_DOWS,
+                    dom_star: false,
+                    dow_star: true,
+                }
+            },
+            "@weekly" => {
+                return ParsedSchedule.Cron {
+                    mins: 1u64,
+                    hours: 1u32,
+                    doms: ALL_DOMS,
+                    months: ALL_MONTHS,
+                    dows: 1u8,
+                    dom_star: true,
+                    dow_star: false,
+                }
+            },
+            "@daily" | "@midnight" => {
+                return ParsedSchedule.Cron {
+                    mins: 1u64,
+                    hours: 1u32,
+                    doms: ALL_DOMS,
+                    months: ALL_MONTHS,
+                    dows: ALL_DOWS,
+                    dom_star: true,
+                    dow_star: true,
+                }
+            },
+            "@hourly" => {
+                return ParsedSchedule.Cron {
+                    mins: 1u64,
+                    hours: ALL_HOURS,
+                    doms: ALL_DOMS,
+                    months: ALL_MONTHS,
+                    dows: ALL_DOWS,
+                    dom_star: true,
+                    dow_star: true,
+                }
+            },
+            _ => fail CronError { message: "unrecognized schedule descriptor: $spec" },
+        }
+    }
+
+    // Split on ASCII whitespace into exactly 5 fields.
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let idx: u64 = 0u64
+    let n = spec.len()
+    while idx < n {
+        while idx < n && is_ascii_space(spec.byte(idx)) {
+            idx += 1u64
+        }
+        if idx >= n {
+            break
+        }
+        let s_idx = idx
+        while idx < n && !is_ascii_space(spec.byte(idx)) {
+            idx += 1u64
+        }
+        starts.push(s_idx)
+        ends.push(idx)
+    }
+
+    if starts.len() != 5u64 {
+        fail CronError { message: "expected exactly 5 cron fields: $spec" }
+    }
+
+    let (mins_u64, _) = parse_cron_field(spec, starts[0], ends[0], 0u64, 59u64, 0u8, false)?
+    let (hours_u64, _) = parse_cron_field(spec, starts[1], ends[1], 0u64, 23u64, 0u8, false)?
+    let (doms_u64, dom_star) = parse_cron_field(spec, starts[2], ends[2], 1u64, 31u64, 0u8, false)?
+    let (months_u64, _) = parse_cron_field(spec, starts[3], ends[3], 1u64, 12u64, 1u8, false)?
+    let (dows_u64, dow_star) = parse_cron_field(spec, starts[4], ends[4], 0u64, 6u64, 2u8, true)?
+
+    ParsedSchedule.Cron {
+        mins: mins_u64,
+        hours: hours_u64.to_u32(),
+        doms: doms_u64.to_u32(),
+        months: months_u64.to_u16(),
+        dows: dows_u64.to_u8(),
+        dom_star,
+        dow_star,
+    }
+}
+
+pub fn schedule_hash(schedule: str, timezone: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(schedule.len() + 1u64 + timezone.len())
+    buf.push_str(schedule)
+    buf.push_byte(0u8)
+    buf.push_str(timezone)
+    minicrond.model.sha256_hex(buf.view_of())
+}
+
+pub fn load_timezone(tz_name: str) -> time.TimeZone needs { std.sys.Fs } fails { CronError } {
+    if tz_name.is_empty() || tz_name == "UTC" {
+        return time.TimeZone.utc()
+    }
+    time.load_system(tz_name) catch {
+        time.TzError { .. } => fail CronError { message: "invalid timezone: $tz_name" },
+        std.sys.IoError { .. } => fail CronError { message: "failed to load timezone: $tz_name" },
+    }
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    // Assumes b > 0.
+    let q = a / b
+    let r = a % b
+    if r < 0 {
+        q - 1
+    } else {
+        q
+    }
+}
+
+priv fn diff_i64_u64(hi: i64, lo: i64) -> u64 {
+    // Assumes hi >= lo.
+    if hi >= 0 && lo < 0 {
+        hi.to_u64() + (-(lo + 1)).to_u64() + 1u64
+    } else {
+        (hi - lo).to_u64()
+    }
+}
+
+priv fn add_i64_u64_checked(base: i64, delta: u64) -> Option<i64> {
+    let max_d = diff_i64_u64(std.i64.MAX, base)
+    if delta > max_d {
+        return .None
+    }
+    if base < 0 {
+        let neg_mag = (-(base + 1)).to_u64() + 1u64
+        if delta >= neg_mag {
+            return .Some((delta - neg_mag).to_i64())
+        } else {
+            let rem = neg_mag - delta
+            return .Some(-((rem - 1u64).to_i64()) - 1)
+        }
+    }
+    .Some(base + delta.to_i64())
+}
+
+priv fn sub_i64_u64_checked(base: i64, delta: u64) -> Option<i64> {
+    let max_d = diff_i64_u64(base, std.i64.MIN)
+    if delta > max_d {
+        return .None
+    }
+    if base >= 0 {
+        let pos_mag = base.to_u64()
+        if delta <= pos_mag {
+            return .Some((pos_mag - delta).to_i64())
+        } else {
+            let rem = delta - pos_mag
+            return .Some(-((rem - 1u64).to_i64()) - 1)
+        }
+    }
+    .Some(base - delta.to_i64())
+}
+
+priv fn weekday_to_cron(w: std.time.Weekday) -> u8 {
+    match w {
+        .Sun => 0u8,
+        .Mon => 1u8,
+        .Tue => 2u8,
+        .Wed => 3u8,
+        .Thu => 4u8,
+        .Fri => 5u8,
+        .Sat => 6u8,
+    }
+}
+
+priv fn day_matches(year: i32, month: u8, day: u8, doms: u32, dows: u8, dom_star: bool, dow_star: bool) -> bool {
+    if month < 1u8 || month > 12u8 || day < 1u8 || day > 31u8 {
+        return false
+    }
+    let dom_match = ((doms >> day.to_u32()) & 1u32) != 0u32
+    let dt = std.time.Date { year, month, day }
+    let dow = weekday_to_cron(std.time.weekday(dt))
+    let dow_match = ((dows >> dow) & 1u8) != 0u8
+    if dom_star || dow_star {
+        dom_match && dow_match
+    } else {
+        dom_match || dow_match
+    }
+}
+
+priv fn find_next_matching_wall_minute(
+    mins: u64,
+    hours: u32,
+    doms: u32,
+    months: u16,
+    dows: u8,
+    dom_star: bool,
+    dow_star: bool,
+    start_year: i32,
+    start_month: u8,
+    start_day: u8,
+    start_hour: u8,
+    start_minute: u8,
+    year_limit: i32,
+) -> Option<(i32, u8, u8, u8, u8)> {
+    let year = start_year
+    let month = start_month
+    let day = start_day
+    let hour = start_hour
+    let minute = start_minute
+
+    loop {
+        if year > year_limit {
+            return .None
+        }
+
+        // 1. Month (1..=12)
+        if month < 1u8 || month > 12u8 {
+            return .None
+        }
+        if ((months >> month.to_u16()) & 1u16) == 0u16 {
+            let found_month = false
+            let m = month + 1u8
+            while m <= 12u8 {
+                if ((months >> m.to_u16()) & 1u16) != 0u16 {
+                    month = m
+                    day = 1u8
+                    hour = 0u8
+                    minute = 0u8
+                    found_month = true
+                    break
+                }
+                m += 1u8
+            }
+            if !found_month {
+                if year >= year_limit {
+                    return .None
+                }
+                year += 1
+                month = 1u8
+                day = 1u8
+                hour = 0u8
+                minute = 0u8
+            }
+            continue
+        }
+
+        // 2. Day of month (1..=days_in_month)
+        let .Some(m_ref) = std.time.Month.check(month) else {
+            return .None
+        }
+        let dim = std.time.days_in_month(year, m_ref)
+        if day > dim {
+            if month == 12u8 {
+                if year >= year_limit {
+                    return .None
+                }
+                year += 1
+                month = 1u8
+            } else {
+                month += 1u8
+            }
+            day = 1u8
+            hour = 0u8
+            minute = 0u8
+            continue
+        }
+        if !day_matches(year, month, day, doms, dows, dom_star, dow_star) {
+            let found_day = false
+            let d = day + 1u8
+            while d <= dim {
+                if day_matches(year, month, d, doms, dows, dom_star, dow_star) {
+                    day = d
+                    hour = 0u8
+                    minute = 0u8
+                    found_day = true
+                    break
+                }
+                d += 1u8
+            }
+            if !found_day {
+                if month == 12u8 {
+                    if year >= year_limit {
+                        return .None
+                    }
+                    year += 1
+                    month = 1u8
+                } else {
+                    month += 1u8
+                }
+                day = 1u8
+                hour = 0u8
+                minute = 0u8
+            }
+            continue
+        }
+
+        // 3. Hour (0..=23)
+        if hour >= 24u8 || ((hours >> hour.to_u32()) & 1u32) == 0u32 {
+            let found_hour = false
+            let h = hour + 1u8
+            while h < 24u8 {
+                if ((hours >> h.to_u32()) & 1u32) != 0u32 {
+                    hour = h
+                    minute = 0u8
+                    found_hour = true
+                    break
+                }
+                h += 1u8
+            }
+            if !found_hour {
+                day += 1u8
+                hour = 0u8
+                minute = 0u8
+            }
+            continue
+        }
+
+        // 4. Minute (0..=59)
+        if minute >= 60u8 || ((mins >> minute.to_u64()) & 1u64) == 0u64 {
+            let found_min = false
+            let mi = minute + 1u8
+            while mi < 60u8 {
+                if ((mins >> mi.to_u64()) & 1u64) != 0u64 {
+                    minute = mi
+                    found_min = true
+                    break
+                }
+                mi += 1u8
+            }
+            if !found_min {
+                hour += 1u8
+                minute = 0u8
+                if hour >= 24u8 {
+                    day += 1u8
+                    hour = 0u8
+                }
+            }
+            continue
+        }
+
+        return .Some((year, month, day, hour, minute))
+    }
+}
+
+priv fn find_gap_transition_secs(tz: time.TimeZone, local_secs: i64, before_off: i32, after_off: i32) -> i64 {
+    let b_off = before_off.to_i64()
+    let a_off = after_off.to_i64()
+    let lo = local_secs - a_off
+    let hi = local_secs - b_off
+    if hi <= lo {
+        return hi
+    }
+    // Fast path: gap start minute (e.g. 02:00 on a 02:00->03:00 spring-forward)
+    if tz.offset_at(hi - 1).offset_secs == before_off && tz.offset_at(hi).offset_secs == after_off {
+        return hi
+    }
+    let l = lo
+    let r = hi
+    while r - l > 1 {
+        let mid = l + (r - l) / 2
+        if tz.offset_at(mid).offset_secs == before_off {
+            l = mid
+        } else {
+            r = mid
+        }
+    }
+    r
+}
+
+priv fn next_cron_fire_us(
+    mins: u64,
+    hours: u32,
+    doms: u32,
+    months: u16,
+    dows: u8,
+    dom_star: bool,
+    dow_star: bool,
+    tz: time.TimeZone,
+    after_us: i64,
+) -> Option<i64> {
+    if mins == 0u64 || hours == 0u32 || months == 0u16 {
+        return .None
+    }
+    if (dom_star && dows == 0u8) || (dow_star && doms == 0u32) || (!dom_star && !dow_star && doms == 0u32 && dows == 0u8) {
+        return .None
+    }
+
+    let after_secs = floor_div(after_us, US_PER_SEC)
+    let zi = tz.offset_at(after_secs)
+    let after_local_secs = after_secs + zi.offset_secs.to_i64()
+    let cur_min_idx = floor_div(after_local_secs, 60) + 1
+    let cur_days = floor_div(cur_min_idx, 1440)
+    if cur_days < std.time.CIVIL_MIN_DAY || cur_days > std.time.CIVIL_MAX_DAY {
+        return .None
+    }
+    let start_date = std.time.civil_from_days(cur_days)
+    let min_of_day = cur_min_idx - cur_days * 1440
+
+    let year = start_date.year
+    let month: u8 = start_date.month
+    let day: u8 = start_date.day
+    let hour = (min_of_day / 60).to_u8()
+    let minute = (min_of_day % 60).to_u8()
+
+    if year > std.i32.MAX - 8 {
+        return .None
+    }
+    let year_limit = year + 8
+
+    for _ in 0u64..200_000u64 {
+        let matched = find_next_matching_wall_minute(
+            mins, hours, doms, months, dows, dom_star, dow_star,
+            year, month, day, hour, minute, year_limit,
+        )
+        let (y, mo, d, h, mi) = match matched {
+            .None => return .None,
+            .Some(t) => t,
+        }
+        if mo < 1u8 || mo > 12u8 || d < 1u8 || d > 31u8 {
+            return .None
+        }
+        let date = std.time.Date { year: y, month: mo, day: d }
+        let local_secs = std.time.days_from_civil(date) * 86400 + h.to_i64() * 3600 + mi.to_i64() * 60
+
+        let utc_secs = match tz.resolve_local(local_secs) {
+            .Unique(z) => local_secs - z.offset_secs.to_i64(),
+            .Ambiguous { earlier, later: _ } => local_secs - earlier.offset_secs.to_i64(),
+            .Gap { before, after, gap_secs: _ } => find_gap_transition_secs(tz, local_secs, before.offset_secs, after.offset_secs),
+        }
+
+        if utc_secs > std.i64.MAX / US_PER_SEC || utc_secs < std.i64.MIN / US_PER_SEC {
+            return .None
+        }
+        let cand_us = utc_secs * US_PER_SEC
+        if cand_us > after_us {
+            return .Some(cand_us)
+        }
+
+        // Candidate was suppressed (e.g., we started inside the second copy of a fall-back fold).
+        // Advance wall clock by 1 minute and keep searching.
+        let next_min_idx = floor_div(local_secs, 60) + 1
+        let next_days = floor_div(next_min_idx, 1440)
+        if next_days < std.time.CIVIL_MIN_DAY || next_days > std.time.CIVIL_MAX_DAY {
+            return .None
+        }
+        let nd = std.time.civil_from_days(next_days)
+        let n_mod = next_min_idx - next_days * 1440
+        year = nd.year
+        let n_month: u8 = nd.month
+        let n_day: u8 = nd.day
+        month = n_month
+        day = n_day
+        hour = (n_mod / 60).to_u8()
+        minute = (n_mod % 60).to_u8()
+    }
+    .None
+}
+
+pub fn next_fire_us(sched: ParsedSchedule, tz: time.TimeZone, after_us: i64, anchor_us: i64) -> Option<i64> {
+    match sched {
+        .Every { interval_us } => {
+            if interval_us <= 0 {
+                return .None
+            }
+            if after_us < anchor_us {
+                return add_i64_u64_checked(anchor_us, interval_us.to_u64())
+            }
+            let diff_u = diff_i64_u64(after_us, anchor_us)
+            let iv_u = interval_us.to_u64()
+            let periods = diff_u / iv_u
+            let max_delta = diff_i64_u64(std.i64.MAX, anchor_us)
+            if periods >= (MAX_I64_U64 / iv_u) || periods >= (max_delta / iv_u) {
+                return .None
+            }
+            let delta = (periods + 1u64) * iv_u
+            let cand = add_i64_u64_checked(anchor_us, delta)
+            match cand {
+                .Some(c) if c > after_us => .Some(c),
+                _ => .None,
+            }
+        },
+        .Cron { mins, hours, doms, months, dows, dom_star, dow_star } => {
+            next_cron_fire_us(mins, hours, doms, months, dows, dom_star, dow_star, tz, after_us)
+        },
+    }
+}
+
+priv fn same_wall_minute(tz: time.TimeZone, a_us: i64, b_us: i64) -> bool {
+    let a_secs = floor_div(a_us, US_PER_SEC)
+    let b_secs = floor_div(b_us, US_PER_SEC)
+    let a_local = a_secs + tz.offset_at(a_secs).offset_secs.to_i64()
+    let b_local = b_secs + tz.offset_at(b_secs).offset_secs.to_i64()
+    floor_div(a_local, 60) == floor_div(b_local, 60)
+}
+
+pub fn next_fire_distinct_us(sched: ParsedSchedule, tz: time.TimeZone, after_us: i64, anchor_us: i64, last_us: Option<i64>) -> Option<i64> {
+    let cand = match next_fire_us(sched, tz, after_us, anchor_us) {
+        .None => return .None,
+        .Some(t) => t,
+    }
+    match sched {
+        .Every { .. } => return .Some(cand),
+        .Cron { .. } => {},
+    }
+    match last_us {
+        .None => .Some(cand),
+        .Some(lu) => {
+            if same_wall_minute(tz, lu, cand) {
+                next_fire_us(sched, tz, cand, anchor_us)
+            } else {
+                .Some(cand)
+            }
+        },
+    }
+}
+
+priv fn latest_cron_fire_us(
+    sched: ParsedSchedule,
+    tz: time.TimeZone,
+    first_us: i64,
+    anchor_us: i64,
+    base_us: i64,
+    now_us: i64,
+) -> Option<i64> {
+    let span_u = diff_i64_u64(now_us, first_us)
+    let window_u: u64 = US_PER_HOUR.to_u64()
+    loop {
+        let start_us: i64 = first_us
+        let best_opt: Option<i64> = .Some(first_us)
+        if window_u < span_u {
+            match sub_i64_u64_checked(now_us, window_u) {
+                .Some(s) if s > first_us => {
+                    start_us = s
+                    best_opt = .None
+                },
+                _ => {},
+            }
+        }
+        let cursor = start_us
+        let steps: i64 = 0
+        loop {
+            if steps >= MAX_CATCH_UP_WINDOW {
+                return .None
+            }
+            let next = match next_fire_distinct_us(sched, tz, cursor, anchor_us, .Some(base_us)) {
+                .None => break,
+                .Some(t) => t,
+            }
+            if next > now_us {
+                break
+            }
+            best_opt = .Some(next)
+            cursor = next
+            steps += 1
+        }
+        if best_opt is .Some(best) {
+            return .Some(best)
+        }
+        if window_u >= span_u || window_u > (std.u64.MAX / 8u64) {
+            window_u = span_u
+        } else {
+            window_u = window_u * 8u64
+        }
+    }
+}
+
+pub fn find_overdue(
+    sched: ParsedSchedule,
+    tz: time.TimeZone,
+    base_us: i64,
+    anchor_us: i64,
+    now_us: i64,
+    count_all: bool,
+) -> Option<OverdueResult> {
+    let first = match next_fire_distinct_us(sched, tz, base_us, anchor_us, .Some(base_us)) {
+        .None => return .None,
+        .Some(t) => t,
+    }
+    if first >= now_us {
+        return .None
+    }
+    match sched {
+        .Every { interval_us } => {
+            let diff_u = diff_i64_u64(now_us, first)
+            let iv_u = interval_us.to_u64()
+            let steps = diff_u / iv_u
+            let latest = add_i64_u64_checked(first, steps * iv_u) ?? now_us
+            let (count, lower_bound) = if steps >= MAX_I64_U64 {
+                (std.i64.MAX, true)
+            } else {
+                ((steps + 1u64).to_i64(), false)
+            }
+            return .Some(OverdueResult { latest_us: latest, count, lower_bound })
+        },
+        .Cron { .. } => {},
+    }
+
+    let latest = match latest_cron_fire_us(sched, tz, first, anchor_us, base_us, now_us) {
+        .None => return .None,
+        .Some(t) => t,
+    }
+    if latest == first {
+        return .Some(OverdueResult { latest_us: latest, count: 1, lower_bound: false })
+    }
+    if !count_all {
+        return .Some(OverdueResult { latest_us: latest, count: 2, lower_bound: true })
+    }
+
+    let count: i64 = 0
+    let cursor = first
+    loop {
+        if cursor > now_us {
+            break
+        }
+        if count == MAX_CATCH_UP_COUNT {
+            return .Some(OverdueResult { latest_us: latest, count, lower_bound: true })
+        }
+        count += 1
+        if cursor == latest {
+            break
+        }
+        match next_fire_distinct_us(sched, tz, cursor, anchor_us, .Some(base_us)) {
+            .None => break,
+            .Some(n) => cursor = n,
+        }
+    }
+    .Some(OverdueResult { latest_us: latest, count, lower_bound: false })
+}

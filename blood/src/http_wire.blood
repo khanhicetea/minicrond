@@ -1,0 +1,1711 @@
+namespace minicrond.http_wire
+
+pub const MAX_URI_LEN: u64 = 2048
+pub const MAX_HEADER_BYTES: u64 = 32768
+pub const MAX_BODY_BYTES: u64 = 1048576
+pub const MAX_CLIENT_BODY_BYTES: u64 = 67108864
+
+pub const CONTENT_SECURITY_POLICY: str = "default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; worker-src 'none'"
+pub const CONTENT_SECURITY_POLICY_IFRAME: str = "default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; object-src 'none'; frame-src 'none'; form-action 'none'; worker-src 'none'"
+
+pub const DEFAULT_READ_SLOTS: i64 = 4
+pub const DEFAULT_READ_BUDGET_BYTES: i64 = 33554432
+pub const DEFAULT_READ_WORK_TIMEOUT_MS: i64 = 20000
+pub const LOG_PAGE_COST: i64 = 4194304
+pub const RAW_PAGE_COST: i64 = 4194304
+pub const METRICS_COST: i64 = 8388608
+pub const READ_ADMIT_WAIT_MS: i64 = 500
+
+@derive(Eq, Show)
+pub enum HttpParseError {
+    UriTooLong
+    HeadersTooLarge
+    BodyTooLarge
+    Malformed { message: str }
+    Io { code: i32 }
+}
+
+@derive(Eq, Show)
+pub struct BasePathError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub enum BasePathMatch {
+    Ok(str)
+    Redirect(str)
+    NotFound
+}
+
+@derive(Eq, Show)
+pub struct ReadBusyError {
+    pub message: str = "expensive reads are at capacity"
+}
+
+@derive(Eq, Show)
+pub enum ClientError {
+    InvalidUrl { message: str }
+    ConnectFailed { code: i32, target: str }
+    Io { code: i32, op: str }
+    MalformedResponse { message: str }
+    ResponseTooLarge
+}
+
+@derive(Eq)
+pub struct HttpRequest {
+    pub method: str
+    pub raw_target: str
+    pub path: str
+    pub query: str
+    pub headers: Map<str, str>
+    pub body: Vec<u8>
+    pub is_local: bool
+    pub keep_alive: bool
+}
+
+@derive(Eq)
+pub struct HttpResponse {
+    pub status: u16
+    pub content_type: str = "application/json"
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+}
+
+@derive(Eq)
+pub struct ClientResponse {
+    pub status: u16
+    pub headers: Map<str, str>
+    pub body: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// ASCII & URL helpers
+// ---------------------------------------------------------------------------
+
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+priv fn is_unreserved_url_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+pub fn url_encode_component(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if is_unreserved_url_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn url_decode_impl(s: str, plus_as_space: bool) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < n {
+            match (hex_val(s.byte(i + 1)), hex_val(s.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi << 4) | lo)
+                    i = i + 3
+                },
+                _ => {
+                    out.push_byte(b)
+                    i = i + 1
+                },
+            }
+        } else if plus_as_space && b == '+' {
+            out.push_byte(' ')
+            i = i + 1
+        } else {
+            out.push_byte(b)
+            i = i + 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn url_decode_component(s: str) -> str {
+    url_decode_impl(s, false)
+}
+
+priv fn url_decode_query(s: str) -> str {
+    url_decode_impl(s, true)
+}
+
+priv fn trim_ows(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n && (s.byte(start) == ' ' || s.byte(start) == '\t') {
+        start = start + 1
+    }
+    let end: u64 = n
+    while end > start && (s.byte(end - 1) == ' ' || s.byte(end - 1) == '\t') {
+        end = end - 1
+    }
+    let v: view str = s[start..end]
+    v.to_owned()
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, n_in: u64) {
+    let n = n_in
+    if n == 0 {
+        out.push_byte('0')
+        return
+    }
+    let hex = "0123456789abcdef"
+    let digits = [0u8; 16]
+    let count: u64 = 0
+    while n > 0 {
+        digits[count] = hex.byte(n & 15u64)
+        n = n >> 4
+        count = count + 1
+    }
+    while count > 0 {
+        count = count - 1
+        out.push_byte(digits[count])
+    }
+}
+
+priv fn parse_strict_u64(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0u64..s.len() {
+        let Some(d) = hex_val(s.byte(i)) else {
+            return .None
+        }
+        if acc > (std.u64.MAX >> 4) {
+            return .None
+        }
+        acc = (acc << 4) | d.to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn find_crlf(buf: [u8], from: u64) -> Option<u64> {
+    if buf.len < 2 || from + 1 >= buf.len {
+        return .None
+    }
+    let i = from
+    let limit = buf.len - 1
+    while i < limit {
+        if buf[i] == '\r' && buf[i + 1] == '\n' {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn find_crlf_crlf(buf: [u8], from: u64) -> Option<u64> {
+    if buf.len < 4 || from + 3 >= buf.len {
+        return .None
+    }
+    let i = from
+    let limit = buf.len - 3
+    while i < limit {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn slice_to_vec(data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(data.len)
+    b.push_bytes(data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn header_has_token(value: str, token_lower: str) -> bool {
+    let parts = value.split(",")
+    for p in parts {
+        if to_ascii_lower(trim_ows(p)) == token_lower {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// HttpRequest & ClientResponse methods
+// ---------------------------------------------------------------------------
+
+pub fn HttpRequest.header(req: HttpRequest, name: str) -> Option<str> {
+    let key = to_ascii_lower(name)
+    match req.headers.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn HttpRequest.query_param(req: HttpRequest, name: str) -> Option<str> {
+    if req.query.is_empty() {
+        return .None
+    }
+    let pairs = req.query.split("&")
+    for pair in pairs {
+        if pair.is_empty() {
+            continue
+        }
+        let eq_pos = pair.find("=") catch {
+            NotFound { .. } => {
+                if url_decode_query(pair) == name {
+                    return .Some("")
+                }
+                continue
+            }
+        }
+        let k_view: view str = pair[0..eq_pos]
+        let v_view: view str = pair[(eq_pos + 1)..pair.len()]
+        if url_decode_query(k_view.to_owned()) == name {
+            return .Some(url_decode_query(v_view.to_owned()))
+        }
+    }
+    .None
+}
+
+pub fn ClientResponse.header(resp: ClientResponse, name: str) -> Option<str> {
+    let key = to_ascii_lower(name)
+    match resp.headers.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Server Wire Parser
+// ---------------------------------------------------------------------------
+
+priv enum WireDecodeError {
+    TooLarge
+    Malformed { message: str }
+    Io { code: i32 }
+}
+
+priv fn read_more_into(fd: i32, mut buf: Vec<u8>, chunk_cap: u64) -> u64 needs { minicrond.posix.Raw } fails { WireDecodeError } {
+    let scratch = Vec.filled(chunk_cap, 0u8)
+    let n = minicrond.posix.Raw.fd_read(fd, mut scratch.items.slice_mut(0u64, chunk_cap))
+    if n < 0 {
+        fail WireDecodeError.Io { code: (-n).to_i32() }
+    }
+    if n == 0 {
+        return 0
+    }
+    let got = n.to_u64()
+    scratch.truncate(got)
+    Vec.append_copy(mut buf, scratch)
+    got
+}
+
+priv fn check_request_line_uri_limit(buf: [u8]) fails { HttpParseError } {
+    // Request line format: METHOD SP TARGET SP VERSION CRLF
+    // Find first space, then either second space or CRLF or end of buf
+    let sp1: u64 = 0
+    let found_sp1 = false
+    for i in 0u64..buf.len {
+        if buf[i] == '\r' || buf[i] == '\n' {
+            break
+        }
+        if buf[i] == ' ' {
+            sp1 = i
+            found_sp1 = true
+            break
+        }
+    }
+    if !found_sp1 {
+        return
+    }
+    let target_start = sp1 + 1
+    let target_end = buf.len
+    for i in target_start..buf.len {
+        if buf[i] == ' ' || buf[i] == '\r' || buf[i] == '\n' {
+            target_end = i
+            break
+        }
+    }
+    if target_end > target_start && (target_end - target_start) > MAX_URI_LEN {
+        fail HttpParseError.UriTooLong
+    }
+}
+
+priv fn decode_chunked_body(
+    fd: i32,
+    mut buf: Vec<u8>,
+    start_pos: u64,
+    max_bytes: u64,
+) -> (Vec<u8>, Vec<u8>) needs { minicrond.posix.Raw } fails { WireDecodeError } {
+    let pos = start_pos
+    let out = std.bytes.Bytes.new()
+    loop {
+        // Compact consumed prefix periodically so memory stays bounded
+        if pos >= 65536 {
+            let rem = slice_to_vec(buf.view_of()[pos..buf.len()])
+            buf = rem
+            pos = 0
+        }
+        // Find chunk size line ending in \r\n
+        let line_end: u64 = 0
+        loop {
+            match find_crlf(buf.view_of(), pos) {
+                .Some(idx) => {
+                    line_end = idx
+                    break
+                },
+                .None => {
+                    if buf.len() - pos > 4096 {
+                        fail WireDecodeError.Malformed { message: "chunk size line too long" }
+                    }
+                    let got = read_more_into(fd, mut buf, 4096u64)?
+                    if got == 0 {
+                        fail WireDecodeError.Malformed { message: "unexpected EOF in chunk size" }
+                    }
+                },
+            }
+        }
+        let line_str = std.text.from_utf8_slice(buf.view_of()[pos..line_end]) catch {
+            std.Malformed { .. } => fail WireDecodeError.Malformed { message: "invalid UTF-8 in chunk size" }
+        }
+        // Strip optional chunk extensions starting at ';'
+        let size_part = match try line_str.find(";") {
+            .Ok(semi) => {
+                let sv: view str = line_str[0..semi]
+                trim_ows(sv.to_owned())
+            },
+            .Err(_) => trim_ows(line_str),
+        }
+        let Some(chunk_size) = parse_hex_u64(size_part) else {
+            fail WireDecodeError.Malformed { message: "invalid chunk size" }
+        }
+        pos = line_end + 2
+        if chunk_size == 0 {
+            // Consume trailer section ending with empty line \r\n
+            let trailer_start = pos
+            loop {
+                if pos + 2 <= buf.len() && buf[pos] == '\r' && buf[pos + 1] == '\n' {
+                    pos = pos + 2
+                    break
+                }
+                match find_crlf_crlf(buf.view_of(), pos) {
+                    .Some(t_end) => {
+                        pos = t_end + 4
+                        break
+                    },
+                    .None => {
+                        if buf.len() - trailer_start > 16384 {
+                            fail WireDecodeError.Malformed { message: "chunk trailers too large" }
+                        }
+                        let got = read_more_into(fd, mut buf, 4096u64)?
+                        if got == 0 {
+                            fail WireDecodeError.Malformed { message: "unexpected EOF in chunk trailers" }
+                        }
+                    },
+                }
+            }
+            break
+        }
+        if chunk_size > max_bytes || out.len() > max_bytes - chunk_size {
+            fail WireDecodeError.TooLarge
+        }
+        let need_end = pos + chunk_size + 2
+        while buf.len() < need_end {
+            let want = need_end - buf.len()
+            let read_sz = if want < 4096 { 4096u64 } else if want > 65536 { 65536u64 } else { want }
+            let got = read_more_into(fd, mut buf, read_sz)?
+            if got == 0 {
+                fail WireDecodeError.Malformed { message: "unexpected EOF in chunk payload" }
+            }
+        }
+        out.push_bytes(buf.view_of()[pos..(pos + chunk_size)])
+        if buf[pos + chunk_size] != '\r' || buf[pos + chunk_size + 1] != '\n' {
+            fail WireDecodeError.Malformed { message: "missing CRLF after chunk payload" }
+        }
+        pos = need_end
+    }
+    let trailing = slice_to_vec(buf.view_of()[pos..buf.len()])
+    (std.bytes.Bytes.into_vec(move out), trailing)
+}
+
+priv fn parse_headers_block(
+    lines_bytes: [u8],
+) -> Map<str, str> fails { WireDecodeError } {
+    let headers: Map<str, str> = Map.new()
+    if lines_bytes.len == 0 {
+        return headers
+    }
+    let block = std.text.from_utf8_slice(lines_bytes) catch {
+        std.Malformed { .. } => fail WireDecodeError.Malformed { message: "invalid UTF-8 in headers" }
+    }
+    let lines = block.split("\r\n")
+    for line in lines {
+        if line.is_empty() {
+            continue
+        }
+        let colon = line.find(":") catch {
+            NotFound { .. } => fail WireDecodeError.Malformed { message: "malformed header line" }
+        }
+        if colon == 0 {
+            fail WireDecodeError.Malformed { message: "empty header name" }
+        }
+        let raw_name: view str = line[0..colon]
+        // Reject whitespace inside header name (RFC 9112 §5.1)
+        for i in 0u64..raw_name.len() {
+            let b = raw_name.byte(i)
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                fail WireDecodeError.Malformed { message: "whitespace in header name" }
+            }
+        }
+        let key = to_ascii_lower(raw_name.to_owned())
+        let raw_val: view str = line[(colon + 1)..line.len()]
+        let val = trim_ows(raw_val.to_owned())
+        match headers.get_view(key) {
+            .Some(existing) => {
+                if key == "content-length" {
+                    if existing.to_owned() != val {
+                        fail WireDecodeError.Malformed { message: "conflicting Content-Length headers" }
+                    }
+                } else {
+                    let combined = existing.to_owned()
+                    combined.push(", ")
+                    combined.push(val)
+                    headers.insert(move key, move combined)
+                }
+            },
+            .None => {
+                headers.insert(move key, move val)
+            },
+        }
+    }
+    headers
+}
+
+pub fn read_http_request(
+    fd: i32,
+    mut leftover: Vec<u8>,
+    is_local: bool,
+) -> Option<HttpRequest> needs { minicrond.posix.Raw } fails { HttpParseError } {
+    let buf = std.mem.take(mut leftover)
+    // Read header block up to \r\n\r\n
+    let hdr_end: u64 = 0
+    loop {
+        match find_crlf_crlf(buf.view_of(), 0u64) {
+            .Some(idx) => {
+                hdr_end = idx
+                break
+            },
+            .None => {
+                if buf.len() > MAX_HEADER_BYTES + 4 {
+                    check_request_line_uri_limit(buf.view_of())?
+                    fail HttpParseError.HeadersTooLarge
+                }
+                let got = read_more_into(fd, mut buf, 4096u64) catch {
+                    WireDecodeError.Io { code } => fail HttpParseError.Io { code },
+                    WireDecodeError.Malformed { message } => fail HttpParseError.Malformed { message },
+                    WireDecodeError.TooLarge => fail HttpParseError.HeadersTooLarge,
+                }
+                if got == 0 {
+                    if buf.is_empty() {
+                        return .None
+                    }
+                    fail HttpParseError.Malformed { message: "unexpected EOF before header end" }
+                }
+            },
+        }
+    }
+
+    // Check URI limit even when header block exceeds MAX_HEADER_BYTES
+    check_request_line_uri_limit(buf.view_of()[0..hdr_end])?
+    if hdr_end > MAX_HEADER_BYTES {
+        fail HttpParseError.HeadersTooLarge
+    }
+
+    // Split request line from header lines
+    let first_crlf = match find_crlf(buf.view_of()[0..hdr_end], 0u64) {
+        .Some(idx) => idx,
+        .None => hdr_end,
+    }
+    let req_line = std.text.from_utf8_slice(buf.view_of()[0..first_crlf]) catch {
+        std.Malformed { .. } => fail HttpParseError.Malformed { message: "invalid UTF-8 in request line" }
+    }
+    let sp1 = req_line.find(" ") catch {
+        NotFound { .. } => fail HttpParseError.Malformed { message: "malformed request line" }
+    }
+    let sp2 = req_line.find_from(" ", sp1 + 1) catch {
+        NotFound { .. } => fail HttpParseError.Malformed { message: "malformed request line" }
+    }
+    let method_v: view str = req_line[0..sp1]
+    let target_v: view str = req_line[(sp1 + 1)..sp2]
+    let version_v: view str = req_line[(sp2 + 1)..req_line.len()]
+    let method = method_v.to_owned()
+    let raw_target = target_v.to_owned()
+    let version = version_v.to_owned()
+
+    if method.is_empty() || raw_target.is_empty() {
+        fail HttpParseError.Malformed { message: "empty method or request target" }
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        fail HttpParseError.Malformed { message: "unsupported HTTP version: $version" }
+    }
+    if raw_target.len() > MAX_URI_LEN {
+        fail HttpParseError.UriTooLong
+    }
+
+    let path = ""
+    let query = ""
+    match try raw_target.find("?") {
+        .Ok(qpos) => {
+            let pv: view str = raw_target[0..qpos]
+            let qv: view str = raw_target[(qpos + 1)..raw_target.len()]
+            path = url_decode_component(pv.to_owned())
+            query = qv.to_owned()
+        },
+        .Err(_) => {
+            path = url_decode_component(raw_target)
+        },
+    }
+
+    let headers_start = if first_crlf < hdr_end { first_crlf + 2 } else { hdr_end }
+    let headers = parse_headers_block(buf.view_of()[headers_start..hdr_end]) catch {
+        WireDecodeError.Malformed { message } => fail HttpParseError.Malformed { message },
+        WireDecodeError.Io { code } => fail HttpParseError.Io { code },
+        WireDecodeError.TooLarge => fail HttpParseError.HeadersTooLarge,
+    }
+
+    let keep_alive = if version == "HTTP/1.1" {
+        match headers.get_view("connection") {
+            .Some(c) => !header_has_token(c.to_owned(), "close"),
+            .None => true,
+        }
+    } else {
+        match headers.get_view("connection") {
+            .Some(c) => header_has_token(c.to_owned(), "keep-alive"),
+            .None => false,
+        }
+    }
+
+    let body_start = hdr_end + 4
+    let has_te = headers.contains("transfer-encoding")
+    let has_cl = headers.contains("content-length")
+
+    if has_te && has_cl {
+        fail HttpParseError.Malformed { message: "both Transfer-Encoding and Content-Length present" }
+    }
+
+    let body: Vec<u8> = []
+    if has_te {
+        let te_val = match headers.get_view("transfer-encoding") {
+            .Some(v) => v.to_owned(),
+            .None => "",
+        }
+        if !header_has_token(te_val, "chunked") {
+            fail HttpParseError.Malformed { message: "unsupported Transfer-Encoding" }
+        }
+        let (decoded, rem) = decode_chunked_body(fd, mut buf, body_start, MAX_BODY_BYTES) catch {
+            WireDecodeError.TooLarge => fail HttpParseError.BodyTooLarge,
+            WireDecodeError.Malformed { message } => fail HttpParseError.Malformed { message },
+            WireDecodeError.Io { code } => fail HttpParseError.Io { code },
+        }
+        body = decoded
+        leftover = rem
+    } else if has_cl {
+        let cl_str = match headers.get_view("content-length") {
+            .Some(v) => v.to_owned(),
+            .None => "",
+        }
+        let Some(cl) = parse_strict_u64(cl_str) else {
+            fail HttpParseError.Malformed { message: "invalid Content-Length" }
+        }
+        if cl > MAX_BODY_BYTES {
+            fail HttpParseError.BodyTooLarge
+        }
+        let need_end = body_start + cl
+        while buf.len() < need_end {
+            let want = need_end - buf.len()
+            let read_sz = if want < 4096 { 4096u64 } else if want > 65536 { 65536u64 } else { want }
+            let got = read_more_into(fd, mut buf, read_sz) catch {
+                WireDecodeError.Io { code } => fail HttpParseError.Io { code },
+                WireDecodeError.Malformed { message } => fail HttpParseError.Malformed { message },
+                WireDecodeError.TooLarge => fail HttpParseError.BodyTooLarge,
+            }
+            if got == 0 {
+                fail HttpParseError.Malformed { message: "unexpected EOF in request body" }
+            }
+        }
+        body = slice_to_vec(buf.view_of()[body_start..need_end])
+        leftover = slice_to_vec(buf.view_of()[need_end..buf.len()])
+    } else {
+        leftover = slice_to_vec(buf.view_of()[body_start..buf.len()])
+    }
+
+    .Some(HttpRequest {
+        method,
+        raw_target,
+        path,
+        query,
+        headers,
+        body,
+        is_local,
+        keep_alive,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Server Wire Writer & Response Builders
+// ---------------------------------------------------------------------------
+
+pub fn status_reason(status: u16) -> str {
+    match status {
+        200u16 => "OK",
+        202u16 => "Accepted",
+        204u16 => "No Content",
+        301u16 => "Moved Permanently",
+        304u16 => "Not Modified",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        409u16 => "Conflict",
+        412u16 => "Precondition Failed",
+        413u16 => "Content Too Large",
+        414u16 => "URI Too Long",
+        422u16 => "Unprocessable Entity",
+        429u16 => "Too Many Requests",
+        431u16 => "Request Header Fields Too Large",
+        500u16 => "Internal Server Error",
+        502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable",
+        _ => "Unknown",
+    }
+}
+
+pub fn resp_json(status: u16, json_str: str) -> HttpResponse {
+    HttpResponse {
+        status,
+        content_type: "application/json",
+        headers: [],
+        body: std.bytes.of_str(json_str),
+    }
+}
+
+pub fn resp_error_json(status: u16, code: str, message: str) -> HttpResponse {
+    let out = std.bytes.Bytes.with_capacity(64 + code.len() + message.len())
+    out.push_str("{\"error\":{\"code\":")
+    minicrond.model.push_json_str_go(mut out, code)
+    out.push_str(",\"message\":")
+    minicrond.model.push_json_str_go(mut out, message)
+    out.push_str("}}")
+    HttpResponse {
+        status,
+        content_type: "application/json",
+        headers: [],
+        body: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+pub fn resp_error_details_json(status: u16, code: str, message: str, details_json: str) -> HttpResponse {
+    if details_json.is_empty() {
+        return resp_error_json(status, code, message)
+    }
+    let out = std.bytes.Bytes.with_capacity(80 + code.len() + message.len() + details_json.len())
+    out.push_str("{\"error\":{\"code\":")
+    minicrond.model.push_json_str_go(mut out, code)
+    out.push_str(",\"message\":")
+    minicrond.model.push_json_str_go(mut out, message)
+    out.push_str(",\"details\":")
+    out.push_str(details_json)
+    out.push_str("}}")
+    HttpResponse {
+        status,
+        content_type: "application/json",
+        headers: [],
+        body: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+pub fn resp_text(status: u16, text: str) -> HttpResponse {
+    HttpResponse {
+        status,
+        content_type: "text/plain; charset=utf-8",
+        headers: [],
+        body: std.bytes.of_str(text),
+    }
+}
+
+pub fn resp_bytes(status: u16, content_type: str, move bytes: Vec<u8>) -> HttpResponse {
+    HttpResponse {
+        status,
+        content_type: content_type.clone(),
+        headers: [],
+        body: move bytes,
+    }
+}
+
+priv fn push_security_headers(mut out: std.bytes.Bytes, allow_iframe: bool) {
+    out.push_str("X-Content-Type-Options: nosniff\r\n")
+    if !allow_iframe {
+        out.push_str("X-Frame-Options: DENY\r\n")
+    }
+    out.push_str("Referrer-Policy: no-referrer\r\n")
+    out.push_str("Content-Security-Policy: ")
+    if allow_iframe {
+        out.push_str(CONTENT_SECURITY_POLICY_IFRAME)
+    } else {
+        out.push_str(CONTENT_SECURITY_POLICY)
+    }
+    out.push_str("\r\n")
+}
+
+pub fn write_http_response(
+    fd: i32,
+    resp: HttpResponse,
+    allow_iframe: bool,
+    keep_alive: bool,
+) needs { minicrond.posix.Raw } fails { minicrond.posix.PosixError } {
+    let has_content_type = false
+    let has_cache_control = false
+    let has_content_length = false
+    let has_connection = false
+    for h in resp.headers {
+        let k = to_ascii_lower(h.0)
+        if k == "content-type" {
+            has_content_type = true
+        } else if k == "cache-control" {
+            has_cache_control = true
+        } else if k == "content-length" {
+            has_content_length = true
+        } else if k == "connection" {
+            has_connection = true
+        }
+    }
+
+    let no_body = resp.status == 304u16 || resp.status == 204u16
+    let head = std.bytes.Bytes.with_capacity(512 + if no_body { 0u64 } else { resp.body.len() })
+    head.push_str("HTTP/1.1 ")
+    head.push_u64(resp.status.to_u64())
+    head.push_byte(' ')
+    head.push_str(status_reason(resp.status))
+    head.push_str("\r\n")
+
+    push_security_headers(mut head, allow_iframe)
+
+    if !has_content_type && !resp.content_type.is_empty() {
+        head.push_str("Content-Type: ")
+        head.push_str(resp.content_type)
+        head.push_str("\r\n")
+    }
+    if !has_cache_control && (resp.content_type == "application/json" || resp.content_type.starts_with("application/json;")) {
+        head.push_str("Cache-Control: no-store\r\n")
+    }
+    for h in resp.headers {
+        head.push_str(h.0)
+        head.push_str(": ")
+        head.push_str(h.1)
+        head.push_str("\r\n")
+    }
+    if !has_content_length && !no_body {
+        head.push_str("Content-Length: ")
+        head.push_u64(resp.body.len())
+        head.push_str("\r\n")
+    }
+    if !has_connection {
+        if keep_alive {
+            head.push_str("Connection: keep-alive\r\n")
+        } else {
+            head.push_str("Connection: close\r\n")
+        }
+    }
+    head.push_str("\r\n")
+    if !no_body && !resp.body.is_empty() {
+        head.push_bytes(resp.body.view_of())
+    }
+    minicrond.posix.write_all_fd(fd, head.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Helpers (Chunked + SSE)
+// ---------------------------------------------------------------------------
+
+pub fn write_chunked_head(
+    fd: i32,
+    status: u16,
+    content_type: str,
+    extra_headers: [(str, str)],
+    allow_iframe: bool,
+) needs { minicrond.posix.Raw } fails { minicrond.posix.PosixError } {
+    let head = std.bytes.Bytes.with_capacity(512)
+    head.push_str("HTTP/1.1 ")
+    head.push_u64(status.to_u64())
+    head.push_byte(' ')
+    head.push_str(status_reason(status))
+    head.push_str("\r\n")
+    push_security_headers(mut head, allow_iframe)
+    if !content_type.is_empty() {
+        head.push_str("Content-Type: ")
+        head.push_str(content_type)
+        head.push_str("\r\n")
+    }
+    head.push_str("Transfer-Encoding: chunked\r\n")
+    head.push_str("Connection: close\r\n")
+    for h in extra_headers {
+        head.push_str(h.0)
+        head.push_str(": ")
+        head.push_str(h.1)
+        head.push_str("\r\n")
+    }
+    head.push_str("\r\n")
+    minicrond.posix.write_all_fd(fd, head.view_of())?
+}
+
+pub fn write_chunk(fd: i32, data: [u8]) needs { minicrond.posix.Raw } fails { minicrond.posix.PosixError } {
+    if data.len == 0 {
+        return
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len + 24)
+    push_hex_u64(mut out, data.len)
+    out.push_str("\r\n")
+    out.push_bytes(data)
+    out.push_str("\r\n")
+    minicrond.posix.write_all_fd(fd, out.view_of())?
+}
+
+pub fn write_chunk_end(fd: i32) needs { minicrond.posix.Raw } fails { minicrond.posix.PosixError } {
+    let end_bytes = std.bytes.of_str("0\r\n\r\n")
+    minicrond.posix.write_all_fd(fd, end_bytes.view_of())?
+}
+
+pub fn write_sse_head(fd: i32, allow_iframe: bool) needs { minicrond.posix.Raw } fails { minicrond.posix.PosixError } {
+    let head = std.bytes.Bytes.with_capacity(512)
+    head.push_str("HTTP/1.1 200 OK\r\n")
+    push_security_headers(mut head, allow_iframe)
+    head.push_str("Content-Type: text/event-stream\r\n")
+    head.push_str("Cache-Control: no-cache, no-store\r\n")
+    head.push_str("Connection: close\r\n")
+    head.push_str("\r\n")
+    minicrond.posix.write_all_fd(fd, head.view_of())?
+}
+
+pub fn write_sse_event(fd: i32, id: str, event: str, data: str) needs { minicrond.posix.Raw } fails { minicrond.posix.PosixError } {
+    let out = std.bytes.Bytes.with_capacity(32 + id.len() + event.len() + data.len())
+    if !id.is_empty() {
+        out.push_str("id: ")
+        out.push_str(id)
+        out.push_byte('\n')
+    }
+    if !event.is_empty() {
+        out.push_str("event: ")
+        out.push_str(event)
+        out.push_byte('\n')
+    }
+    if data.is_empty() {
+        out.push_str("data: \n")
+    } else {
+        let lines = data.split("\n")
+        for line in lines {
+            out.push_str("data: ")
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+    }
+    out.push_byte('\n')
+    minicrond.posix.write_all_fd(fd, out.view_of())?
+}
+
+pub fn write_sse_heartbeat(fd: i32) needs { minicrond.posix.Raw } fails { minicrond.posix.PosixError } {
+    let hb = std.bytes.of_str(": heartbeat\n\n")
+    minicrond.posix.write_all_fd(fd, hb.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Base Path & Auth Helpers
+// ---------------------------------------------------------------------------
+
+pub fn validate_base_path(raw: str) -> str fails { BasePathError } {
+    let value = if raw.ends_with("/") {
+        let v: view str = raw[0..(raw.len() - 1)]
+        v.to_owned()
+    } else {
+        raw.clone()
+    }
+    if value.is_empty() {
+        return ""
+    }
+    if !value.starts_with("/") || value.contains("//") {
+        fail BasePathError { message: "MINICROND_BASE_PATH must be an absolute URL path" }
+    }
+    let rest: view str = value[1..value.len()]
+    let segments = rest.to_owned().split("/")
+    for seg in segments {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail BasePathError { message: "MINICROND_BASE_PATH must not contain dot segments" }
+        }
+        for i in 0u64..seg.len() {
+            let b = seg.byte(i)
+            if !is_unreserved_url_byte(b) {
+                fail BasePathError { message: "MINICROND_BASE_PATH contains an invalid URL path character" }
+            }
+        }
+    }
+    value
+}
+
+pub fn strip_base_path(base_path: str, req_path: str, query: str) -> BasePathMatch {
+    if base_path.is_empty() {
+        return .Ok(req_path.clone())
+    }
+    if req_path == base_path {
+        let loc = "$base_path/"
+        if !query.is_empty() {
+            loc.push("?")
+            loc.push(query)
+        }
+        return .Redirect(loc)
+    }
+    let prefix = "$base_path/"
+    if !req_path.starts_with(prefix) {
+        return .NotFound
+    }
+    let stripped: view str = req_path[base_path.len()..req_path.len()]
+    .Ok(stripped.to_owned())
+}
+
+pub fn allow_iframe_from_env(val: str) -> bool {
+    let norm = to_ascii_lower(val.trim())
+    match norm {
+        "" | "0" | "false" | "f" | "no" | "n" | "off" => false,
+        _ => true,
+    }
+}
+
+priv fn hex_decode_32(hex_str: str) -> Option<[u8; 32]> {
+    if hex_str.len() != 64 {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        let Some(hi) = hex_val(hex_str.byte(i * 2)) else { return .None }
+        let Some(lo) = hex_val(hex_str.byte(i * 2 + 1)) else { return .None }
+        out[i] = (hi << 4) | lo
+    }
+    .Some(out)
+}
+
+pub fn verify_bearer(auth_header: str, token_hash_hex: str) -> bool {
+    if !auth_header.starts_with("Bearer ") {
+        return false
+    }
+    let Some(expected) = hex_decode_32(token_hash_hex) else {
+        return false
+    }
+    let provided: view str = auth_header[7..auth_header.len()]
+    let pbytes = std.bytes.of_str(provided.to_owned())
+    let digest = std.crypto.sha256(pbytes.view_of())
+    minicrond.model.constant_time_eq(digest, expected)
+}
+
+pub fn generate_token() -> (str, str) needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    let token = std.enc.base64_str(raw.view_of(), std.enc.Base64.UrlNoPad)
+    let hash = minicrond.model.sha256_str_hex(token)
+    (token, hash)
+}
+
+pub fn token_fingerprint(hash: str) -> str {
+    if hash.len() < 12 {
+        return hash.clone()
+    }
+    let v: view str = hash[0..12]
+    v.to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// ADR-11 Expensive-Read Admission Gate
+// ---------------------------------------------------------------------------
+
+priv linear struct ReadGateState {
+    slots: i64
+    budget_bytes: i64
+    work_timeout_ms: i64
+    max_waiters: i64
+    max_downloads: i64
+    inflight: i64
+    downloads: i64
+    bytes: i64
+    waiting: i64
+    peak_bytes: i64
+    peak_inflight: i64
+    changed: std.sync.Shared<std.sync.WaitFlag>
+}
+
+pub linear struct ReadGate {
+    priv inner: std.sync.Shared<std.sync.Mutex<ReadGateState>>
+}
+
+pub linear struct ReadPermit {
+    pub cost_bytes: i64
+    pub download: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReadGateStats {
+    pub inflight: i64
+    pub downloads: i64
+    pub bytes: i64
+    pub waiting: i64
+    pub peak_bytes: i64
+    pub peak_inflight: i64
+}
+
+priv linear enum AcquireStep {
+    Admitted
+    Busy
+    Wait { flag: std.sync.Shared<std.sync.WaitFlag>, rem_ns: u64 }
+}
+
+priv fn release_wait_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move flag, { move f => std.sync.WaitFlag.close(move f) })
+}
+
+pub fn ReadGate.new(slots: i64, budget_bytes: i64, work_timeout_ms: i64) -> ReadGate {
+    let s = if slots <= 0 { DEFAULT_READ_SLOTS } else { slots }
+    let b = if budget_bytes <= 0 { DEFAULT_READ_BUDGET_BYTES } else { budget_bytes }
+    let t = if work_timeout_ms <= 0 { DEFAULT_READ_WORK_TIMEOUT_MS } else { work_timeout_ms }
+    let max_dl = if s - 1 > 1 { s - 1 } else { 1 }
+    let state = ReadGateState {
+        slots: s,
+        budget_bytes: b,
+        work_timeout_ms: t,
+        max_waiters: 4 * s,
+        max_downloads: max_dl,
+        inflight: 0,
+        downloads: 0,
+        bytes: 0,
+        waiting: 0,
+        peak_bytes: 0,
+        peak_inflight: 0,
+        changed: std.sync.Shared.new(std.sync.WaitFlag.new()),
+    }
+    ReadGate { inner: std.sync.Shared.new_mutex(move state) }
+}
+
+pub fn ReadGate.share(g: ReadGate) -> ReadGate {
+    ReadGate { inner: g.inner.share() }
+}
+
+pub fn ReadGate.release(move g: ReadGate) {
+    let ReadGate { inner } = g
+    std.sync.Shared.release_mutex_with(move inner, { move st =>
+        let ReadGateState { changed, .. } = st
+        release_wait_flag(move changed)
+    })
+}
+
+pub fn ReadGate.work_timeout_ms(g: ReadGate) -> i64 {
+    g.inner.with_mutex { mut st => st.work_timeout_ms }
+}
+
+pub fn ReadGate.stats(g: ReadGate) -> ReadGateStats {
+    g.inner.with_mutex { mut st =>
+        ReadGateStats {
+            inflight: st.inflight,
+            downloads: st.downloads,
+            bytes: st.bytes,
+            waiting: st.waiting,
+            peak_bytes: st.peak_bytes,
+            peak_inflight: st.peak_inflight,
+        }
+    }
+}
+
+pub fn ReadGate.acquire(
+    g: ReadGate,
+    cost_bytes: i64,
+    download: bool,
+    wait_ms: i64,
+) -> ReadPermit fails { ReadBusyError } {
+    let deadline_ns: u64 = if wait_ms > 0 {
+        let now = std.sync.wait_clock_ns()
+        let delta = wait_ms.to_u64() * 1000000u64
+        if now > std.u64.MAX - delta { std.u64.MAX } else { now + delta }
+    } else {
+        0u64
+    }
+    let waiting = false
+    loop {
+        let step = g.inner.with_mutex { mut st =>
+            if waiting {
+                st.waiting = st.waiting - 1
+                waiting = false
+            }
+            if download && st.downloads >= st.max_downloads {
+                return AcquireStep.Busy
+            }
+            if st.inflight < st.slots && (st.inflight == 0 || st.bytes + cost_bytes <= st.budget_bytes) {
+                st.inflight = st.inflight + 1
+                if download {
+                    st.downloads = st.downloads + 1
+                }
+                st.bytes = st.bytes + cost_bytes
+                if st.bytes > st.peak_bytes {
+                    st.peak_bytes = st.bytes
+                }
+                if st.inflight > st.peak_inflight {
+                    st.peak_inflight = st.inflight
+                }
+                return AcquireStep.Admitted
+            }
+            if wait_ms <= 0 || st.waiting >= st.max_waiters {
+                return AcquireStep.Busy
+            }
+            let now = std.sync.wait_clock_ns()
+            if now >= deadline_ns {
+                return AcquireStep.Busy
+            }
+            st.waiting = st.waiting + 1
+            waiting = true
+            AcquireStep.Wait { flag: st.changed.share(), rem_ns: deadline_ns - now }
+        }
+        match move step {
+            AcquireStep.Admitted => {
+                return ReadPermit { cost_bytes, download }
+            },
+            AcquireStep.Busy => {
+                fail ReadBusyError {}
+            },
+            AcquireStep.Wait { flag, rem_ns } => {
+                let signaled = flag.with { f => f.wait_timeout(rem_ns) }
+                release_wait_flag(move flag)
+                if !signaled {
+                    g.inner.with_mutex { mut st =>
+                        st.waiting = st.waiting - 1
+                    }
+                    fail ReadBusyError {}
+                }
+            },
+        }
+    }
+}
+
+pub fn ReadGate.release_permit(g: ReadGate, move permit: ReadPermit) {
+    let ReadPermit { cost_bytes: cost, download: dl } = permit
+    let old = g.inner.with_mutex { mut st =>
+        st.inflight = st.inflight - 1
+        if dl {
+            st.downloads = st.downloads - 1
+        }
+        st.bytes = st.bytes - cost
+        std.mem.replace(mut st.changed, std.sync.Shared.new(std.sync.WaitFlag.new()))
+    }
+    old.with { f => f.notify_all() }
+    release_wait_flag(move old)
+}
+
+// ---------------------------------------------------------------------------
+// Embedded SPA Assets Cache
+// ---------------------------------------------------------------------------
+
+priv struct CachedAsset {
+    body: Vec<u8>
+    gzip_body: Vec<u8>
+    etag: str
+    gzip_etag: str
+    content_type: str
+}
+
+pub struct AssetsCache {
+    pub index_html: str
+    priv assets: Map<str, CachedAsset>
+}
+
+pub fn accepts_gzip(header: str) -> bool {
+    if header.is_empty() {
+        return false
+    }
+    let encodings = header.split(",")
+    for enc in encodings {
+        let trimmed = enc.trim()
+        let parts = trimmed.split(";")
+        if parts.is_empty() {
+            continue
+        }
+        if to_ascii_lower(parts[0].trim()) != "gzip" {
+            continue
+        }
+        let i: u64 = 1
+        while i < parts.len() {
+            let param = parts[i].trim()
+            match try param.find("=") {
+                .Ok(eq) => {
+                    let kv: view str = param[0..eq]
+                    let vv: view str = param[(eq + 1)..param.len()]
+                    if to_ascii_lower(kv.to_owned().trim()) == "q" {
+                        let q = std.num.parse_f64(vv.to_owned().trim()) catch {
+                            std.Malformed { .. } => return false,
+                        }
+                        return q > 0.0
+                    }
+                },
+                .Err(_) => {},
+            }
+            i = i + 1
+        }
+        return true
+    }
+    false
+}
+
+priv fn make_cached_asset(move body: Vec<u8>, content_type: str) -> CachedAsset {
+    let hash = minicrond.model.sha256_hex(body.view_of())
+    let short_hash: view str = hash[0..16]
+    let sh = short_hash.to_owned()
+    let etag = "\"$sh\""
+    let gzip_etag = "\"$sh-gzip\""
+    let gzip_body = std.compress.gzip.compress(body.view_of())
+    CachedAsset {
+        body: move body,
+        gzip_body,
+        etag,
+        gzip_etag,
+        content_type: content_type.clone(),
+    }
+}
+
+pub fn AssetsCache.load() -> AssetsCache needs { minicrond.posix.Raw } {
+    let idx_bytes = minicrond.posix.asset_index_html()
+    let index_html = std.text.from_utf8(idx_bytes) ?? ""
+    let js_bytes = minicrond.posix.asset_app_js()
+    let css_bytes = minicrond.posix.asset_style_css()
+    let assets: Map<str, CachedAsset> = Map.new()
+    assets.insert("app-CSnE2LGD.js", make_cached_asset(move js_bytes, "text/javascript; charset=utf-8"))
+    assets.insert("style-DdS6WqDP.css", make_cached_asset(move css_bytes, "text/css; charset=utf-8"))
+    AssetsCache { index_html, assets }
+}
+
+pub fn AssetsCache.serve_asset(
+    cache: AssetsCache,
+    name: str,
+    accept_encoding: str,
+    if_none_match: str,
+) -> Option<HttpResponse> {
+    if !name.ends_with(".js") && !name.ends_with(".css") {
+        return .None
+    }
+    let Some(asset) = cache.assets.get_view(name) else {
+        return .None
+    }
+    let use_gzip = !asset.gzip_body.is_empty() && accepts_gzip(accept_encoding)
+    let etag = if use_gzip { asset.gzip_etag.clone() } else { asset.etag.clone() }
+    let headers: Vec<(str, str)> = [
+        ("Cache-Control", "public, max-age=31536000, immutable"),
+        ("Vary", "Accept-Encoding"),
+    ]
+    if use_gzip {
+        headers.push(("Content-Encoding", "gzip"))
+    }
+    headers.push(("ETag", etag.clone()))
+    if if_none_match == etag {
+        return .Some(HttpResponse {
+            status: 304u16,
+            content_type: asset.content_type.clone(),
+            headers,
+            body: [],
+        })
+    }
+    let body = if use_gzip {
+        slice_to_vec(asset.gzip_body.view_of())
+    } else {
+        slice_to_vec(asset.body.view_of())
+    }
+    .Some(HttpResponse {
+        status: 200u16,
+        content_type: asset.content_type.clone(),
+        headers,
+        body,
+    })
+}
+
+priv fn replace_first(s: str, from: str, to: str) -> str {
+    let pos = s.find(from) catch {
+        NotFound { .. } => return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() - from.len() + to.len())
+    let sb = std.bytes.of_str(s)
+    out.push_bytes(sb.view_of()[0..pos])
+    out.push_str(to)
+    out.push_bytes(sb.view_of()[(pos + from.len())..sb.len()])
+    out.to_str() ?? s.clone()
+}
+
+pub fn AssetsCache.render_index_html(cache: AssetsCache, base_path: str) -> Vec<u8> {
+    let base = "$base_path/"
+    let page = replace_first(cache.index_html, "<base href=\"/\" />", "<base href=\"$base\" />")
+    let page2 = page.replace("src=\"./", "src=\"assets/")
+    let page3 = page2.replace("href=\"./", "href=\"assets/")
+    std.bytes.of_str(page3)
+}
+
+pub fn AssetsCache.serve_ui_response(cache: AssetsCache, base_path: str) -> HttpResponse {
+    HttpResponse {
+        status: 200u16,
+        content_type: "text/html; charset=utf-8",
+        headers: [("Cache-Control", "no-cache")],
+        body: cache.render_index_html(base_path),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Client (Unix socket + TCP)
+// ---------------------------------------------------------------------------
+
+priv struct ParsedHttpUrl {
+    host: str
+    port: u16
+    host_header: str
+    prefix: str
+}
+
+priv fn parse_http_url(raw: str) -> ParsedHttpUrl fails { ClientError } {
+    if !raw.starts_with("http://") {
+        fail ClientError.InvalidUrl { message: "URL must start with http://" }
+    }
+    let rest_v: view str = raw[7..raw.len()]
+    let rest = rest_v.to_owned()
+    if rest.is_empty() {
+        fail ClientError.InvalidUrl { message: "empty host in URL" }
+    }
+    let authority = ""
+    let prefix = ""
+    match try rest.find("/") {
+        .Ok(slash) => {
+            let av: view str = rest[0..slash]
+            let pv: view str = rest[slash..rest.len()]
+            authority = av.to_owned()
+            prefix = pv.to_owned()
+        },
+        .Err(_) => {
+            authority = rest
+            prefix = ""
+        },
+    }
+    // Trim trailing slash from prefix
+    while prefix.ends_with("/") {
+        let pv: view str = prefix[0..(prefix.len() - 1)]
+        prefix = pv.to_owned()
+    }
+    if authority.is_empty() {
+        fail ClientError.InvalidUrl { message: "empty host in URL" }
+    }
+    let host = ""
+    let port: u16 = 80u16
+    if authority.starts_with("[") {
+        let rb = authority.find("]") catch {
+            NotFound { .. } => fail ClientError.InvalidUrl { message: "unterminated IPv6 host" }
+        }
+        let hv: view str = authority[1..rb]
+        host = hv.to_owned()
+        if rb + 1 < authority.len() {
+            if authority.byte(rb + 1) != ':' {
+                fail ClientError.InvalidUrl { message: "invalid port syntax after IPv6 host" }
+            }
+            let pv: view str = authority[(rb + 2)..authority.len()]
+            let Some(p) = parse_strict_u64(pv.to_owned()) else {
+                fail ClientError.InvalidUrl { message: "invalid port number" }
+            }
+            if p == 0 || p > 65535 {
+                fail ClientError.InvalidUrl { message: "port out of range" }
+            }
+            port = p.to_u16()
+        }
+    } else {
+        match try authority.find(":") {
+            .Ok(colon) => {
+                let hv: view str = authority[0..colon]
+                let pv: view str = authority[(colon + 1)..authority.len()]
+                host = hv.to_owned()
+                let Some(p) = parse_strict_u64(pv.to_owned()) else {
+                    fail ClientError.InvalidUrl { message: "invalid port number" }
+                }
+                if p == 0 || p > 65535 {
+                    fail ClientError.InvalidUrl { message: "port out of range" }
+                }
+                port = p.to_u16()
+            },
+            .Err(_) => {
+                host = authority.clone()
+            },
+        }
+    }
+    if host.is_empty() {
+        fail ClientError.InvalidUrl { message: "empty host in URL" }
+    }
+    ParsedHttpUrl { host, port, host_header: authority, prefix }
+}
+
+pub fn http_client_request(
+    unix_sock: str,
+    tcp_url: str,
+    base_path: str,
+    token: str,
+    method: str,
+    path_and_query: str,
+    body: [u8],
+    content_type: str,
+    timeout_ms: i32,
+) -> ClientResponse needs { minicrond.posix.Raw } fails { ClientError } {
+    let fd: i32 = -1
+    let host_header = ""
+    let prefix = ""
+    if !tcp_url.is_empty() {
+        let parsed = parse_http_url(tcp_url)?
+        host_header = parsed.host_header
+        prefix = parsed.prefix
+        let host_bytes = std.bytes.of_str(parsed.host)
+        fd = minicrond.posix.Raw.tcp_connect(host_bytes.view_of(), parsed.port, timeout_ms)
+        if fd < 0 {
+            fail ClientError.ConnectFailed { code: -fd, target: tcp_url.clone() }
+        }
+    } else {
+        if unix_sock.is_empty() {
+            fail ClientError.InvalidUrl { message: "neither unix_sock nor tcp_url provided" }
+        }
+        host_header = "minicrond"
+        prefix = base_path.clone()
+        while prefix.ends_with("/") {
+            let pv: view str = prefix[0..(prefix.len() - 1)]
+            prefix = pv.to_owned()
+        }
+        let sock_bytes = std.bytes.of_str(unix_sock)
+        fd = minicrond.posix.Raw.unix_connect(sock_bytes.view_of(), timeout_ms)
+        if fd < 0 {
+            fail ClientError.ConnectFailed { code: -fd, target: unix_sock.clone() }
+        }
+    }
+    defer {
+        let _ = minicrond.posix.Raw.fd_close(fd)
+    }
+
+    let req_path = if path_and_query.is_empty() {
+        "/"
+    } else if path_and_query.starts_with("/") {
+        path_and_query.clone()
+    } else {
+        "/$path_and_query"
+    }
+    let req_target = "$prefix$req_path"
+
+    let req = std.bytes.Bytes.with_capacity(256 + body.len)
+    req.push_str(method)
+    req.push_byte(' ')
+    req.push_str(req_target)
+    req.push_str(" HTTP/1.1\r\n")
+    req.push_str("Host: ")
+    req.push_str(host_header)
+    req.push_str("\r\n")
+    req.push_str("User-Agent: minicrond\r\n")
+    req.push_str("Connection: close\r\n")
+    if !token.is_empty() {
+        req.push_str("Authorization: Bearer ")
+        req.push_str(token)
+        req.push_str("\r\n")
+    }
+    if body.len > 0 {
+        if !content_type.is_empty() {
+            req.push_str("Content-Type: ")
+            req.push_str(content_type)
+            req.push_str("\r\n")
+        }
+        req.push_str("Content-Length: ")
+        req.push_u64(body.len)
+        req.push_str("\r\n")
+    } else if method == "POST" || method == "PUT" || method == "PATCH" {
+        req.push_str("Content-Length: 0\r\n")
+    }
+    req.push_str("\r\n")
+    if body.len > 0 {
+        req.push_bytes(body)
+    }
+
+    minicrond.posix.write_all_fd(fd, req.view_of()) catch {
+        minicrond.posix.PosixError { code, op } => fail ClientError.Io { code, op },
+    }
+
+    // Read response headers
+    let buf: Vec<u8> = []
+    let hdr_end: u64 = 0
+    loop {
+        match find_crlf_crlf(buf.view_of(), 0u64) {
+            .Some(idx) => {
+                hdr_end = idx
+                break
+            },
+            .None => {
+                if buf.len() > 65536 {
+                    fail ClientError.MalformedResponse { message: "response headers too large" }
+                }
+                let got = read_more_into(fd, mut buf, 4096u64) catch {
+                    WireDecodeError.Io { code } => fail ClientError.Io { code, op: "read" },
+                    WireDecodeError.Malformed { message } => fail ClientError.MalformedResponse { message },
+                    WireDecodeError.TooLarge => fail ClientError.ResponseTooLarge,
+                }
+                if got == 0 {
+                    fail ClientError.MalformedResponse { message: "unexpected EOF in response headers" }
+                }
+            },
+        }
+    }
+
+    let first_crlf = match find_crlf(buf.view_of()[0..hdr_end], 0u64) {
+        .Some(idx) => idx,
+        .None => hdr_end,
+    }
+    let status_line = std.text.from_utf8_slice(buf.view_of()[0..first_crlf]) catch {
+        std.Malformed { .. } => fail ClientError.MalformedResponse { message: "invalid UTF-8 in status line" }
+    }
+    let sp1 = status_line.find(" ") catch {
+        NotFound { .. } => fail ClientError.MalformedResponse { message: "malformed status line" }
+    }
+    let proto_v: view str = status_line[0..sp1]
+    if !proto_v.starts_with("HTTP/1.") {
+        fail ClientError.MalformedResponse { message: "unsupported response protocol" }
+    }
+    let after_sp1 = sp1 + 1
+    let code_end = match try status_line.find_from(" ", after_sp1) {
+        .Ok(sp2) => sp2,
+        .Err(_) => status_line.len(),
+    }
+    let code_v: view str = status_line[after_sp1..code_end]
+    let Some(status_u64) = parse_strict_u64(code_v.to_owned()) else {
+        fail ClientError.MalformedResponse { message: "invalid status code" }
+    }
+    if status_u64 < 100 || status_u64 > 599 {
+        fail ClientError.MalformedResponse { message: "status code out of range" }
+    }
+    let status = status_u64.to_u16()
+
+    let headers_start = if first_crlf < hdr_end { first_crlf + 2 } else { hdr_end }
+    let headers = parse_headers_block(buf.view_of()[headers_start..hdr_end]) catch {
+        WireDecodeError.Malformed { message } => fail ClientError.MalformedResponse { message },
+        WireDecodeError.Io { code } => fail ClientError.Io { code, op: "read" },
+        WireDecodeError.TooLarge => fail ClientError.ResponseTooLarge,
+    }
+
+    let body_start = hdr_end + 4
+    let resp_body: Vec<u8> = []
+    let no_body = method == "HEAD" || status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16)
+    if !no_body {
+        let is_chunked = match headers.get_view("transfer-encoding") {
+            .Some(te) => header_has_token(te.to_owned(), "chunked"),
+            .None => false,
+        }
+        if is_chunked {
+            let (decoded, _) = decode_chunked_body(fd, mut buf, body_start, MAX_CLIENT_BODY_BYTES) catch {
+                WireDecodeError.TooLarge => fail ClientError.ResponseTooLarge,
+                WireDecodeError.Malformed { message } => fail ClientError.MalformedResponse { message },
+                WireDecodeError.Io { code } => fail ClientError.Io { code, op: "read" },
+            }
+            resp_body = decoded
+        } else if headers.contains("content-length") {
+            let cl_str = match headers.get_view("content-length") {
+                .Some(v) => v.to_owned(),
+                .None => "",
+            }
+            let Some(cl) = parse_strict_u64(cl_str) else {
+                fail ClientError.MalformedResponse { message: "invalid Content-Length" }
+            }
+            if cl > MAX_CLIENT_BODY_BYTES {
+                fail ClientError.ResponseTooLarge
+            }
+            let need_end = body_start + cl
+            while buf.len() < need_end {
+                let want = need_end - buf.len()
+                let read_sz = if want < 4096 { 4096u64 } else if want > 65536 { 65536u64 } else { want }
+                let got = read_more_into(fd, mut buf, read_sz) catch {
+                    WireDecodeError.Io { code } => fail ClientError.Io { code, op: "read" },
+                    WireDecodeError.Malformed { message } => fail ClientError.MalformedResponse { message },
+                    WireDecodeError.TooLarge => fail ClientError.ResponseTooLarge,
+                }
+                if got == 0 {
+                    fail ClientError.MalformedResponse { message: "unexpected EOF in response body" }
+                }
+            }
+            resp_body = slice_to_vec(buf.view_of()[body_start..need_end])
+        } else {
+            // Read until EOF (Connection: close)
+            loop {
+                if buf.len() - body_start > MAX_CLIENT_BODY_BYTES {
+                    fail ClientError.ResponseTooLarge
+                }
+                let got = read_more_into(fd, mut buf, 8192u64) catch {
+                    WireDecodeError.Io { code } => fail ClientError.Io { code, op: "read" },
+                    WireDecodeError.Malformed { message } => fail ClientError.MalformedResponse { message },
+                    WireDecodeError.TooLarge => fail ClientError.ResponseTooLarge,
+                }
+                if got == 0 {
+                    break
+                }
+            }
+            if buf.len() - body_start > MAX_CLIENT_BODY_BYTES {
+                fail ClientError.ResponseTooLarge
+            }
+            resp_body = slice_to_vec(buf.view_of()[body_start..buf.len()])
+        }
+    }
+
+    ClientResponse {
+        status,
+        headers,
+        body: resp_body,
+    }
+}

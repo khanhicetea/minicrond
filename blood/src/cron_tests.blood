@@ -1,0 +1,558 @@
+namespace minicrond.cron
+
+priv fn utc_us(year: i32, month: u8, day: u8, hour: i64, minute: i64, second: i64) -> i64 {
+    if month < 1u8 || month > 12u8 || day < 1u8 || day > 31u8 {
+        return 0
+    }
+    let d = std.time.Date { year, month, day }
+    (std.time.days_from_civil(d) * 86400 + hour * 3600 + minute * 60 + second) * 1_000_000
+}
+
+priv fn assert_dur_err(s: str) {
+    let ok = try {
+        let _ = parse_go_duration_us(s)?
+        true
+    } catch {
+        CronError { .. } => false,
+    }
+    assert !ok
+}
+
+priv fn assert_sched_err(s: str) {
+    let ok = try {
+        let _ = parse_schedule(s)?
+        true
+    } catch {
+        CronError { .. } => false,
+    }
+    assert !ok
+}
+
+test "parse_go_duration_us valid and invalid" {
+    assert parse_go_duration_us("1000ns")? == 1
+    assert parse_go_duration_us("1us")? == 1
+    assert parse_go_duration_us("1µs")? == 1
+    assert parse_go_duration_us("1μs")? == 1
+    assert parse_go_duration_us("25ms")? == 25_000
+    assert parse_go_duration_us("1s")? == 1_000_000
+    assert parse_go_duration_us("1m")? == 60_000_000
+    assert parse_go_duration_us("1h")? == 3_600_000_000
+    assert parse_go_duration_us("1h30m")? == 5_400_000_000
+    assert parse_go_duration_us("1h30m45s500ms")? == 5_445_500_000
+    assert parse_go_duration_us("1.5s")? == 1_500_000
+    assert parse_go_duration_us(".5s")? == 500_000
+    assert parse_go_duration_us("1.s")? == 1_000_000
+    assert parse_go_duration_us("0.5h")? == 1_800_000_000
+    assert parse_go_duration_us("+2m30s")? == 150_000_000
+    assert parse_go_duration_us("2562047h47m16.854775807s")? == 9_223_372_036_854_775
+
+    // Invalid / non-positive / overflow
+    assert_dur_err("")
+    assert_dur_err("0")
+    assert_dur_err("0s")
+    assert_dur_err("+0s")
+    assert_dur_err("-0s")
+    assert_dur_err("-5s")
+    assert_dur_err("-1h")
+    assert_dur_err("500ns")
+    assert_dur_err("1")
+    assert_dur_err("s")
+    assert_dur_err(".")
+    assert_dur_err(".s")
+    assert_dur_err("1d")
+    assert_dur_err("1h 30m")
+    assert_dur_err(" 1s")
+    assert_dur_err("1s ")
+    assert_dur_err("1..2s")
+    assert_dur_err("9999999h")
+    assert_dur_err("2562047h47m16.854775808s")
+    assert_dur_err("9223372036854775808ns")
+}
+
+test "parse_schedule descriptors every and 5-field patterns" {
+    // @every
+    assert parse_schedule("@every 1s")? == ParsedSchedule.Every { interval_us: 1_000_000 }
+    assert parse_schedule("@every 30m")? == ParsedSchedule.Every { interval_us: 1_800_000_000 }
+    assert parse_schedule("@every 1h30m")? == ParsedSchedule.Every { interval_us: 5_400_000_000 }
+    assert_sched_err("@every 500ms")
+    assert_sched_err("@every 0s")
+    assert_sched_err("@every -1m")
+    assert_sched_err("@every ")
+    assert_sched_err("@every")
+    assert_sched_err("@unknown")
+    assert_sched_err("")
+
+    // Descriptors match equivalent 5-field cron
+    assert parse_schedule("@yearly")? == parse_schedule("0 0 1 1 *")?
+    assert parse_schedule("@annually")? == parse_schedule("0 0 1 1 *")?
+    assert parse_schedule("@monthly")? == parse_schedule("0 0 1 * *")?
+    assert parse_schedule("@weekly")? == parse_schedule("0 0 * * 0")?
+    assert parse_schedule("@daily")? == parse_schedule("0 0 * * *")?
+    assert parse_schedule("@midnight")? == parse_schedule("0 0 * * *")?
+    assert parse_schedule("@hourly")? == parse_schedule("0 * * * *")?
+
+    // Ranges, steps, lists, names, dow 7 == 0
+    let s1 = parse_schedule("*/15 1-3,12 1-15/5 JAN-MAR,dec MON-FRI,7")?
+    match s1 {
+        .Cron { mins, hours, doms, months, dows, dom_star, dow_star } => {
+            assert mins == ((1u64 << 0u64) | (1u64 << 15u64) | (1u64 << 30u64) | (1u64 << 45u64))
+            assert hours == ((1u32 << 1u32) | (1u32 << 2u32) | (1u32 << 3u32) | (1u32 << 12u32))
+            assert doms == ((1u32 << 1u32) | (1u32 << 6u32) | (1u32 << 11u32))
+            assert months == ((1u16 << 1u16) | (1u16 << 2u16) | (1u16 << 3u16) | (1u16 << 12u16))
+            // MON..FRI (1..5) + 7(=0, SUN)
+            assert dows == ((1u8 << 0u8) | (1u8 << 1u8) | (1u8 << 2u8) | (1u8 << 3u8) | (1u8 << 4u8) | (1u8 << 5u8))
+            assert !dom_star
+            assert !dow_star
+        },
+        .Every { .. } => assert false,
+    }
+
+    // dow 5-7 includes Fri(5), Sat(6), Sun(0)
+    let s2 = parse_schedule("0 0 * * 5-7")?
+    match s2 {
+        .Cron { dows, dom_star, dow_star, .. } => {
+            assert dows == ((1u8 << 5u8) | (1u8 << 6u8) | (1u8 << 0u8))
+            assert dom_star
+            assert !dow_star
+        },
+        .Every { .. } => assert false,
+    }
+
+    // */2 clears star bit in robfig/cron; */1 keeps star bit
+    let s3 = parse_schedule("0 0 */2 * */2")?
+    match s3 {
+        .Cron { dom_star, dow_star, .. } => {
+            assert !dom_star
+            assert !dow_star
+        },
+        .Every { .. } => assert false,
+    }
+    let s4 = parse_schedule("0 0 */1 * ?")?
+    match s4 {
+        .Cron { dom_star, dow_star, .. } => {
+            assert dom_star
+            assert dow_star
+        },
+        .Every { .. } => assert false,
+    }
+
+    // N/step -> N-max/step
+    let s5 = parse_schedule("50/5 * * * *")?
+    match s5 {
+        .Cron { mins, .. } => {
+            assert mins == ((1u64 << 50u64) | (1u64 << 55u64))
+        },
+        .Every { .. } => assert false,
+    }
+
+    // Invalid cron expressions
+    assert_sched_err("* * * *")
+    assert_sched_err("* * * * * *")
+    assert_sched_err("60 * * * *")
+    assert_sched_err("* 24 * * *")
+    assert_sched_err("* * 0 * *")
+    assert_sched_err("* * 32 * *")
+    assert_sched_err("* * * 0 *")
+    assert_sched_err("* * * 13 *")
+    assert_sched_err("* * * * 8")
+    assert_sched_err("*/0 * * * *")
+    assert_sched_err("5-2 * * * *")
+    assert_sched_err("1, * * * *")
+    assert_sched_err(",1 * * * *")
+    assert_sched_err("1,,2 * * * *")
+    assert_sched_err("1/2/3 * * * *")
+    assert_sched_err("1-2-3 * * * *")
+    assert_sched_err("* * * FOO *")
+    assert_sched_err("* * * * BAR")
+}
+
+test "schedule_hash matches sha256 with NUL separator" {
+    let h1 = schedule_hash("@every 30m", "UTC")
+    let h2 = schedule_hash("@every 30m", "UTC")
+    assert h1 == h2
+    assert h1 == "d49889b71c6aba259770b80a77489923c4ed5e8535cb615fdaef3f403c4333a6"
+    assert h1.len() == 64u64
+    // Different NUL boundary must differ
+    assert schedule_hash("a", "bc") != schedule_hash("ab", "c")
+    assert schedule_hash("0 2 * * *", "UTC") != schedule_hash("0 2 * * *", "America/New_York")
+}
+
+test "load_timezone utc and system zones" {
+    provide { std.sys.Host } {
+        let z_empty = load_timezone("")?
+        assert z_empty.offset_at(0).offset_secs == 0
+        let z_utc = load_timezone("UTC")?
+        assert z_utc.offset_at(0).offset_secs == 0
+        let ny = load_timezone("America/New_York")?
+        // 2026-01-15 is EST (-5h = -18000)
+        assert ny.offset_at(utc_us(2026, 1u8, 15u8, 12, 0, 0) / 1_000_000).offset_secs == -18000
+        // 2026-07-15 is EDT (-4h = -14400)
+        assert ny.offset_at(utc_us(2026, 7u8, 15u8, 12, 0, 0) / 1_000_000).offset_secs == -14400
+
+        let bad_ok = try {
+            let _ = load_timezone("Not/A_Real_Zone")?
+            true
+        } catch {
+            CronError { .. } => false,
+        }
+        assert !bad_ok
+    }
+}
+
+test "every interval grid alignment and overflow safety" {
+    let utc = time.TimeZone.utc()
+    let sched = parse_schedule("@every 30m")?
+    let anchor = utc_us(2026, 1u8, 1u8, 10, 0, 0)
+
+    // after < anchor -> anchor + interval
+    let before = utc_us(2026, 1u8, 1u8, 9, 0, 0)
+    assert next_fire_us(sched, utc, before, anchor) == .Some(utc_us(2026, 1u8, 1u8, 10, 30, 0))
+
+    // after == anchor -> anchor + interval
+    assert next_fire_us(sched, utc, anchor, anchor) == .Some(utc_us(2026, 1u8, 1u8, 10, 30, 0))
+
+    // after inside grid -> next grid boundary
+    assert next_fire_us(sched, utc, utc_us(2026, 1u8, 1u8, 10, 41, 0), anchor) == .Some(utc_us(2026, 1u8, 1u8, 11, 0, 0))
+    assert next_fire_us(sched, utc, utc_us(2026, 1u8, 2u8, 9, 59, 0), anchor) == .Some(utc_us(2026, 1u8, 2u8, 10, 0, 0))
+
+    // Overflow checks
+    let huge = ParsedSchedule.Every { interval_us: std.i64.MAX / 2 }
+    assert next_fire_us(huge, utc, std.i64.MAX - 10, anchor) == .None
+    let huge2 = ParsedSchedule.Every { interval_us: std.i64.MAX }
+    assert next_fire_us(huge2, utc, anchor, anchor) == .None
+}
+
+test "cron dom-or-dow semantics leap day and impossible date" {
+    let utc = time.TimeZone.utc()
+
+    // Both dom and dow non-star -> OR semantics: 15th OR Monday in Jan 2026.
+    // 2026-01-12 is Monday, 2026-01-15 is Thursday, 2026-01-19 is Monday.
+    let s_or = parse_schedule("0 0 15 * MON")?
+    let t0 = utc_us(2026, 1u8, 11u8, 0, 0, 0)
+    let f1 = next_fire_us(s_or, utc, t0, t0) ?? 0
+    assert f1 == utc_us(2026, 1u8, 12u8, 0, 0, 0)
+    let f2 = next_fire_us(s_or, utc, f1, t0) ?? 0
+    assert f2 == utc_us(2026, 1u8, 15u8, 0, 0, 0)
+    let f3 = next_fire_us(s_or, utc, f2, t0) ?? 0
+    assert f3 == utc_us(2026, 1u8, 19u8, 0, 0, 0)
+
+    // Leap day: 2024-02-29 -> 2028-02-29
+    let s_leap = parse_schedule("15 4 29 2 *")?
+    let l1 = next_fire_us(s_leap, utc, utc_us(2023, 12u8, 31u8, 23, 59, 0), 0) ?? 0
+    assert l1 == utc_us(2024, 2u8, 29u8, 4, 15, 0)
+    let l2 = next_fire_us(s_leap, utc, l1, 0) ?? 0
+    assert l2 == utc_us(2028, 2u8, 29u8, 4, 15, 0)
+
+    // Impossible date Feb 30 -> .None
+    let s_imp = parse_schedule("0 0 30 2 *")?
+    assert next_fire_us(s_imp, utc, utc_us(2026, 1u8, 1u8, 0, 0, 0), 0) == .None
+
+    // Year rollover from 2026-12-31 23:59 -> 2027-01-01 00:00
+    let s_hourly = parse_schedule("@hourly")?
+    assert next_fire_us(s_hourly, utc, utc_us(2026, 12u8, 31u8, 23, 59, 0), 0) == .Some(utc_us(2027, 1u8, 1u8, 0, 0, 0))
+    let s_yearly = parse_schedule("@yearly")?
+    assert next_fire_us(s_yearly, utc, utc_us(2026, 12u8, 31u8, 23, 59, 0), 0) == .Some(utc_us(2027, 1u8, 1u8, 0, 0, 0))
+}
+
+test "DST spring-forward gap America/New_York 2026-03-08" {
+    provide { std.sys.Host } {
+        let ny = load_timezone("America/New_York")?
+        // 2026-03-08: 02:00 EST -> 03:00 EDT at 07:00:00Z
+        let trans = utc_us(2026, 3u8, 8u8, 7, 0, 0)
+        let after = utc_us(2026, 3u8, 7u8, 17, 0, 0) // 2026-03-07 12:00 EST
+
+        // 0 2 * * * falls in gap -> fires once at 07:00Z (03:00 EDT)
+        let s_2am = parse_schedule("0 2 * * *")?
+        assert next_fire_us(s_2am, ny, after, after) == .Some(trans)
+        // Next fire after transition is 2026-03-09 02:00 EDT (06:00Z)
+        assert next_fire_us(s_2am, ny, trans, after) == .Some(utc_us(2026, 3u8, 9u8, 6, 0, 0))
+
+        // 30 2 * * * falls in gap -> also coalesces to 07:00Z
+        let s_230 = parse_schedule("30 2 * * *")?
+        assert next_fire_us(s_230, ny, after, after) == .Some(trans)
+
+        // 0 4 * * * unmatched in gap -> untouched 04:00 EDT (08:00Z)
+        let s_4am = parse_schedule("0 4 * * *")?
+        assert next_fire_us(s_4am, ny, after, after) == .Some(utc_us(2026, 3u8, 8u8, 8, 0, 0))
+
+        // */15 * * * * across gap: 01:45 EST (06:45Z) -> 03:00 EDT (07:00Z) -> 03:15 EDT (07:15Z)
+        let s_15 = parse_schedule("*/15 * * * *")?
+        let t_0145 = utc_us(2026, 3u8, 8u8, 6, 45, 0)
+        let g1 = next_fire_distinct_us(s_15, ny, t_0145, t_0145, .Some(t_0145)) ?? 0
+        assert g1 == trans
+        let g2 = next_fire_distinct_us(s_15, ny, g1, t_0145, .Some(g1)) ?? 0
+        assert g2 == utc_us(2026, 3u8, 8u8, 7, 15, 0)
+
+        // * * * * * across the entire 23-hour spring-forward day: 1380 fires (00:00..01:59 + 03:00..23:59)
+        let s_all = parse_schedule("* * * * *")?
+        let day_start = utc_us(2026, 3u8, 8u8, 5, 0, 0) // 00:00 EST
+        let day_end = utc_us(2026, 3u8, 9u8, 4, 0, 0)   // 2026-03-09 00:00 EDT
+        let cur = day_start - 1
+        let last: Option<i64> = .None
+        let count: i64 = 0
+        loop {
+            let nxt = next_fire_distinct_us(s_all, ny, cur, day_start, last) ?? day_end
+            if nxt >= day_end {
+                break
+            }
+            assert nxt > cur
+            count += 1
+            cur = nxt
+            last = .Some(nxt)
+        }
+        assert count == 23 * 60
+    }
+}
+
+test "DST fall-back fold America/New_York 2026-11-01" {
+    provide { std.sys.Host } {
+        let ny = load_timezone("America/New_York")?
+        // 2026-11-01: 01:00..01:59 repeats; first copy 05:00Z..05:59Z (EDT), second copy 06:00Z..06:59Z (EST), 02:00 EST = 07:00Z.
+        let after = utc_us(2026, 10u8, 31u8, 16, 0, 0) // 2026-10-31 12:00 EDT
+
+        // 0 1 * * * fires ONCE at first 01:00 (05:00Z), NOT at 06:00Z
+        let s_1am = parse_schedule("0 1 * * *")?
+        let first_1am = utc_us(2026, 11u8, 1u8, 5, 0, 0)
+        assert next_fire_us(s_1am, ny, after, after) == .Some(first_1am)
+        assert next_fire_us(s_1am, ny, first_1am, after) == .Some(utc_us(2026, 11u8, 2u8, 6, 0, 0))
+
+        // */15 1 * * * after 01:45 EDT (05:45Z) skips second copy -> next day 01:00 EST (06:00Z)
+        let s_15_1 = parse_schedule("*/15 1 * * *")?
+        let t_0145_edt = utc_us(2026, 11u8, 1u8, 5, 45, 0)
+        assert next_fire_distinct_us(s_15_1, ny, t_0145_edt, after, .Some(t_0145_edt)) == .Some(utc_us(2026, 11u8, 2u8, 6, 0, 0))
+
+        // Restart inside second copy (01:10 EST = 06:10Z) stays suppressed
+        let second_copy = utc_us(2026, 11u8, 1u8, 6, 10, 0)
+        let s_all = parse_schedule("* * * * *")?
+        assert next_fire_distinct_us(s_all, ny, second_copy, after, .Some(t_0145_edt)) == .Some(utc_us(2026, 11u8, 1u8, 7, 0, 0))
+        assert next_fire_distinct_us(s_15_1, ny, second_copy, after, .Some(t_0145_edt)) == .Some(utc_us(2026, 11u8, 2u8, 6, 0, 0))
+        let s_130 = parse_schedule("30 1 * * *")?
+        assert next_fire_distinct_us(s_130, ny, second_copy, after, .Some(t_0145_edt)) == .Some(utc_us(2026, 11u8, 2u8, 6, 30, 0))
+
+        // * * * * * across the entire 25-hour fall-back day: exactly 1440 fires, zero duplicate wall minutes
+        let day_start = utc_us(2026, 11u8, 1u8, 4, 0, 0) // 00:00 EDT
+        let day_end = utc_us(2026, 11u8, 2u8, 5, 0, 0)   // 2026-11-02 00:00 EST
+        let seen = Set.new<i64>()
+        let cur = day_start - 1
+        let last: Option<i64> = .None
+        let count: i64 = 0
+        loop {
+            let nxt = next_fire_distinct_us(s_all, ny, cur, day_start, last) ?? day_end
+            if nxt >= day_end {
+                break
+            }
+            assert nxt > cur
+            let secs = nxt / 1_000_000
+            let local_min = (secs + ny.offset_at(secs).offset_secs.to_i64()) / 60
+            assert !seen.contains(local_min)
+            let _ = seen.insert(local_min)
+            count += 1
+            cur = nxt
+            last = .Some(nxt)
+        }
+        assert count == 24 * 60
+    }
+}
+
+test "DST non-hour fold and gap Australia/Lord_Howe" {
+    provide { std.sys.Host } {
+        let lh = load_timezone("Australia/Lord_Howe")?
+
+        // Fall-back 2026-04-05 (30m fold: 01:30..01:59 repeats)
+        // 00:00 +11:00 = 2026-04-04 13:00Z; next day 00:00 +10:30 = 2026-04-05 13:30Z
+        let day_start = utc_us(2026, 4u8, 4u8, 13, 0, 0)
+        let day_end = utc_us(2026, 4u8, 5u8, 13, 30, 0)
+        let s_all = parse_schedule("* * * * *")?
+        let cur = day_start - 1
+        let last: Option<i64> = .None
+        let count: i64 = 0
+        loop {
+            let nxt = next_fire_distinct_us(s_all, lh, cur, day_start, last) ?? day_end
+            if nxt >= day_end {
+                break
+            }
+            count += 1
+            cur = nxt
+            last = .Some(nxt)
+        }
+        assert count == 24 * 60
+
+        // */15 1 * * * on fold day -> 4 fires
+        let s_15_1 = parse_schedule("*/15 1 * * *")?
+        let c15: i64 = 0
+        let cur15 = day_start - 1
+        let last15: Option<i64> = .None
+        loop {
+            let nxt = next_fire_distinct_us(s_15_1, lh, cur15, day_start, last15) ?? day_end
+            if nxt >= day_end {
+                break
+            }
+            c15 += 1
+            cur15 = nxt
+            last15 = .Some(nxt)
+        }
+        assert c15 == 4
+
+        // Spring-forward 2026-10-04 (30m gap: 02:00..02:29 skipped, transition at 2026-10-03 15:30Z = 02:30 +11:00)
+        let s_215 = parse_schedule("15 2 * * *")?
+        let pre = utc_us(2026, 10u8, 3u8, 14, 0, 0)
+        assert next_fire_us(s_215, lh, pre, pre) == .Some(utc_us(2026, 10u8, 3u8, 15, 30, 0))
+    }
+}
+
+test "next_fire_distinct_us skips same wall minute as last_us" {
+    let utc = time.TimeZone.utc()
+    let s = parse_schedule("* * * * *")?
+    // after is 12:00:59, next_fire_us returns 12:01:00, but last_us is already 12:01:00 -> must skip to 12:02:00
+    let after = utc_us(2026, 6u8, 1u8, 12, 0, 59)
+    let last = utc_us(2026, 6u8, 1u8, 12, 1, 0)
+    assert next_fire_us(s, utc, after, after) == .Some(last)
+    assert next_fire_distinct_us(s, utc, after, after, .Some(last)) == .Some(utc_us(2026, 6u8, 1u8, 12, 2, 0))
+}
+
+test "find_overdue every and cron catch-up" {
+    provide { std.sys.Host } {
+        let utc = time.TimeZone.utc()
+
+        // @every 1h: 3h overdue -> count 3, exact, latest = anchor + 3h
+        let now = utc_us(2026, 6u8, 1u8, 12, 30, 0)
+        let anchor = now - 3 * 3_600_000_000
+        let s_1h = parse_schedule("@every 1h")?
+        let r1 = find_overdue(s_1h, utc, anchor, anchor, now, true)
+        assert r1 == .Some(OverdueResult { latest_us: now, count: 3, lower_bound: false })
+
+        // @every 30m: 195m overdue -> 6 occurrences (anchor+30m .. anchor+180m)
+        let anchor30 = now - 195 * 60_000_000
+        let s_30m = parse_schedule("@every 30m")?
+        let r2 = find_overdue(s_30m, utc, anchor30, anchor30, now, true)
+        assert r2 == .Some(OverdueResult {
+            latest_us: anchor30 + 180 * 60_000_000,
+            count: 6,
+            lower_bound: false,
+        })
+
+        // Fresh anchor: nothing overdue
+        let s_min = parse_schedule("* * * * *")?
+        assert find_overdue(s_min, utc, now, now, now + 30_000_000, true) == .None
+
+        // Catch-up across DST fall-back fold counts each wall minute once:
+        // 2026-11-01 01:59 EDT (05:59Z) -> 02:30 EST (07:30Z): 02:00..02:30 = 31, not 91
+        let ny = load_timezone("America/New_York")?
+        let fold_last = utc_us(2026, 11u8, 1u8, 5, 59, 0)
+        let fold_now = utc_us(2026, 11u8, 1u8, 7, 30, 0)
+        let r_fold = find_overdue(s_min, ny, fold_last, fold_last - 3_600_000_000, fold_now, true)
+        assert r_fold == .Some(OverdueResult { latest_us: fold_now, count: 31, lower_bound: false })
+
+        // Beyond 10,000 cron ticks: exact count 10,020 when count_all=true, latest-only when count_all=false
+        let t_now = utc_us(2026, 6u8, 1u8, 12, 30, 20)
+        let t_want = utc_us(2026, 6u8, 1u8, 12, 30, 0)
+        let t_base = t_want - 10_020 * 60_000_000
+        let r_exact = find_overdue(s_min, utc, t_base, t_base, t_now, true)
+        assert r_exact == .Some(OverdueResult { latest_us: t_want, count: 10_020, lower_bound: false })
+        let r_latest = find_overdue(s_min, utc, t_base, t_base, t_now, false)
+        match r_latest {
+            .Some(ov) => {
+                assert ov.latest_us == t_want
+                assert ov.count >= 2
+                assert ov.lower_bound
+            },
+            .None => assert false,
+        }
+
+        // Exceeds 100,000-step counting cap -> lower_bound=true, count=100_000, latest is still exact!
+        let t_huge_base = t_want - 120_000 * 60_000_000
+        let r_cap = find_overdue(s_min, utc, t_huge_base, t_huge_base, t_now, true)
+        assert r_cap == .Some(OverdueResult { latest_us: t_want, count: 100_000, lower_bound: true })
+
+        // Sparse cron over >1 year downtime (exercises growing backward windows 1h * 8)
+        let s_monthly = parse_schedule("0 0 1 * *")?
+        let m_base = utc_us(2025, 1u8, 1u8, 0, 0, 0)
+        let m_now = utc_us(2026, 6u8, 15u8, 12, 0, 0)
+        let r_month = find_overdue(s_monthly, utc, m_base, m_base, m_now, true)
+        // Feb 2025 .. Jun 2026 = 17 months
+        assert r_month == .Some(OverdueResult {
+            latest_us: utc_us(2026, 6u8, 1u8, 0, 0, 0),
+            count: 17,
+            lower_bound: false,
+        })
+    }
+}
+
+test "DST Europe/Berlin and differential overdue vs enumeration" {
+    provide { std.sys.Host } {
+        let berlin = load_timezone("Europe/Berlin")?
+        // Spring-forward 2026-03-29: 02:00 CET (+1) -> 03:00 CEST (+2) at 01:00Z
+        let s_230 = parse_schedule("30 2 * * *")?
+        let pre_sf = utc_us(2026, 3u8, 28u8, 12, 0, 0)
+        assert next_fire_us(s_230, berlin, pre_sf, pre_sf) == .Some(utc_us(2026, 3u8, 29u8, 1, 0, 0))
+
+        // Fall-back 2026-10-25: 02:00..02:59 repeats; 00:00 CEST = 2026-10-24 22:00Z, next 00:00 CET = 2026-10-25 23:00Z
+        let fb_start = utc_us(2026, 10u8, 24u8, 22, 0, 0)
+        let fb_end = utc_us(2026, 10u8, 25u8, 23, 0, 0)
+        let s_all = parse_schedule("* * * * *")?
+        let cur = fb_start - 1
+        let last: Option<i64> = .None
+        let count: i64 = 0
+        loop {
+            let nxt = next_fire_distinct_us(s_all, berlin, cur, fb_start, last) ?? fb_end
+            if nxt >= fb_end {
+                break
+            }
+            count += 1
+            cur = nxt
+            last = .Some(nxt)
+        }
+        assert count == 24 * 60
+
+        // Differential check: find_overdue latest matches plain forward enumeration across zones & expressions
+        let zones = ["UTC", "America/New_York", "Europe/Berlin", "Australia/Lord_Howe"]
+        let exprs = ["*/7 * * * *", "0 3 * * 1", "30 1 * * *", "*/15 1 * * *", "0 2 * * *", "@hourly"]
+        let spans: Vec<i64> = [30i64 * 60_000_000i64, 5i64 * 3_600_000_000i64, 3i64 * 86_400_000_000i64]
+        let base_anchor = utc_us(2026, 3u8, 7u8, 0, 0, 0)
+
+        for zname in zones {
+            let tz = load_timezone(zname)?
+            for expr in exprs {
+                let sched = parse_schedule(expr)?
+                for span in spans {
+                    let now = base_anchor + span
+                    // Plain enumeration
+                    let want_latest: Option<i64> = .None
+                    let want_count: i64 = 0
+                    let c = base_anchor
+                    loop {
+                        let nxt = match next_fire_distinct_us(sched, tz, c, base_anchor, .Some(base_anchor)) {
+                            .None => break,
+                            .Some(t) => t,
+                        }
+                        if nxt > now {
+                            break
+                        }
+                        // Note: find_overdue returns .None if first >= now
+                        if want_count == 0 && nxt >= now {
+                            break
+                        }
+                        want_latest = .Some(nxt)
+                        want_count += 1
+                        c = nxt
+                    }
+                    let got_count = find_overdue(sched, tz, base_anchor, base_anchor, now, true)
+                    let got_latest = find_overdue(sched, tz, base_anchor, base_anchor, now, false)
+                    match want_latest {
+                        .None => {
+                            assert got_count == .None
+                            assert got_latest == .None
+                        },
+                        .Some(wl) => {
+                            assert got_count == .Some(OverdueResult { latest_us: wl, count: want_count, lower_bound: false })
+                            match got_latest {
+                                .Some(gl) => assert gl.latest_us == wl,
+                                .None => assert false,
+                            }
+                        },
+                    }
+                }
+            }
+        }
+    }
+}

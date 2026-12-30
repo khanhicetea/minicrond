@@ -1,0 +1,983 @@
+namespace minicrond.executor
+
+priv fn make_test_job(name: str, cmd: str) -> minicrond.model.Definition {
+    minicrond.model.Definition {
+        name: name.clone(),
+        kind: minicrond.model.KIND_JOB,
+        command: cmd.clone(),
+        shell: "/bin/sh",
+        enabled: .Some(true),
+        timezone: "UTC",
+        on_overlap: "parallel",
+        env_base: "clean",
+        grace: 2,
+        stop_signal: "SIGTERM",
+        success_codes: [0],
+        has_success_codes: true,
+        retry_delay: 1,
+    }
+}
+
+priv fn put_def_and_hash(
+    st: minicrond.store.Store,
+    d: minicrond.model.Definition,
+) -> (minicrond.model.Definition, str) needs { std.sys.Fs, std.sys.Clock } fails { minicrond.store.StoreError } {
+    let saved = st.put_definition(d, 0, false, "test")?
+    let (loaded, hash) = st.definition(saved.name)?
+    (loaded, hash)
+}
+
+priv fn read_all_frames(
+    logs: minicrond.logstore.LogStore,
+    run_id: str,
+) -> Vec<minicrond.logstore.Frame> needs { std.sys.Fs } fails { minicrond.logstore.LogStoreError } {
+    logs.read_page(run_id, 0u64, 1000, 1_048_576)?
+}
+
+priv fn send_exec(ch: std.sync.Channel<Executor>, move e: Executor) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let res = ch.try_send(move e)
+    match move res {
+        .Ok(_) => {},
+        .Err(err) => match move err {
+            .Full { item } => item.release(),
+            .Closed { item } => item.release(),
+        },
+    }
+}
+
+priv fn close_exec_ch(move ch: std.sync.Channel<Executor>) needs { std.sys.Fs, minicrond.posix.Raw } {
+    std.sync.Channel.close_drain(move ch, { move e => e.release() })
+}
+
+test "spawn stdout stderr startup order rusage env and working_dir" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-exec-basic-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let work_dir = std.path.join(dir, "work")
+        std.sys.Fs.make_dir_all(work_dir)?
+        let env_file_p = std.path.join(dir, "job.env")
+        std.sys.write_text(env_file_p, "# comment\n\nFROM_FILE=hello_file\n")?
+        let secret_p = std.path.join(dir, "secret.txt")
+        std.sys.write_text(secret_p, "top_secret_val\n")?
+
+        let d = make_test_job("echo-job", "printf 'out1\\r\\nout2\\n'; printf 'err1\\n' >&2; printf 'ENV=%s:%s:%s:%s:%s\\n' \"$$FROM_FILE\" \"$$FROM_ENV\" \"$$MY_SECRET\" \"$$MINICROND_JOB\" \"$$MINICROND_ATTEMPT\"; pwd; printf 'partial_no_nl'")
+        d.working_dir = work_dir.clone()
+        d.env_file = env_file_p.clone()
+        d.env.insert("FROM_ENV", "hello_env")
+        d.has_env = true
+        d.secret_env.insert("MY_SECRET", "file:$secret_p")
+        d.has_secret_env = true
+        let (def, hash) = put_def_and_hash(store, d)?
+
+        let exec = Executor.new(store, logs, ExecutorOptions {
+            max_concurrent_runs: 4,
+            max_line_bytes: 262144,
+        })
+        defer exec.release()
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                match move e_res {
+                    .Ok(e_r) => {
+                        Executor.run_reactor_loop(e_r, s_r)
+                        e_r.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                match move e_res {
+                    .Ok(e_b) => {
+                        Executor.run_background_loop(e_b, s_b)
+                        e_b.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let (run, replayed) = exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .None) catch {
+                ee => {
+                    exec.shutdown(3000)
+                    std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+                    r_task.join_ok()
+                    b_task.join_ok()
+                    fail ee
+                },
+            }
+            assert !replayed
+            assert run.status == minicrond.model.STATUS_PENDING
+
+            let done_opt = exec.wait_run(run.id, 5000)
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            r_task.join_ok()
+            b_task.join_ok()
+
+            assert done_opt.is_some()
+            let done = done_opt ?? minicrond.model.Run {}
+            assert done.status == minicrond.model.STATUS_SUCCEEDED
+            assert done.end_reason == "exit"
+            assert done.exit_code == .Some(0)
+            assert done.pid > 0
+            assert done.resource_usage.is_some()
+            if done.resource_usage is .Some(ru) {
+                assert ru.peak_rss_bytes > 0
+            }
+
+            let db_run = store.run_by_id(run.id)?
+            assert db_run.status == minicrond.model.STATUS_SUCCEEDED
+            assert db_run.exit_code == .Some(0)
+
+            let frames = read_all_frames(logs, run.id)?
+            assert frames.len() >= 6u64
+            assert frames[0u64].stream == minicrond.logstore.STREAM_SYSTEM
+            let first_msg = std.bytes.to_str(frames[0u64].payload.view_of())?
+            assert first_msg.starts_with("process started as ")
+
+            let saw_out1 = false
+            let saw_err1 = false
+            let saw_env = false
+            let saw_pwd = false
+            let saw_partial = false
+            for i in 1u64..frames.len() {
+                let txt = std.bytes.to_str(frames[i].payload.view_of()) ?? ""
+                if frames[i].stream == minicrond.logstore.STREAM_STDOUT && txt == "out1" { saw_out1 = true }
+                if frames[i].stream == minicrond.logstore.STREAM_STDERR && txt == "err1" { saw_err1 = true }
+                if txt == "ENV=hello_file:hello_env:top_secret_val:echo-job:1" { saw_env = true }
+                if txt == work_dir { saw_pwd = true }
+                if txt == "partial_no_nl" && (frames[i].flags & minicrond.logstore.FLAG_PARTIAL) != 0u8 {
+                    saw_partial = true
+                }
+            }
+            assert saw_out1
+            assert saw_err1
+            assert saw_env
+            assert saw_pwd
+            assert saw_partial
+
+            let events = exec.drain_completed_events()
+            assert events.len() == 1u64
+            assert events[0u64].run.id == run.id
+        }
+    }
+}
+
+test "line truncation and argv execution" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-exec-trunc-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let d = make_test_job("argv-trunc", "")
+        d.command = ""
+        d.argv = ["printf", "0123456789abcdefghij\\nshort\\n"]
+        let (def, hash) = put_def_and_hash(store, d)?
+
+        let exec = Executor.new(store, logs, ExecutorOptions {
+            max_concurrent_runs: 4,
+            max_line_bytes: 10,
+        })
+        defer exec.release()
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                match move e_res {
+                    .Ok(e_r) => {
+                        Executor.run_reactor_loop(e_r, s_r)
+                        e_r.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                match move e_res {
+                    .Ok(e_b) => {
+                        Executor.run_background_loop(e_b, s_b)
+                        e_b.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let trig = try exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .None)
+            let run_id = match trig {
+                .Ok((r, _)) => r.id,
+                .Err(_) => "",
+            }
+            let done_opt: Option<minicrond.model.Run> = if !run_id.is_empty() { exec.wait_run(run_id, 5000) } else { .None }
+
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            r_task.join_ok()
+            b_task.join_ok()
+
+            assert !run_id.is_empty()
+            let done = done_opt ?? minicrond.model.Run {}
+            assert done.status == minicrond.model.STATUS_SUCCEEDED
+
+            let frames = read_all_frames(logs, run_id)?
+            let saw_trunc = false
+            let saw_short = false
+            for f in frames {
+                let txt = std.bytes.to_str(f.payload.view_of()) ?? ""
+                if txt == "0123456789" && (f.flags & minicrond.logstore.FLAG_TRUNCATED) != 0u8 {
+                    saw_trunc = true
+                }
+                if txt == "short" && f.flags == 0u8 {
+                    saw_short = true
+                }
+            }
+            assert saw_trunc
+            assert saw_short
+        }
+    }
+}
+
+test "timeout triggers grace then SIGKILL" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-exec-timeout-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let d = make_test_job("timeout-job", "trap '' TERM; echo started; sleep 30")
+        d.timeout = 1
+        d.grace = 1
+        let (def, hash) = put_def_and_hash(store, d)?
+
+        let exec = Executor.new(store, logs, ExecutorOptions { max_concurrent_runs: 4 })
+        defer exec.release()
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                match move e_res {
+                    .Ok(e_r) => {
+                        Executor.run_reactor_loop(e_r, s_r)
+                        e_r.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                match move e_res {
+                    .Ok(e_b) => {
+                        Executor.run_background_loop(e_b, s_b)
+                        e_b.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let trig = try exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .None)
+            let run_id = match trig {
+                .Ok((r, _)) => r.id,
+                .Err(_) => "",
+            }
+            let done_opt: Option<minicrond.model.Run> = if !run_id.is_empty() { exec.wait_run(run_id, 8000) } else { .None }
+
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            r_task.join_ok()
+            b_task.join_ok()
+
+            let done = done_opt ?? minicrond.model.Run {}
+            assert done.status == minicrond.model.STATUS_TIMEOUT
+            assert done.end_reason == "timeout"
+            assert done.signal == "killed"
+
+            let frames = read_all_frames(logs, run_id)?
+            let saw_timeout_msg = false
+            for f in frames {
+                if f.stream == minicrond.logstore.STREAM_SYSTEM {
+                    let msg = std.bytes.to_str(f.payload.view_of()) ?? ""
+                    if msg == "timeout reached, stopping" {
+                        saw_timeout_msg = true
+                    }
+                }
+            }
+            assert saw_timeout_msg
+        }
+    }
+}
+
+test "operator stop and overlap skip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-exec-stop-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let d = make_test_job("stop-job", "echo running; sleep 30")
+        d.on_overlap = "skip"
+        d.grace = 2
+        let (def, hash) = put_def_and_hash(store, d)?
+
+        let exec = Executor.new(store, logs, ExecutorOptions { max_concurrent_runs: 4 })
+        defer exec.release()
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                match move e_res {
+                    .Ok(e_r) => {
+                        Executor.run_reactor_loop(e_r, s_r)
+                        e_r.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                match move e_res {
+                    .Ok(e_b) => {
+                        Executor.run_background_loop(e_b, s_b)
+                        e_b.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let t1 = try exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .None)
+            let run1_id = match t1 {
+                .Ok((r, _)) => r.id,
+                .Err(_) => "",
+            }
+            let tries: i64 = 0
+            while tries < 50 {
+                let targets = exec.active_targets()
+                if targets.len() == 1u64 && targets[0u64].pid > 0 {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(20)
+                tries = tries + 1
+            }
+            let active_before = exec.active_count("stop-job")
+
+            let t2 = try exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .None)
+            let stopped_ok = exec.stop_run(run1_id)
+            let done1_opt = exec.wait_run(run1_id, 5000)
+            let active_after = exec.active_count("stop-job")
+
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            r_task.join_ok()
+            b_task.join_ok()
+
+            assert !run1_id.is_empty()
+            assert active_before == 1
+            match t2 {
+                .Ok((r2, _)) => {
+                    assert r2.status == minicrond.model.STATUS_SKIPPED
+                    assert r2.end_reason == "overlap_skip"
+                },
+                .Err(_) => assert false,
+            }
+            assert stopped_ok
+            let done1 = done1_opt ?? minicrond.model.Run {}
+            assert done1.status == minicrond.model.STATUS_STOPPED
+            assert done1.end_reason == "stop_signal"
+            assert active_after == 0
+
+            let frames = read_all_frames(logs, run1_id)?
+            let saw_stop_msg = false
+            for f in frames {
+                if f.stream == minicrond.logstore.STREAM_SYSTEM {
+                    let msg = std.bytes.to_str(f.payload.view_of()) ?? ""
+                    if msg == "stop requested" {
+                        saw_stop_msg = true
+                    }
+                }
+            }
+            assert saw_stop_msg
+        }
+    }
+}
+
+test "concurrency limit durable queue and drain" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-exec-queue-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let d = make_test_job("q-job", "sleep 0.25; echo done")
+        d.on_overlap = "parallel"
+        let (def, hash) = put_def_and_hash(store, d)?
+
+        let exec = Executor.new(store, logs, ExecutorOptions {
+            max_concurrent_runs: 1,
+            queue: QueueOptions {
+                disabled: false,
+                max_items: 2,
+                max_per_job: 2,
+                max_bytes: 262144,
+                max_age_s: 60,
+                drain_rate: 5,
+            },
+        })
+        defer exec.release()
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                match move e_res {
+                    .Ok(e_r) => {
+                        Executor.run_reactor_loop(e_r, s_r)
+                        e_r.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                match move e_res {
+                    .Ok(e_b) => {
+                        Executor.run_background_loop(e_b, s_b)
+                        e_b.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let t1 = try exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .None)
+            let t2 = try exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .None)
+            let t3 = try exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .None)
+            let t4 = try exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .None)
+            let qd1 = exec.queue_diagnostics()
+
+            let r1_id = match t1 { .Ok((r, _)) => r.id.clone(), .Err(_) => "" }
+            let r2_id = match t2 { .Ok((r, _)) => r.id.clone(), .Err(_) => "" }
+            let r3_id = match t3 { .Ok((r, _)) => r.id.clone(), .Err(_) => "" }
+
+            let done1_opt = exec.wait_run(r1_id, 5000)
+
+            let tries: i64 = 0
+            while tries < 100 {
+                let s2 = try store.run_by_id(r2_id)
+                let s3 = try store.run_by_id(r3_id)
+                if s2 is .Ok(u2) && s3 is .Ok(u3) {
+                    if u2.status == minicrond.model.STATUS_SUCCEEDED && u3.status == minicrond.model.STATUS_SUCCEEDED {
+                        break
+                    }
+                }
+                minicrond.posix.Raw.sleep_ms(50)
+                tries = tries + 1
+            }
+            let qd2 = exec.queue_diagnostics()
+
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            r_task.join_ok()
+            b_task.join_ok()
+
+            match t1 { .Ok((r, _)) => assert r.status == minicrond.model.STATUS_PENDING, .Err(_) => assert false }
+            match t2 { .Ok((r, _)) => assert r.status == minicrond.model.STATUS_QUEUED, .Err(_) => assert false }
+            match t3 { .Ok((r, _)) => assert r.status == minicrond.model.STATUS_QUEUED, .Err(_) => assert false }
+            match t4 { .Ok(_) => assert false, .Err(ee) => assert ee.kind == ExecErrorKind.QueueFull }
+            assert qd1.full_rejects == 1
+
+            let done1 = done1_opt ?? minicrond.model.Run {}
+            assert done1.status == minicrond.model.STATUS_SUCCEEDED
+
+            let final2 = store.run_by_id(r2_id)?
+            let final3 = store.run_by_id(r3_id)?
+            assert final2.status == minicrond.model.STATUS_SUCCEEDED
+            assert final3.status == minicrond.model.STATUS_SUCCEEDED
+            assert qd2.depth == 0
+        }
+    }
+}
+
+test "job retries on failure and succeeds on second attempt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-exec-retry-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let d = make_test_job("retry-job", "if [ \"$$MINICROND_ATTEMPT\" = \"1\" ]; then exit 1; fi; echo recovered")
+        d.retries = 2
+        d.retry_delay = 1
+        let (def, hash) = put_def_and_hash(store, d)?
+
+        let exec = Executor.new(store, logs, ExecutorOptions { max_concurrent_runs: 4 })
+        defer exec.release()
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                match move e_res {
+                    .Ok(e_r) => {
+                        Executor.run_reactor_loop(e_r, s_r)
+                        e_r.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                match move e_res {
+                    .Ok(e_b) => {
+                        Executor.run_background_loop(e_b, s_b)
+                        e_b.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let t1 = try exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .None)
+            let r1_id = match t1 { .Ok((r, _)) => r.id, .Err(_) => "" }
+            let done1_opt = exec.wait_run(r1_id, 5000)
+
+            let found_attempt2 = false
+            let tries: i64 = 0
+            while tries < 80 {
+                let page_res = try store.runs_page("retry-job", 10, "", "")
+                if page_res is .Ok((runs, _)) {
+                    for r in runs {
+                        if r.attempt == 2 && r.parent_run_id == r1_id && r.status == minicrond.model.STATUS_SUCCEEDED {
+                            found_attempt2 = true
+                            break
+                        }
+                    }
+                }
+                if found_attempt2 {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(50)
+                tries = tries + 1
+            }
+            let rd = exec.retry_diagnostics()
+
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            r_task.join_ok()
+            b_task.join_ok()
+
+            let done1 = done1_opt ?? minicrond.model.Run {}
+            assert done1.status == minicrond.model.STATUS_FAILED
+            assert done1.exit_code == .Some(1)
+            assert found_attempt2
+            assert rd.pending == 0
+            assert rd.dropped == 0
+        }
+    }
+}
+
+test "shutdown stops active runs and rejects new triggers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-exec-shutdown-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let d = make_test_job("long-job", "sleep 30")
+        d.grace = 10
+        let (def, hash) = put_def_and_hash(store, d)?
+
+        let exec = Executor.new(store, logs, ExecutorOptions {
+            max_concurrent_runs: 4,
+            shutdown_grace_s: 1,
+        })
+        defer exec.release()
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                match move e_res {
+                    .Ok(e_r) => {
+                        Executor.run_reactor_loop(e_r, s_r)
+                        e_r.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                match move e_res {
+                    .Ok(e_b) => {
+                        Executor.run_background_loop(e_b, s_b)
+                        e_b.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let t1 = try exec.trigger(def, hash, minicrond.model.TRIGGER_STARTUP, .None, .None)
+            let r1_id = match t1 { .Ok((r, _)) => r.id, .Err(_) => "" }
+            let tries: i64 = 0
+            while tries < 50 {
+                let targets = exec.active_targets()
+                if targets.len() == 1u64 && targets[0u64].pid > 0 {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(20)
+                tries = tries + 1
+            }
+
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            r_task.join_ok()
+            b_task.join_ok()
+
+            let out_opt = exec.take_outcome(r1_id)
+            assert out_opt.is_some()
+            let out = out_opt ?? minicrond.model.Run {}
+            assert out.status == minicrond.model.STATUS_STOPPED
+            assert out.end_reason == "stop_signal"
+
+            let after_res = try exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .None)
+            match after_res {
+                .Ok(_) => assert false,
+                .Err(ee) => assert ee.kind == ExecErrorKind.Shutdown,
+            }
+
+            let missed = exec.record_missed(def, hash, 3, minicrond.posix.Raw.now_unix_us())?
+            assert missed.status == minicrond.model.STATUS_MISSED
+            assert missed.missed_count == 3
+
+            let fd = exec.finalizer_diagnostics()
+            assert fd.pending == 0
+            let hd = exec.run_history_diagnostics()
+            assert !hd.storage_degraded
+            assert !hd.read_only
+        }
+    }
+}
+
+test "idempotency replay conflict and cancel queued run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-exec-idem-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let d = make_test_job("idem-job", "sleep 0.4; echo ok")
+        d.on_overlap = "parallel"
+        let (def, hash) = put_def_and_hash(store, d)?
+
+        let exec = Executor.new(store, logs, ExecutorOptions {
+            max_concurrent_runs: 1,
+            queue: QueueOptions {
+                disabled: false,
+                max_items: 10,
+                max_per_job: 10,
+                max_bytes: 262144,
+                max_age_s: 60,
+                drain_rate: 5,
+            },
+        })
+        defer exec.release()
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                match move e_res {
+                    .Ok(e_r) => {
+                        Executor.run_reactor_loop(e_r, s_r)
+                        e_r.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                match move e_res {
+                    .Ok(e_b) => {
+                        Executor.run_background_loop(e_b, s_b)
+                        e_b.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let idem1 = minicrond.store.Idempotency {
+                principal: "admin",
+                operation: "trigger",
+                key: "k-1",
+                request_hash: "req-a",
+            }
+            let idem_conflict = minicrond.store.Idempotency {
+                principal: "admin",
+                operation: "trigger",
+                key: "k-1",
+                request_hash: "req-b",
+            }
+
+            let t1 = try exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .Some(idem1.clone()))
+            let t1_replay = try exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .Some(idem1))
+            let t1_bad = try exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .Some(idem_conflict))
+
+            // Queue a second run while first holds the single slot, then cancel it while queued
+            let t2 = try exec.trigger(def, hash, minicrond.model.TRIGGER_MANUAL, .None, .None)
+            let r1_id = match t1 { .Ok((r, _)) => r.id.clone(), .Err(_) => "" }
+            let r2_id = match t2 { .Ok((r, _)) => r.id.clone(), .Err(_) => "" }
+            let cancelled = exec.stop_run(r2_id)
+            let done1 = exec.wait_run(r1_id, 5000)
+
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            r_task.join_ok()
+            b_task.join_ok()
+
+            match t1 {
+                .Ok((r, rep)) => {
+                    assert !rep
+                    assert r.status == minicrond.model.STATUS_PENDING
+                },
+                .Err(_) => assert false,
+            }
+            match t1_replay {
+                .Ok((r, rep)) => {
+                    assert rep
+                    assert r.id == r1_id
+                },
+                .Err(_) => assert false,
+            }
+            match t1_bad {
+                .Ok(_) => assert false,
+                .Err(ee) => assert ee.kind == ExecErrorKind.IdempotencyConflict,
+            }
+            assert cancelled
+            let r2_db = store.run_by_id(r2_id)?
+            assert r2_db.status == minicrond.model.STATUS_STOPPED
+            assert r2_db.end_reason == "queue_cancelled"
+            let d1 = done1 ?? minicrond.model.Run {}
+            assert d1.status == minicrond.model.STATUS_SUCCEEDED
+        }
+    }
+}
+
+test "relative executable fails with start_error and env_base inherit strips MINICROND_" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-exec-start-err-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let d_bad = make_test_job("bad-rel", "")
+        d_bad.command = ""
+        d_bad.argv = ["./not-allowed"]
+        let (def_bad, hash_bad) = put_def_and_hash(store, d_bad)?
+
+        let d_inh = make_test_job("inh-job", "echo PATH=$$PATH JOB=$$MINICROND_JOB")
+        d_inh.env_base = "inherit"
+        let (def_inh, hash_inh) = put_def_and_hash(store, d_inh)?
+
+        let exec = Executor.new(store, logs, ExecutorOptions { max_concurrent_runs: 4 })
+        defer exec.release()
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                match move e_res {
+                    .Ok(e_r) => {
+                        Executor.run_reactor_loop(e_r, s_r)
+                        e_r.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                match move e_res {
+                    .Ok(e_b) => {
+                        Executor.run_background_loop(e_b, s_b)
+                        e_b.release()
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let tb = try exec.trigger(def_bad, hash_bad, minicrond.model.TRIGGER_MANUAL, .None, .None)
+            let rb_id = match tb { .Ok((r, _)) => r.id.clone(), .Err(_) => "" }
+            let done_bad = exec.wait_run(rb_id, 5000)
+
+            let ti = try exec.trigger(def_inh, hash_inh, minicrond.model.TRIGGER_MANUAL, .None, .None)
+            let ri_id = match ti { .Ok((r, _)) => r.id.clone(), .Err(_) => "" }
+            let done_inh = exec.wait_run(ri_id, 5000)
+
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            r_task.join_ok()
+            b_task.join_ok()
+
+            let dbad = done_bad ?? minicrond.model.Run {}
+            assert dbad.status == minicrond.model.STATUS_FAILED
+            assert dbad.end_reason == "start_error"
+
+            let dinh = done_inh ?? minicrond.model.Run {}
+            assert dinh.status == minicrond.model.STATUS_SUCCEEDED
+            let frames = read_all_frames(logs, ri_id)?
+            let saw_job = false
+            for f in frames {
+                let txt = std.bytes.to_str(f.payload.view_of()) ?? ""
+                if txt.contains("JOB=inh-job") { saw_job = true }
+            }
+            assert saw_job
+        }
+    }
+}

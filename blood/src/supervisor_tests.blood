@@ -1,0 +1,784 @@
+namespace minicrond.supervisor
+
+priv fn send_exec(ch: std.sync.Channel<minicrond.executor.Executor>, move e: minicrond.executor.Executor) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let res = ch.try_send(move e)
+    match move res {
+        .Ok(_) => {},
+        .Err(err) => match move err {
+            .Full { item } => item.release(),
+            .Closed { item } => item.release(),
+        },
+    }
+}
+
+priv fn close_exec_ch(move ch: std.sync.Channel<minicrond.executor.Executor>) needs { std.sys.Fs, minicrond.posix.Raw } {
+    std.sync.Channel.close_drain(move ch, { move e => e.release() })
+}
+
+priv fn send_sup(ch: std.sync.Channel<Supervisor>, move s: Supervisor) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let res = ch.try_send(move s)
+    match move res {
+        .Ok(_) => {},
+        .Err(err) => match move err {
+            .Full { item } => item.release(),
+            .Closed { item } => item.release(),
+        },
+    }
+}
+
+priv fn close_sup_ch(move ch: std.sync.Channel<Supervisor>) needs { std.sys.Fs, minicrond.posix.Raw } {
+    std.sync.Channel.close_drain(move ch, { move s => s.release() })
+}
+
+priv fn make_worker(
+    name: str,
+    cmd: str,
+    restart: str,
+    restart_delay: i64,
+    max_attempts: i64,
+    healthy_after: i64,
+    backoff_max: i64,
+    autostart: bool,
+) -> minicrond.model.Definition {
+    minicrond.model.Definition {
+        name: name.clone(),
+        kind: minicrond.model.KIND_WORKER,
+        command: cmd.clone(),
+        shell: "/bin/sh",
+        timezone: "UTC",
+        env_base: "clean",
+        grace: 2,
+        stop_signal: "SIGTERM",
+        success_codes: [0],
+        has_success_codes: true,
+        enabled: .Some(true),
+        autostart: .Some(autostart),
+        restart: restart.clone(),
+        restart_delay,
+        max_restart_attempts: max_attempts,
+        restart_backoff_max: backoff_max,
+        healthy_after,
+    }
+}
+
+priv fn list_worker_runs(
+    st: minicrond.store.Store,
+    name: str,
+) -> Vec<minicrond.model.Run> needs { std.sys.Fs } {
+    match try st.runs_page(name, 100, "", "") {
+        .Ok((runs, _)) => runs,
+        .Err(_) => [],
+    }
+}
+
+test "restart_delay_us and encode_worker_state_json match Go contracts" {
+    let d_retire = make_worker("w1", "false", "always", 5, 3, 30, 0, true)
+    assert restart_delay_us(d_retire, 0) == 5_000_000
+    assert restart_delay_us(d_retire, 1) == 5_000_000
+    assert restart_delay_us(d_retire, 3) == 5_000_000
+
+    let d_backoff = make_worker("w2", "false", "always", 5, 3, 30, 30, true)
+    assert restart_delay_us(d_backoff, 0) == 5_000_000
+    assert restart_delay_us(d_backoff, 1) == 5_000_000
+    assert restart_delay_us(d_backoff, 2) == 10_000_000
+    assert restart_delay_us(d_backoff, 3) == 20_000_000
+    assert restart_delay_us(d_backoff, 4) == 30_000_000
+    assert restart_delay_us(d_backoff, 100) == 30_000_000
+
+    let plain = WorkerState { held: false, active: true, failures: 0, status: "running" }
+    let j1 = encode_worker_state_json(plain)
+    assert j1 == "{\"held\":false,\"active\":true,\"failures\":0,\"status\":\"running\"}"
+
+    let ex = WorkerState {
+        held: false,
+        active: false,
+        failures: 3,
+        status: "exhausted",
+        exhaustion: .Some(minicrond.model.WorkerExhaustion {
+            reason: "restart attempts exhausted after 3 failures: exit",
+            last_run_id: "r-3",
+            attempts: 3,
+            revision: 1,
+            at_us: 1_700_000_000_000_000,
+        }),
+        exhaustion_pending: true,
+    }
+    let j2 = encode_worker_state_json(ex)
+    assert j2.contains("\"status\":\"exhausted\"")
+    assert j2.contains("\"exhaustion\":{")
+    assert j2.contains("\"last_run_id\":\"r-3\"")
+    assert j2.contains("\"exhaustion_pending\":true")
+}
+
+test "worker autostart operator stop hold start and restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-sup-ops-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let exec = minicrond.executor.Executor.new(store, logs, minicrond.executor.ExecutorOptions {
+            max_concurrent_runs: 4,
+        })
+        defer exec.release()
+
+        let sup = Supervisor.new(store, exec)
+        defer sup.release()
+
+        let w_auto = store.put_definition(make_worker("auto-w", "sleep 30", "always", 1, 5, 30, 0, true), 0, false, "test")?
+        let _ = store.put_definition(make_worker("manual-w", "sleep 30", "always", 1, 5, 30, 0, false), 0, false, "test")?
+        let defs = store.definitions()?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<minicrond.executor.Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<minicrond.executor.Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        let ch_s = std.sync.Channel.new<Supervisor>(1u64)
+        defer close_sup_ch(move ch_s)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+        send_sup(ch_s, sup.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                if move e_res is .Ok(e_r) {
+                    minicrond.executor.Executor.run_reactor_loop(e_r, s_r)
+                    e_r.release()
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                if move e_res is .Ok(e_b) {
+                    minicrond.executor.Executor.run_background_loop(e_b, s_b)
+                    e_b.release()
+                }
+            }
+            let s_task = fork {
+                let s_s = stop.share()
+                defer std.sync.Shared.release_atomic(move s_s)
+                let sv_res = try ch_s.recv()
+                if move sv_res is .Ok(sv) {
+                    Supervisor.run_loop(sv, s_s)
+                    sv.release()
+                }
+            }
+
+            sup.reload(defs.view_of())
+
+            // Wait for auto-w to become running.
+            let deadline = minicrond.posix.Raw.now_mono_us() + 5_000_000
+            while minicrond.posix.Raw.now_mono_us() < deadline {
+                if sup.state("auto-w").active {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(30)
+            }
+            assert sup.state("auto-w").active
+            assert sup.state("auto-w").status == "running"
+            assert !sup.state("manual-w").active
+            assert sup.state("manual-w").status == "stopped"
+
+            // Operator stop places a hold and stops the active run without restarting.
+            sup.stop_worker("auto-w")
+            deadline = minicrond.posix.Raw.now_mono_us() + 5_000_000
+            while minicrond.posix.Raw.now_mono_us() < deadline {
+                let st = sup.state("auto-w")
+                if !st.active && st.held {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(30)
+            }
+            minicrond.posix.Raw.sleep_ms(200)
+            let held_st = sup.state("auto-w")
+            assert held_st.held
+            assert !held_st.active
+            assert held_st.status == "held"
+            let runs_after_stop = list_worker_runs(store, "auto-w")
+            assert runs_after_stop.len() == 1u64
+
+            // Operator start lifts the hold and starts immediately.
+            let start_res = try sup.start_worker(w_auto)
+            assert start_res.is_ok()
+            deadline = minicrond.posix.Raw.now_mono_us() + 5_000_000
+            while minicrond.posix.Raw.now_mono_us() < deadline {
+                let st = sup.state("auto-w")
+                if st.active && !st.held {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(30)
+            }
+            assert sup.state("auto-w").active
+            assert !sup.state("auto-w").held
+            let runs_after_start = list_worker_runs(store, "auto-w")
+            assert runs_after_start.len() == 2u64
+
+            // Operator restart stops current run and starts fresh run once old run exits.
+            let restart_res = try sup.restart_worker(w_auto)
+            assert restart_res.is_ok()
+            deadline = minicrond.posix.Raw.now_mono_us() + 5_000_000
+            while minicrond.posix.Raw.now_mono_us() < deadline {
+                let rs = list_worker_runs(store, "auto-w")
+                if rs.len() >= 3u64 && sup.state("auto-w").active {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(30)
+            }
+            let runs_after_restart = list_worker_runs(store, "auto-w")
+            assert runs_after_restart.len() == 3u64
+            assert sup.state("auto-w").active
+
+            sup.shutdown()
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            s_task.join_ok()
+            r_task.join_ok()
+            b_task.join_ok()
+        }
+    }
+}
+
+test "crash loop retire exhaustion DB persistence events and start clear" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-sup-exhaust-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let exec = minicrond.executor.Executor.new(store, logs, minicrond.executor.ExecutorOptions {
+            max_concurrent_runs: 4,
+        })
+        defer exec.release()
+
+        let sup = Supervisor.new(store, exec)
+        defer sup.release()
+
+        // Crash loop: restart_delay=0 for fast test, max_restart_attempts=3, healthy_after=30, retire mode (backoff_max=0).
+        let crasher = store.put_definition(make_worker("crasher", "exit 1", "always", 0, 3, 30, 0, true), 0, false, "test")?
+        // Backoff mode: backoff_max=1, max_restart_attempts=2 -> must NOT retire after 2 failures!
+        let backoffer = store.put_definition(make_worker("backoffer", "exit 1", "always", 0, 2, 30, 1, true), 0, false, "test")?
+        let defs = store.definitions()?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<minicrond.executor.Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<minicrond.executor.Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        let ch_s = std.sync.Channel.new<Supervisor>(1u64)
+        defer close_sup_ch(move ch_s)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+        send_sup(ch_s, sup.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                if move e_res is .Ok(e_r) {
+                    minicrond.executor.Executor.run_reactor_loop(e_r, s_r)
+                    e_r.release()
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                if move e_res is .Ok(e_b) {
+                    minicrond.executor.Executor.run_background_loop(e_b, s_b)
+                    e_b.release()
+                }
+            }
+            let s_task = fork {
+                let s_s = stop.share()
+                defer std.sync.Shared.release_atomic(move s_s)
+                let sv_res = try ch_s.recv()
+                if move sv_res is .Ok(sv) {
+                    Supervisor.run_loop(sv, s_s)
+                    sv.release()
+                }
+            }
+
+            sup.reload(defs.view_of())
+
+            // Wait for crasher to exhaust and persist, and for backoffer to exceed 3 runs without exhausting.
+            let deadline = minicrond.posix.Raw.now_mono_us() + 8_000_000
+            while minicrond.posix.Raw.now_mono_us() < deadline {
+                let cst = sup.state("crasher")
+                let b_runs = list_worker_runs(store, backoffer.name)
+                if cst.status == "exhausted" && !cst.exhaustion_pending && b_runs.len() >= 4u64 {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(30)
+            }
+
+            let cst = sup.state("crasher")
+            let c_runs = list_worker_runs(store, crasher.name)
+            let events = sup.drain_exhausted_events()
+            let bst = sup.state("backoffer")
+            let b_runs = list_worker_runs(store, backoffer.name)
+
+            let saved_res = try store.worker_exhaustions()
+            let fresh = Supervisor.new(store, exec)
+            let names: Vec<str> = ["crasher", "backoffer"]
+            let fresh_states = fresh.read_states(names.view_of())
+            fresh.release()
+
+            // start_worker clears exhaustion in DB and memory.
+            let put_res = try store.put_definition(make_worker("crasher", "sleep 30", "always", 0, 3, 30, 0, true), crasher.revision, false, "test")
+            let cleared_ok = match put_res {
+                .Ok(crasher_fixed) => (try sup.start_worker(crasher_fixed)).is_ok(),
+                .Err(_) => false,
+            }
+            let saved_after_res = try store.worker_exhaustions()
+            let crasher_cleared_mem = sup.state("crasher").exhaustion.is_none()
+
+            sup.shutdown()
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            s_task.join_ok()
+            r_task.join_ok()
+            b_task.join_ok()
+
+            assert cst.status == "exhausted"
+            assert !cst.exhaustion_pending
+            assert cst.failures == 3
+            assert cst.exhaustion.is_some()
+            assert c_runs.len() == 3u64
+            assert events.len() == 1u64
+            assert events[0u64].def.name == "crasher"
+            assert events[0u64].outcome.attempts == 3
+
+            let saved = saved_res?
+            assert saved.contains("crasher")
+            assert !saved.contains("backoffer")
+
+            let f_crasher = fresh_states.get_view("crasher")
+            assert f_crasher.is_some()
+            if f_crasher is .Some(fc) {
+                assert fc.status == "exhausted"
+                assert fc.failures == 3
+                assert fc.exhaustion.is_some()
+            }
+
+            assert bst.status != "exhausted"
+            assert bst.exhaustion.is_none()
+            assert b_runs.len() >= 4u64
+
+            assert cleared_ok
+            let saved_after = saved_after_res?
+            assert !saved_after.contains("crasher")
+            assert crasher_cleared_mem
+        }
+    }
+}
+
+test "healthy_after resets failure counter and prevents exhaustion" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-sup-healthy-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let exec = minicrond.executor.Executor.new(store, logs, minicrond.executor.ExecutorOptions {
+            max_concurrent_runs: 4,
+        })
+        defer exec.release()
+
+        let sup = Supervisor.new(store, exec)
+        defer sup.release()
+
+        // Runs 1.1s then exits 1 with healthy_after=1s and max_restart_attempts=2.
+        // Because each run lasts >= healthy_after, failures resets to 0 on every exit and it runs 3+ times without exhausting!
+        let _ = store.put_definition(make_worker("healthy-w", "sleep 1.1; exit 1", "always", 0, 2, 1, 0, true), 0, false, "test")?
+        let defs = store.definitions()?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<minicrond.executor.Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<minicrond.executor.Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        let ch_s = std.sync.Channel.new<Supervisor>(1u64)
+        defer close_sup_ch(move ch_s)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+        send_sup(ch_s, sup.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                if move e_res is .Ok(e_r) {
+                    minicrond.executor.Executor.run_reactor_loop(e_r, s_r)
+                    e_r.release()
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                if move e_res is .Ok(e_b) {
+                    minicrond.executor.Executor.run_background_loop(e_b, s_b)
+                    e_b.release()
+                }
+            }
+            let s_task = fork {
+                let s_s = stop.share()
+                defer std.sync.Shared.release_atomic(move s_s)
+                let sv_res = try ch_s.recv()
+                if move sv_res is .Ok(sv) {
+                    Supervisor.run_loop(sv, s_s)
+                    sv.release()
+                }
+            }
+
+            sup.reload(defs.view_of())
+
+            let deadline = minicrond.posix.Raw.now_mono_us() + 8_000_000
+            while minicrond.posix.Raw.now_mono_us() < deadline {
+                let runs = list_worker_runs(store, "healthy-w")
+                if runs.len() >= 3u64 {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(50)
+            }
+
+            let st = sup.state("healthy-w")
+            let runs = list_worker_runs(store, "healthy-w")
+
+            sup.shutdown()
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            s_task.join_ok()
+            r_task.join_ok()
+            b_task.join_ok()
+
+            assert runs.len() >= 3u64
+            assert st.failures == 0
+            assert st.status != "exhausted"
+        }
+    }
+}
+
+test "ADR-25 reconcile leaves unchanged workers alone while reload resets them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-sup-reconcile-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let exec = minicrond.executor.Executor.new(store, logs, minicrond.executor.ExecutorOptions {
+            max_concurrent_runs: 4,
+        })
+        defer exec.release()
+
+        let sup = Supervisor.new(store, exec)
+        defer sup.release()
+
+        let _ = store.put_definition(make_worker("held", "sleep 30", "always", 0, 5, 30, 0, true), 0, false, "test")?
+        let _ = store.put_definition(make_worker("oneshot", "true", "never", 0, 5, 30, 0, true), 0, false, "test")?
+        let _ = store.put_definition(make_worker("crasher", "exit 1", "always", 0, 2, 30, 0, true), 0, false, "test")?
+        let _ = store.put_definition(make_worker("steady", "sleep 30", "always", 0, 5, 30, 0, true), 0, false, "test")?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<minicrond.executor.Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<minicrond.executor.Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        let ch_s = std.sync.Channel.new<Supervisor>(1u64)
+        defer close_sup_ch(move ch_s)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+        send_sup(ch_s, sup.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                if move e_res is .Ok(e_r) {
+                    minicrond.executor.Executor.run_reactor_loop(e_r, s_r)
+                    e_r.release()
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                if move e_res is .Ok(e_b) {
+                    minicrond.executor.Executor.run_background_loop(e_b, s_b)
+                    e_b.release()
+                }
+            }
+            let s_task = fork {
+                let s_s = stop.share()
+                defer std.sync.Shared.release_atomic(move s_s)
+                let sv_res = try ch_s.recv()
+                if move sv_res is .Ok(sv) {
+                    Supervisor.run_loop(sv, s_s)
+                    sv.release()
+                }
+            }
+
+            let defs0 = (try store.definitions()).ok() ?? []
+            sup.reload(defs0.view_of())
+
+            // Wait for held and steady to start.
+            let deadline = minicrond.posix.Raw.now_mono_us() + 5_000_000
+            while minicrond.posix.Raw.now_mono_us() < deadline {
+                if sup.state("held").active && sup.state("steady").active {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(30)
+            }
+            let started_ok = sup.state("held").active && sup.state("steady").active
+
+            sup.stop_worker("held")
+
+            // Wait for held, oneshot, and crasher to all settle.
+            deadline = minicrond.posix.Raw.now_mono_us() + 6_000_000
+            while minicrond.posix.Raw.now_mono_us() < deadline {
+                let h_st = sup.state("held")
+                let c_st = sup.state("crasher")
+                let o_runs = list_worker_runs(store, "oneshot")
+                let o_st = sup.state("oneshot")
+                if !h_st.active && h_st.held && c_st.status == "exhausted" && !c_st.exhaustion_pending && o_runs.len() == 1u64 && o_st.status == "stopped" {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(30)
+            }
+
+            let held_before = list_worker_runs(store, "held").len()
+            let oneshot_before = list_worker_runs(store, "oneshot").len()
+            let crasher_before = list_worker_runs(store, "crasher").len()
+            let steady_before = list_worker_runs(store, "steady").len()
+
+            // Save an unrelated job and reconcile.
+            let _ = try store.put_definition(minicrond.model.Definition {
+                name: "unrelated-job",
+                kind: minicrond.model.KIND_JOB,
+                command: "true",
+                shell: "/bin/sh",
+                schedule: "0 3 * * *",
+                timezone: "UTC",
+                catch_up: "none",
+                on_overlap: "skip",
+                env_base: "clean",
+                grace: 2,
+                stop_signal: "SIGTERM",
+                success_codes: [0],
+                has_success_codes: true,
+                retry_delay: 1,
+                enabled: .Some(true),
+            }, 0, false, "test")
+            let defs1 = (try store.definitions()).ok() ?? []
+            sup.reconcile(defs1.view_of())
+            minicrond.posix.Raw.sleep_ms(300)
+
+            let held_after_unrel = list_worker_runs(store, "held").len()
+            let oneshot_after_unrel = list_worker_runs(store, "oneshot").len()
+            let crasher_after_unrel = list_worker_runs(store, "crasher").len()
+            let steady_after_unrel = list_worker_runs(store, "steady").len()
+            let held_still_held = sup.state("held").held
+            let crasher_still_ex = sup.state("crasher").status == "exhausted"
+            let steady_still_active = sup.state("steady").active
+
+            // Editing oneshot's own definition starts the new revision while leaving held alone!
+            if (try store.definition("oneshot")) is .Ok((oneshot_cur, _)) {
+                oneshot_cur.command = "exit 0"
+                let _ = try store.put_definition(oneshot_cur, oneshot_cur.revision, false, "test")
+            }
+            let defs2 = (try store.definitions()).ok() ?? []
+            sup.reconcile(defs2.view_of())
+
+            deadline = minicrond.posix.Raw.now_mono_us() + 5_000_000
+            while minicrond.posix.Raw.now_mono_us() < deadline {
+                if list_worker_runs(store, "oneshot").len() >= oneshot_before + 1u64 {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(30)
+            }
+            let oneshot_after_edit = list_worker_runs(store, "oneshot").len()
+            let held_after_edit = list_worker_runs(store, "held").len()
+            let held_still_held_2 = sup.state("held").held
+            let crasher_still_ex_2 = sup.state("crasher").status == "exhausted"
+
+            // Explicit Reload lifts holds, clears exhaustions, and starts held again!
+            sup.reload(defs2.view_of())
+            deadline = minicrond.posix.Raw.now_mono_us() + 5_000_000
+            while minicrond.posix.Raw.now_mono_us() < deadline {
+                if sup.state("held").active {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(30)
+            }
+            let held_restarted = sup.state("held").active
+            let held_lifted = !sup.state("held").held
+            let steady_after_reload = list_worker_runs(store, "steady").len()
+
+            sup.shutdown()
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            s_task.join_ok()
+            r_task.join_ok()
+            b_task.join_ok()
+
+            assert started_ok
+            assert held_before == 1u64
+            assert oneshot_before == 1u64
+            assert crasher_before == 2u64
+            assert steady_before == 1u64
+            assert held_after_unrel == held_before
+            assert oneshot_after_unrel == oneshot_before
+            assert crasher_after_unrel == crasher_before
+            assert steady_after_unrel == steady_before
+            assert held_still_held
+            assert crasher_still_ex
+            assert steady_still_active
+            assert oneshot_after_edit == oneshot_before + 1u64
+            assert held_after_edit == held_before
+            assert held_still_held_2
+            assert crasher_still_ex_2
+            assert held_restarted
+            assert held_lifted
+            assert steady_after_reload == steady_before
+        }
+    }
+}
+
+test "crash loop enforces restart_delay and on-failure settles on exit 0" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-sup-delay-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let exec = minicrond.executor.Executor.new(store, logs, minicrond.executor.ExecutorOptions {
+            max_concurrent_runs: 4,
+        })
+        defer exec.release()
+
+        let sup = Supervisor.new(store, exec)
+        defer sup.release()
+
+        // restart_delay = 1s, max_restart_attempts = 2 -> must wait >= ~1s between attempt 1 and attempt 2.
+        let _ = store.put_definition(make_worker("delayed-crash", "exit 1", "always", 1, 2, 30, 0, true), 0, false, "test")?
+        // on-failure exits 0 -> must settle after 1 run without restarting.
+        let _ = store.put_definition(make_worker("on-fail-ok", "exit 0", "on-failure", 1, 3, 30, 0, true), 0, false, "test")?
+        let defs = store.definitions()?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<minicrond.executor.Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<minicrond.executor.Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        let ch_s = std.sync.Channel.new<Supervisor>(1u64)
+        defer close_sup_ch(move ch_s)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+        send_sup(ch_s, sup.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                if move e_res is .Ok(e_r) {
+                    minicrond.executor.Executor.run_reactor_loop(e_r, s_r)
+                    e_r.release()
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                if move e_res is .Ok(e_b) {
+                    minicrond.executor.Executor.run_background_loop(e_b, s_b)
+                    e_b.release()
+                }
+            }
+            let s_task = fork {
+                let s_s = stop.share()
+                defer std.sync.Shared.release_atomic(move s_s)
+                let sv_res = try ch_s.recv()
+                if move sv_res is .Ok(sv) {
+                    Supervisor.run_loop(sv, s_s)
+                    sv.release()
+                }
+            }
+
+            let t0 = minicrond.posix.Raw.now_mono_us()
+            sup.reload(defs.view_of())
+
+            let saw_restarting = false
+            let deadline = t0 + 6_000_000
+            while minicrond.posix.Raw.now_mono_us() < deadline {
+                let dst = sup.state("delayed-crash")
+                if dst.status == "restarting" {
+                    saw_restarting = true
+                }
+                let ost = sup.state("on-fail-ok")
+                let o_runs = list_worker_runs(store, "on-fail-ok")
+                if dst.status == "exhausted" && !dst.exhaustion_pending && ost.status == "stopped" && o_runs.len() == 1u64 {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(30)
+            }
+            let elapsed_us = minicrond.posix.Raw.now_mono_us() - t0
+            let d_runs = list_worker_runs(store, "delayed-crash")
+            let o_runs = list_worker_runs(store, "on-fail-ok")
+            let d_st = sup.state("delayed-crash")
+            let o_st = sup.state("on-fail-ok")
+
+            sup.shutdown()
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            s_task.join_ok()
+            r_task.join_ok()
+            b_task.join_ok()
+
+            assert d_st.status == "exhausted"
+            assert d_runs.len() == 2u64
+            assert elapsed_us >= 800_000
+            assert saw_restarting
+            assert o_st.status == "stopped"
+            assert o_runs.len() == 1u64
+        }
+    }
+}

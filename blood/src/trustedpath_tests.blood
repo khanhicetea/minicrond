@@ -1,0 +1,130 @@
+namespace minicrond.trustedpath
+
+test "trustedpath ownership and permissions" {
+    let cases: Vec<(minicrond.posix.LstatInfo, bool)> = [
+        // root directory 0755 -> ok
+        (minicrond.posix.LstatInfo { uid: 0u32, gid: 0u32, mode: 0x1edu32, size: 0, mtime_ns: 0, kind: minicrond.posix.KIND_DIR }, true),
+        // root executable 0755 -> ok
+        (minicrond.posix.LstatInfo { uid: 0u32, gid: 0u32, mode: 0x1edu32, size: 0, mtime_ns: 0, kind: minicrond.posix.KIND_REG }, true),
+        // user owned readonly dir 0555 -> reject
+        (minicrond.posix.LstatInfo { uid: 1000u32, gid: 1000u32, mode: 0x16du32, size: 0, mtime_ns: 0, kind: minicrond.posix.KIND_DIR }, false),
+        // user owned executable 0555 -> reject
+        (minicrond.posix.LstatInfo { uid: 1000u32, gid: 1000u32, mode: 0x16du32, size: 0, mtime_ns: 0, kind: minicrond.posix.KIND_REG }, false),
+        // group writable 0775 -> reject
+        (minicrond.posix.LstatInfo { uid: 0u32, gid: 0u32, mode: 0x1fdu32, size: 0, mtime_ns: 0, kind: minicrond.posix.KIND_DIR }, false),
+        // world writable 0777 -> reject
+        (minicrond.posix.LstatInfo { uid: 0u32, gid: 0u32, mode: 0x1ffu32, size: 0, mtime_ns: 0, kind: minicrond.posix.KIND_REG }, false),
+        // sticky world writable 01777 -> reject
+        (minicrond.posix.LstatInfo { uid: 0u32, gid: 0u32, mode: 0x3ffu32, size: 0, mtime_ns: 0, kind: minicrond.posix.KIND_DIR }, false),
+        // device / other kind -> reject
+        (minicrond.posix.LstatInfo { uid: 0u32, gid: 0u32, mode: 0x1edu32, size: 0, mtime_ns: 0, kind: minicrond.posix.KIND_OTHER }, false),
+        // socket -> reject
+        (minicrond.posix.LstatInfo { uid: 0u32, gid: 0u32, mode: 0x1edu32, size: 0, mtime_ns: 0, kind: minicrond.posix.KIND_SOCKET }, false),
+    ]
+    for (info, allowed) in cases {
+        let res = try check_trusted(info)
+        assert res.is_ok() == allowed
+    }
+}
+
+test "trustedpath validate and look_path" {
+    provide { minicrond.posix.Raw } {
+        // None retains legacy lookup
+        validate(.None)?
+
+        // Empty list rejected
+        let r_empty = try validate(.Some([]))
+        assert r_empty.is_err()
+
+        // Relative paths and colons rejected
+        let r_dot = try validate(.Some(["."]))
+        assert r_dot.is_err()
+        let r_rel = try validate(.Some(["bin"]))
+        assert r_rel.is_err()
+        let r_colon = try validate(.Some(["/usr/bin:/bin"]))
+        assert r_colon.is_err()
+
+        // Over 32 dirs rejected
+        let too_many: Vec<str> = []
+        for _ in 0u64..33u64 {
+            too_many.push("/usr/bin")
+        }
+        let r_many = try validate(.Some(move too_many))
+        assert r_many.is_err()
+
+        // World-writable /tmp rejected
+        let r_tmp = try validate(.Some(["/tmp"]))
+        assert r_tmp.is_err()
+
+        // Standard root-owned directories accepted
+        validate(.Some(["/usr/bin", "/bin"]))?
+
+        // LookPath finds /bin/sh (following /bin -> /usr/bin symlink if present)
+        let sh_path = look_path("sh", ["/bin"])?
+        assert sh_path.starts_with("/")
+        assert sh_path.ends_with("/sh") || sh_path.contains("bin/")
+
+        // Relative or empty executable names rejected
+        assert (try look_path("", ["/bin"])).is_err()
+        assert (try look_path("../sh", ["/bin"])).is_err()
+        assert (try look_path("/bin/sh", ["/bin"])).is_err()
+
+        // Missing executable rejected
+        assert (try look_path("minicrond-deliberately-missing", ["/usr/bin"])).is_err()
+
+        // Non-executable regular file rejected (/etc/passwd)
+        assert (try look_path("passwd", ["/etc"])).is_err()
+    }
+}
+
+test "trustedpath rejects symlink via writable directory" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mc-tp-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let link = "${dir.path()}/safe-looking"
+        let cmd = std.sys.command("/bin/ln")
+        cmd.args = ["-s", "/usr/bin", link.clone()]
+        let _ = std.sys.Process.run(cmd)?
+
+        let v_res = try validate(.Some([link.clone()]))
+        match v_res {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.message.contains("writable"),
+        }
+
+        let lp_res = try look_path("sh", [link])
+        assert lp_res.is_err()
+    }
+}
+
+test "trustedpath resolve normalization bounds and missing file" {
+    provide { minicrond.posix.Raw } {
+        let (root_path, root_info) = resolve("/")?
+        assert root_path == "/"
+        assert root_info.kind == minicrond.posix.KIND_DIR
+
+        let (norm_path, norm_info) = resolve("/usr/bin/../bin/.")?
+        assert norm_path == "/usr/bin"
+        assert norm_info.kind == minicrond.posix.KIND_DIR
+
+        // Missing file sets not_found = true
+        let miss = try resolve("/usr/bin/minicrond-definitely-missing-binary-xyz")
+        match miss {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.not_found,
+        }
+
+        // Trailing slash after a regular file is rejected
+        let sh_path = look_path("sh", ["/bin"])?
+        assert (try resolve("$sh_path/")).is_err()
+
+        // Path exceeding 4096 bytes rejected
+        let long_buf = std.bytes.Bytes.with_capacity(4100)
+        long_buf.push_byte('/')
+        for _ in 0u64..4100u64 {
+            long_buf.push_byte('a')
+        }
+        let long_path = long_buf.to_str()?
+        assert (try resolve(long_path)).is_err()
+    }
+}

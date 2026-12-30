@@ -1,0 +1,205 @@
+namespace minicrond.trustedpath
+
+priv const MAX_TRUSTED_DIRS: u64 = 32
+priv const MAX_PATH_BYTES: u64 = 4096
+priv const MAX_SYMLINKS: u64 = 40
+// 0o022 (group/other write bits)
+priv const MODE_GROUP_OTHER_WRITE: u32 = 0x12u32
+// 0o111 (any execute bit)
+priv const MODE_EXEC_ANY: u32 = 0x49u32
+
+@derive(Show)
+pub struct TrustedPathError {
+    pub message: str
+    pub not_found: bool = false
+}
+
+// Validate accepts at most 32 absolute directories. None retains legacy lookup;
+// an explicitly empty list is an error rather than silently changing policy.
+pub fn validate(dirs: Option<Vec<str>>) needs { minicrond.posix.Raw } fails { TrustedPathError } {
+    let .Some(list) = dirs else { return }
+    if list.is_empty() || list.len() > MAX_TRUSTED_DIRS {
+        fail TrustedPathError { message: "must contain between 1 and 32 directories" }
+    }
+    for dir in list {
+        let (_, info) = resolve(dir) catch {
+            TrustedPathError { message, not_found } => {
+                fail TrustedPathError { message: "directory \"$dir\": $message", not_found }
+            }
+        }
+        if info.kind != minicrond.posix.KIND_DIR {
+            fail TrustedPathError { message: "\"$dir\" is not a directory" }
+        }
+    }
+}
+
+// LookPath never consults ambient or definition-provided PATH. Callers validate
+// the directory list at spawn time; candidate files are checked here too.
+pub fn look_path(program: str, dirs: [str]) -> str needs { minicrond.posix.Raw } fails { TrustedPathError } {
+    if program.is_empty() || program.contains("/") {
+        fail TrustedPathError { message: "expected a bare executable name" }
+    }
+    for dir in dirs {
+        let base = trim_right_slashes(dir)
+        let candidate = "$base/$program"
+        let res = try resolve(candidate)
+        match res {
+            .Ok((path, info)) => {
+                if info.kind == minicrond.posix.KIND_REG && (info.mode & MODE_EXEC_ANY) != 0u32 {
+                    return path.clone()
+                }
+            },
+            .Err(err) => {
+                if err.not_found {
+                    continue
+                }
+                fail TrustedPathError { message: "trusted executable \"$program\": ${err.message}" }
+            },
+        }
+    }
+    fail TrustedPathError {
+        message: "executable \"$program\" not found in trusted PATH",
+        not_found: true,
+    }
+}
+
+// resolve walks symlinks component by component, checking all traversed
+// directories, not merely the final canonical path. At most 40 symlinks are followed.
+pub fn resolve(path: str) -> (str, minicrond.posix.LstatInfo) needs { minicrond.posix.Raw } fails { TrustedPathError } {
+    if !path.starts_with("/") || path.contains(":") || path.len() > MAX_PATH_BYTES {
+        fail TrustedPathError { message: "must be an absolute path of at most 4096 bytes without ':'" }
+    }
+    let current: str = "/"
+    let root_info = lstat_checked(current)?
+    check_trusted_at(current, root_info)?
+
+    let stack: Vec<str> = []
+    push_reversed_parts(mut stack, path)
+    let links: u64 = 0
+
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let part = stack[last].clone()
+        stack.truncate(last)
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            current = parent_dir(current)
+            continue
+        }
+        let candidate = join_clean(current, part)
+        let info = lstat_checked(candidate)?
+        if info.kind == minicrond.posix.KIND_SYMLINK {
+            links += 1
+            if links > MAX_SYMLINKS {
+                fail TrustedPathError { message: "too many symlinks" }
+            }
+            let target = readlink_checked(candidate)?
+            if target.starts_with("/") {
+                current = "/"
+            }
+            push_reversed_parts(mut stack, target)
+            continue
+        }
+        if !stack.is_empty() && info.kind != minicrond.posix.KIND_DIR {
+            fail TrustedPathError { message: "\"$candidate\" is not a directory" }
+        }
+        check_trusted_at(candidate, info)?
+        current = candidate
+    }
+
+    let final_info = lstat_checked(current)?
+    (current.clone(), final_info)
+}
+
+priv fn check_trusted(info: minicrond.posix.LstatInfo) fails { TrustedPathError } {
+    if info.uid != 0u32 || (info.mode & MODE_GROUP_OTHER_WRITE) != 0u32 {
+        fail TrustedPathError { message: "must be root-owned and not group/other writable" }
+    }
+    if info.kind != minicrond.posix.KIND_DIR && info.kind != minicrond.posix.KIND_REG {
+        fail TrustedPathError { message: "must be a regular file or directory" }
+    }
+}
+
+priv fn check_trusted_at(path: str, info: minicrond.posix.LstatInfo) fails { TrustedPathError } {
+    check_trusted(info) catch {
+        TrustedPathError { message, .. } => {
+            fail TrustedPathError { message: "$path: $message" }
+        }
+    }
+}
+
+priv fn lstat_checked(path: str) -> minicrond.posix.LstatInfo needs { minicrond.posix.Raw } fails { TrustedPathError } {
+    minicrond.posix.lstat_path(path) catch {
+        minicrond.posix.PosixError { code, op } => {
+            fail TrustedPathError {
+                message: "$op $path: errno $code",
+                not_found: code == minicrond.posix.ENOENT,
+            }
+        }
+    }
+}
+
+priv fn readlink_checked(path: str) -> str needs { minicrond.posix.Raw } fails { TrustedPathError } {
+    let p = std.bytes.of_str(path)
+    let buf = Vec.filled(MAX_PATH_BYTES, 0u8)
+    let n = minicrond.posix.Raw.readlink(p.view_of(), mut buf.items.slice_mut(0u64, MAX_PATH_BYTES))
+    if n < 0 {
+        let code = (-n).to_i32()
+        fail TrustedPathError {
+            message: "readlink $path: errno $code",
+            not_found: code == minicrond.posix.ENOENT,
+        }
+    }
+    buf.truncate(n.to_u64())
+    std.text.from_utf8(buf) catch {
+        std.Malformed { .. } => fail TrustedPathError { message: "readlink $path: invalid utf-8" }
+    }
+}
+
+priv fn push_reversed_parts(mut stack: Vec<str>, path: str) {
+    let parts = path.split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        stack.push(parts[i].clone())
+    }
+}
+
+priv fn trim_right_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn parent_dir(path: str) -> str {
+    if path == "/" || path.is_empty() {
+        return "/"
+    }
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            if i == 0 {
+                return "/"
+            }
+            return path[0..i].clone()
+        }
+    }
+    "/"
+}
+
+priv fn join_clean(current: str, part: str) -> str {
+    if current == "/" {
+        "/$part"
+    } else {
+        "$current/$part"
+    }
+}

@@ -1,0 +1,24 @@
+namespace minicrond.posix
+
+test "posix spawn wait4 and assets" {
+    provide { std.sys.Host, Raw } {
+        let res = spawn_child("/bin/sh", ["/bin/sh", "-c", "echo hello-out; echo hello-err >&2"], ["PATH=/usr/bin:/bin"], "", false, 0u32, 0u32)?
+        assert res.pid > 0
+        assert res.stdout_fd >= 0
+        assert res.stderr_fd >= 0
+        let w = wait4_pid(res.pid, false)?
+        assert w.exited
+        assert w.exit_code == 0
+        assert w.signal == 0
+        let buf = Vec.filled(128u64, 0u8)
+        let n = Raw.fd_read(res.stdout_fd, mut buf.items.slice_mut(0u64, 128u64))
+        assert n > 0
+        let _ = Raw.fd_close(res.stdout_fd)
+        let _ = Raw.fd_close(res.stderr_fd)
+        assert asset_schema_json().len() > 100
+        assert asset_openapi_json().len() > 100
+        assert asset_index_html().len() > 50
+        assert asset_app_js().len() > 1000
+        assert asset_style_css().len() > 100
+    }
+}

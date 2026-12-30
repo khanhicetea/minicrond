@@ -1,0 +1,780 @@
+namespace minicrond.cli
+
+priv fn run_mock_http_once(
+    lfd: i32,
+    handler: (minicrond.http_wire.HttpRequest) -> minicrond.http_wire.HttpResponse,
+) needs { minicrond.posix.Raw } {
+    let sfd = minicrond.posix.Raw.accept(lfd)
+    assert sfd >= 0
+    defer { let _ = minicrond.posix.Raw.fd_close(sfd) }
+    let leftover: Vec<u8> = []
+    let req_res = try minicrond.http_wire.read_http_request(sfd, mut leftover, true)
+    match req_res {
+        .Ok(.Some(req)) => {
+            let resp = handler(req)
+            let _ = try minicrond.http_wire.write_http_response(sfd, resp, false, false)
+        },
+        _ => assert false,
+    }
+}
+
+test "env helpers respect env vars and defaults" {
+    provide { std.sys.Env.Test } {
+        // Empty env -> fallbacks
+        assert default_config_path() == "minicrond.toml"
+        assert default_data_dir() == "/var/lib/minicrond"
+        assert env_base_path() == ""
+        assert env_url() == ""
+        assert env_token() == ""
+
+        // Relative HOME falls back to /var/lib/minicrond
+        std.sys.Env.Test.set("HOME", "relative/home")
+        assert default_data_dir() == "/var/lib/minicrond"
+
+        // Absolute HOME -> $HOME/.local/share/minicrond
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        assert default_data_dir() == "/home/alice/.local/share/minicrond"
+
+        // MINICROND_DATA overrides HOME
+        std.sys.Env.Test.set("MINICROND_DATA", "/srv/mc-data")
+        assert default_data_dir() == "/srv/mc-data"
+
+        // MINICROND_CONFIG, MINICROND_BASE_PATH, MINICROND_URL (trailing slash trimmed), MINICROND_TOKEN
+        std.sys.Env.Test.set("MINICROND_CONFIG", "/etc/mc.toml")
+        std.sys.Env.Test.set("MINICROND_BASE_PATH", "/ops/cron")
+        std.sys.Env.Test.set("MINICROND_URL", "http://127.0.0.1:7423/")
+        std.sys.Env.Test.set("MINICROND_TOKEN", "tok-abc")
+        assert default_config_path() == "/etc/mc.toml"
+        assert env_base_path() == "/ops/cron"
+        assert env_url() == "http://127.0.0.1:7423"
+        assert env_token() == "tok-abc"
+    }
+}
+
+test "pid1 activation predicate and non-pid1 passthrough" {
+    let empty: Vec<str> = []
+    let daemon_args: Vec<str> = ["daemon", "--config", "a.toml"]
+    let list_args: Vec<str> = ["list"]
+
+    assert want_pid1_init(1, "", "", empty.view_of())
+    assert want_pid1_init(1, "", "", daemon_args.view_of())
+    assert want_pid1_init(1, "", "1", empty.view_of())
+    assert !want_pid1_init(42, "", "", empty.view_of())
+    assert !want_pid1_init(1, "1", "", empty.view_of())
+    assert !want_pid1_init(1, "", "0", empty.view_of())
+    assert !want_pid1_init(1, "", "", list_args.view_of())
+
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        // Test process is never PID 1
+        assert maybe_run_pid1(empty.view_of()).is_none()
+    }
+}
+
+test "init creates starter config 0600 refuses overwrite and validate accepts it" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mc-cli-init-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let nested_dir = std.path.join(dir.path(), "sub/nested")
+        let cfg_path = std.path.join(nested_dir, "minicrond.toml")
+
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let init_args: Vec<str> = ["init", "--config", cfg_path.clone()]
+            let r1 = dispatch(init_args.view_of())
+            assert r1 == DispatchResult.Exit(0u8)
+            assert (std.sys.Stdio.Capture.stdout_text()?) == "created $cfg_path\n"
+            assert (std.sys.Stdio.Capture.stderr_text()?) == ""
+
+            // Check file permissions (0600) and nested parent dir permissions (0700)
+            let st_file = minicrond.posix.lstat_path(cfg_path)?
+            assert st_file.kind == minicrond.posix.KIND_REG
+            assert (st_file.mode & 0o777u32) == 0o600u32
+            let st_dir = minicrond.posix.lstat_path(nested_dir)?
+            assert st_dir.kind == minicrond.posix.KIND_DIR
+            assert (st_dir.mode & 0o777u32) == 0o700u32
+
+            // Content matches Go starter template exactly
+            let text = std.sys.Fs.read_text(cfg_path)?
+            assert text == default_config_toml("127.0.0.1:7423")
+            assert text.contains("bind = \"127.0.0.1:7423\"")
+            assert text.contains("tcp_enabled = true")
+            assert text.contains("unix_socket = true")
+            assert text.contains("timezone = \"UTC\"")
+            assert text.contains("max_concurrent_runs = 32")
+            assert text.contains("backend = \"file\"")
+            assert text.contains("worker_flush_interval = 15 # minutes")
+            assert text.contains("db_prune_at = \"03:30\"")
+            assert text.contains("db_keep_for = 30 # days")
+
+            // Refuses to overwrite existing file
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let r2 = dispatch(init_args.view_of())
+            assert r2 == DispatchResult.Exit(1u8)
+            assert !(std.sys.Stdio.Capture.stderr_text()?).is_empty()
+
+            // validate [PATH] succeeds
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let val_args: Vec<str> = ["validate", cfg_path.clone()]
+            let r3 = dispatch(val_args.view_of())
+            assert r3 == DispatchResult.Exit(0u8)
+            assert (std.sys.Stdio.Capture.stdout_text()?) == "valid configuration\n"
+
+            // validate with MINICROND_CONFIG env var
+            std.sys.Env.Test.set("MINICROND_CONFIG", cfg_path.clone())
+            std.sys.Stdio.Capture.clear_stdout()
+            let val_env: Vec<str> = ["validate"]
+            assert dispatch(val_env.view_of()) == DispatchResult.Exit(0u8)
+            assert (std.sys.Stdio.Capture.stdout_text()?) == "valid configuration\n"
+
+            // validate fails on bad config
+            let bad_path = std.path.join(dir.path(), "bad.toml")
+            std.sys.Fs.write(bad_path, std.bytes.of_str("[unknown_section]\nx = 1\n"))?
+            std.sys.Stdio.Capture.clear_stderr()
+            let val_bad: Vec<str> = ["validate", bad_path]
+            assert dispatch(val_bad.view_of()) == DispatchResult.Exit(1u8)
+            assert (std.sys.Stdio.Capture.stderr_text()?).contains("unknown configuration section")
+        }
+    }
+}
+
+test "schema version help daemon dispatch and unknown command" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            // version
+            let v_args: Vec<str> = ["version"]
+            assert dispatch(v_args.view_of()) == DispatchResult.Exit(0u8)
+            assert (std.sys.Stdio.Capture.stdout_text()?) == "minicrond 0.7.1-blood (blood) linux/amd64\n"
+
+            // schema
+            std.sys.Stdio.Capture.clear_stdout()
+            let s_args: Vec<str> = ["schema"]
+            assert dispatch(s_args.view_of()) == DispatchResult.Exit(0u8)
+            let schema_out = std.sys.Stdio.Capture.stdout_text()?
+            assert schema_out.starts_with("{")
+            assert schema_out.contains("\"$$schema\"")
+            assert schema_out.ends_with("\n")
+
+            // help / --help / -h
+            for flag in ["help", "--help", "-h"] {
+                std.sys.Stdio.Capture.clear_stdout()
+                let h_args: Vec<str> = [flag.clone()]
+                assert dispatch(h_args.view_of()) == DispatchResult.Exit(0u8)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("minicrond: trustworthy local job scheduler")
+                assert out.contains("commands: daemon init validate")
+            }
+
+            // unknown command exits 1 and prints usage + error
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let u_args: Vec<str> = ["nope"]
+            assert dispatch(u_args.view_of()) == DispatchResult.Exit(1u8)
+            assert (std.sys.Stdio.Capture.stdout_text()?).contains("commands: daemon")
+            assert (std.sys.Stdio.Capture.stderr_text()?).contains("unknown command \"nope\"")
+
+            // no args -> RunDaemon using env defaults
+            std.sys.Env.Test.set("MINICROND_CONFIG", "/tmp/c.toml")
+            std.sys.Env.Test.set("MINICROND_DATA", "/tmp/d")
+            let no_args: Vec<str> = []
+            assert dispatch(no_args.view_of()) == DispatchResult.RunDaemon { config_path: "/tmp/c.toml", data_dir: "/tmp/d" }
+
+            // daemon with explicit flags
+            let d_args: Vec<str> = ["daemon", "--config", "/a/b.toml", "--data-dir=/x/y"]
+            assert dispatch(d_args.view_of()) == DispatchResult.RunDaemon { config_path: "/a/b.toml", data_dir: "/x/y" }
+        }
+    }
+}
+
+test "flag parsing for daemon run logs runs token and busy retry clamp" {
+    // daemon flags
+    let df1 = parse_daemon_flags(["-config", "a.toml", "-data-dir", "/d"], "def.toml", "/var")?
+    assert df1 == DaemonFlags { config_path: "a.toml", data_dir: "/d" }
+    assert (try parse_daemon_flags(["--unknown"], "def.toml", "/var")).is_err()
+    assert (try parse_daemon_flags(["extra"], "def.toml", "/var")).is_err()
+
+    // run flags in any order
+    assert (parse_run_flags(["myjob"])?) == RunFlags { name: "myjob", wait: false }
+    assert (parse_run_flags(["myjob", "--wait"])?) == RunFlags { name: "myjob", wait: true }
+    assert (parse_run_flags(["--wait", "myjob"])?) == RunFlags { name: "myjob", wait: true }
+    assert (parse_run_flags(["-wait", "myjob"])?) == RunFlags { name: "myjob", wait: true }
+    assert (parse_run_flags(["myjob", "--wait=false"])?) == RunFlags { name: "myjob", wait: false }
+    assert (parse_run_flags(["-wait=1", "myjob"])?) == RunFlags { name: "myjob", wait: true }
+    assert (try parse_run_flags([])).is_err()
+    assert (try parse_run_flags(["--wait"])).is_err()
+    assert (try parse_run_flags(["myjob", "--wait=maybe"])).is_err()
+    assert (try parse_run_flags(["myjob", "--bogus"])).is_err()
+    assert (try parse_run_flags(["a", "b"])).is_err()
+
+    // logs flags in any order
+    assert (parse_logs_flags(["run-1"])?) == LogsFlags { run_id: "run-1", follow: false }
+    assert (parse_logs_flags(["run-1", "--follow"])?) == LogsFlags { run_id: "run-1", follow: true }
+    assert (parse_logs_flags(["-f", "run-1"])?) == LogsFlags { run_id: "run-1", follow: true }
+    assert (parse_logs_flags(["-follow=true", "run-1"])?) == LogsFlags { run_id: "run-1", follow: true }
+    assert (parse_logs_flags(["run-1", "-f=0"])?) == LogsFlags { run_id: "run-1", follow: false }
+    assert (try parse_logs_flags([])).is_err()
+    assert (try parse_logs_flags(["run-1", "-f=nope"])).is_err()
+    assert (try parse_logs_flags(["run-1", "--bad"])).is_err()
+
+    // runs flags
+    assert (parse_runs_flags(["job1"])?) == RunsFlags { name: "job1", limit: 50 }
+    assert (parse_runs_flags(["job1", "--limit", "10"])?) == RunsFlags { name: "job1", limit: 10 }
+    assert (parse_runs_flags(["job1", "--limit=1000"])?) == RunsFlags { name: "job1", limit: 1000 }
+    assert (try parse_runs_flags([])).is_err()
+    assert (try parse_runs_flags(["BAD_NAME"])).is_err()
+    assert (try parse_runs_flags(["job1", "--limit", "0"])).is_err()
+    assert (try parse_runs_flags(["job1", "--limit", "1001"])).is_err()
+    assert (try parse_runs_flags(["job1", "--limit", "abc"])).is_err()
+    assert (try parse_runs_flags(["job1", "--other", "5"])).is_err()
+
+    // busy_retry_delay_secs clamping [1, 10]
+    assert busy_retry_delay_secs("") == 1
+    assert busy_retry_delay_secs("invalid") == 1
+    assert busy_retry_delay_secs("0") == 1
+    assert busy_retry_delay_secs("-5") == 1
+    assert busy_retry_delay_secs("3") == 3
+    assert busy_retry_delay_secs(" 7 ") == 7
+    assert busy_retry_delay_secs("10") == 10
+    assert busy_retry_delay_secs("999") == 10
+
+    // token without --rotate refused
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let t_args: Vec<str> = ["token"]
+            assert dispatch(t_args.view_of()) == DispatchResult.Exit(1u8)
+            assert (std.sys.Stdio.Capture.stderr_text()?).contains("token --rotate")
+
+            // start/stop/restart/delete invalid name refused
+            std.sys.Stdio.Capture.clear_stderr()
+            let bad_act: Vec<str> = ["start", "INVALID!"]
+            assert dispatch(bad_act.view_of()) == DispatchResult.Exit(1u8)
+            assert (std.sys.Stdio.Capture.stderr_text()?).contains("usage: minicrond start NAME")
+        }
+    }
+}
+
+test "parse_crontab handles valid entries deterministic hashes comments and rejections" {
+    let tab = "# header comment\n\nSHELL=/bin/bash\nFOO = \"hello world\"\nBAR='single'\n*/5 * * * * echo \"a   b\" && true\n@daily /usr/local/bin/backup --quiet\n"
+    let entries = parse_crontab(tab, "UTC")?
+    assert entries.len() == 2
+
+    let e0 = entries[0].clone()
+    assert e0.line == 6
+    assert e0.text == "*/5 * * * * echo \"a   b\" && true"
+    assert e0.job.kind == "job"
+    assert e0.job.schedule == "*/5 * * * *"
+    assert e0.job.command == "echo \"a   b\" && true"
+    assert e0.job.shell == "/bin/bash"
+    assert e0.job.timezone == "UTC"
+    assert e0.job.env.get_view("FOO") == .Some("hello world")
+    assert e0.job.env.get_view("BAR") == .Some("single")
+    assert e0.job.env.get_view("SHELL").is_none()
+
+    // Verify deterministic name: "crontab-" + sha256("6:<raw>")[:16]
+    let expected_hash = minicrond.model.sha256_str_hex("6:*/5 * * * * echo \"a   b\" && true")
+    let exp_prefix: view str = expected_hash[0..16]
+    assert e0.job.name == "crontab-${exp_prefix.to_owned()}"
+    assert e0.job.name.len() == 24
+    assert minicrond.model.is_valid_name(e0.job.name)
+
+    let e1 = entries[1].clone()
+    assert e1.line == 7
+    assert e1.job.schedule == "@daily"
+    assert e1.job.command == "/usr/local/bin/backup --quiet"
+    assert e1.job.name != e0.job.name
+
+    // Identical command on different lines gets distinct deterministic names
+    let dup = "* * * * * echo hi\n* * * * * echo hi\n"
+    let dup_entries = parse_crontab(dup, "UTC")?
+    assert dup_entries.len() == 2
+    assert dup_entries[0].job.name != dup_entries[1].job.name
+
+    // Commenting out imported lines preserves comments, blank lines, and env vars
+    let commented = comment_crontab(tab, entries.view_of())
+    assert commented.contains("SHELL=/bin/bash\n")
+    assert commented.contains("# minicrond imported: */5 * * * * echo \"a   b\" && true\n")
+    assert commented.contains("# minicrond imported: @daily /usr/local/bin/backup --quiet\n")
+
+    // Rendered import TOML parses cleanly with config.parse_import
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let toml_out = render_crontab_import_toml(entries.view_of())
+        let parsed_defs = minicrond.config.parse_import(toml_out, minicrond.model.Definition {})?
+        assert parsed_defs.len() == 2
+        assert parsed_defs[0].name == e0.job.name
+        assert parsed_defs[0].command == "echo \"a   b\" && true"
+        assert parsed_defs[1].schedule == "@daily"
+    }
+
+    // Empty / comment-only crontab -> 0 entries
+    assert (parse_crontab("# just comments\n\n", "UTC")?).is_empty()
+
+    // Rejections
+    let err_tz = try parse_crontab("TZ=America/New_York\n* * * * * echo hi\n", "UTC")
+    assert err_tz.is_err()
+    let err_ctz = try parse_crontab("CRON_TZ=UTC\n* * * * * echo hi\n", "UTC")
+    assert err_ctz.is_err()
+    let err_shell = try parse_crontab("SHELL=bash\n* * * * * echo hi\n", "UTC")
+    assert err_shell.is_err()
+    let err_reboot = try parse_crontab("@reboot echo boot\n", "UTC")
+    assert err_reboot.is_err()
+    let err_bare_at = try parse_crontab("@daily\n", "UTC")
+    assert err_bare_at.is_err()
+    let err_pct = try parse_crontab("0 0 * * * date +%Y\n", "UTC")
+    assert err_pct.is_err()
+    let err_short = try parse_crontab("0 0 * * *\n", "UTC")
+    assert err_short.is_err()
+}
+
+test "render_systemd_unit service helpers and non-root refusal" {
+    // Root daemon unit
+    let root_plan = ServicePlan {
+        unit_name: "minicrond",
+        config_path: "/etc/minicrond/config.toml",
+        data_dir: "/var/lib/minicrond",
+        port: 7423,
+    }
+    let root_unit = render_systemd_unit(root_plan, "/usr/local/bin/minicrond")
+    assert root_unit.starts_with("# managed by minicrond service install\n[Unit]\n")
+    assert root_unit.contains("Description=minicrond job scheduler (system)\n")
+    assert !root_unit.contains("User=")
+    assert !root_unit.contains("Group=")
+    assert root_unit.contains("ExecStart=/usr/local/bin/minicrond daemon --config /etc/minicrond/config.toml --data-dir /var/lib/minicrond\n")
+    assert root_unit.contains("ExecReload=/bin/kill -HUP $$MAINPID\n")
+    assert root_unit.contains("KillMode=mixed\nRestart=on-failure\nRestartSec=5s\n")
+    assert root_unit.contains("WantedBy=multi-user.target\n")
+    assert extract_unit_config_path(root_unit) == "/etc/minicrond/config.toml"
+
+    // Per-user daemon unit
+    let user_plan = ServicePlan {
+        unit_name: "minicrond@alice",
+        config_path: "/home/alice/.minicrond/config.toml",
+        data_dir: "/home/alice/.local/share/minicrond",
+        port: 7424,
+        run_as_user: "alice",
+        run_as_uid: 1000u32,
+        run_as_gid: 1000u32,
+        run_as_home: "/home/alice",
+    }
+    let user_unit = render_systemd_unit(user_plan, "/usr/local/bin/minicrond")
+    assert user_unit.contains("Description=minicrond job scheduler (user alice)\n")
+    assert user_unit.contains("User=alice\nGroup=1000\n")
+    assert user_unit.contains("ExecStart=/usr/local/bin/minicrond daemon --config /home/alice/.minicrond/config.toml --data-dir /home/alice/.local/share/minicrond\n")
+    assert extract_unit_config_path(user_unit) == "/home/alice/.minicrond/config.toml"
+
+    // Unmanaged unit ignored by extract_unit_config_path
+    assert extract_unit_config_path("[Service]\nExecStart=/bin/minicrond daemon --config /etc/x.toml\n") == ""
+
+    // parse_bind_port_from_toml
+    assert parse_bind_port_from_toml(default_config_toml("127.0.0.1:7423")) == 7423
+    assert parse_bind_port_from_toml("  bind = \"[::1]:8080\"\n") == 8080
+    assert parse_bind_port_from_toml("bind = \"invalid\"\n") == 0
+    assert parse_bind_port_from_toml("") == 0
+
+    // user name & port validation
+    assert is_valid_user_name("alice")
+    assert is_valid_user_name("_svc-1.2$")
+    assert !is_valid_user_name("")
+    assert !is_valid_user_name("-bad")
+    assert !is_valid_user_name("a/b")
+    assert !is_valid_user_name("a$$b")
+
+    validate_port(1)?
+    validate_port(65535)?
+    assert (try validate_port(0)).is_err()
+    assert (try validate_port(65536)).is_err()
+
+    // service command with no args fails
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let s0: Vec<str> = ["service"]
+            assert dispatch(s0.view_of()) == DispatchResult.Exit(1u8)
+            assert (std.sys.Stdio.Capture.stderr_text()?).contains("usage: minicrond service")
+        }
+    }
+}
+
+test "live CLI HTTP round-trip over Unix socket for list status reload actions runs export import token healthcheck" {
+    provide { std.sys.Host, minicrond.posix.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("mc-cli-unix-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let sock = std.path.join(dir.path(), "minicrond.sock")
+        let sp = std.bytes.of_str(sock)
+        let lfd = minicrond.posix.Raw.unix_listen(sp.view_of(), 0o600u32)
+        assert lfd >= 0
+        defer { let _ = minicrond.posix.Raw.fd_close(lfd) }
+
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MINICROND_DATA", dir.path().clone())
+            std.sys.Env.Test.set("MINICROND_TOKEN", "tok-live")
+
+            // 1. list -> GET /api/v1/jobs -> pretty JSON
+            scope {
+                let srv = fork {
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "GET"
+                        assert req.path == "/api/v1/jobs"
+                        assert req.header("authorization") == .Some("Bearer tok-live")
+                        minicrond.http_wire.resp_json(200u16, "{\"items\":[{\"name\":\"backup\"}]}")
+                    })
+                }
+                let args: Vec<str> = ["list"]
+                let res = dispatch(args.view_of())
+                srv.join_ok()
+                assert res == DispatchResult.Exit(0u8)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("  \"items\": [")
+                assert out.contains("\"name\": \"backup\"")
+            }
+
+            // 2. status -> GET /api/v1/daemon
+            std.sys.Stdio.Capture.clear_stdout()
+            scope {
+                let srv = fork {
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "GET"
+                        assert req.path == "/api/v1/daemon"
+                        minicrond.http_wire.resp_json(200u16, "{\"version\":\"0.7.1-blood\"}")
+                    })
+                }
+                let args: Vec<str> = ["status"]
+                let res = dispatch(args.view_of())
+                srv.join_ok()
+                assert res == DispatchResult.Exit(0u8)
+                assert (std.sys.Stdio.Capture.stdout_text()?).contains("\"version\": \"0.7.1-blood\"")
+            }
+
+            // 3. reload -> POST /api/v1/daemon/reload
+            std.sys.Stdio.Capture.clear_stdout()
+            scope {
+                let srv = fork {
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "POST"
+                        assert req.path == "/api/v1/daemon/reload"
+                        minicrond.http_wire.resp_json(200u16, "{\"reloaded\":true}")
+                    })
+                }
+                let args: Vec<str> = ["reload"]
+                let res = dispatch(args.view_of())
+                srv.join_ok()
+                assert res == DispatchResult.Exit(0u8)
+                assert (std.sys.Stdio.Capture.stdout_text()?).contains("\"reloaded\": true")
+            }
+
+            // 4. start / delete / runs --limit / token --rotate
+            std.sys.Stdio.Capture.clear_stdout()
+            scope {
+                let srv = fork {
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "POST"
+                        assert req.path == "/api/v1/workers/web/restart"
+                        minicrond.http_wire.resp_json(200u16, "{\"status\":\"restarted\"}")
+                    })
+                }
+                let args: Vec<str> = ["restart", "web"]
+                let res = dispatch(args.view_of())
+                srv.join_ok()
+                assert res == DispatchResult.Exit(0u8)
+                assert (std.sys.Stdio.Capture.stdout_text()?).contains("\"status\": \"restarted\"")
+            }
+
+            std.sys.Stdio.Capture.clear_stdout()
+            scope {
+                let srv = fork {
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "DELETE"
+                        assert req.path == "/api/v1/jobs/old-job"
+                        minicrond.http_wire.resp_json(200u16, "{\"deleted\":true}")
+                    })
+                }
+                let args: Vec<str> = ["delete", "old-job"]
+                let res = dispatch(args.view_of())
+                srv.join_ok()
+                assert res == DispatchResult.Exit(0u8)
+                assert (std.sys.Stdio.Capture.stdout_text()?).contains("\"deleted\": true")
+            }
+
+            std.sys.Stdio.Capture.clear_stdout()
+            scope {
+                let srv = fork {
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "GET"
+                        assert req.path == "/api/v1/runs"
+                        assert req.query_param("job") == .Some("backup")
+                        assert req.query_param("limit") == .Some("12")
+                        minicrond.http_wire.resp_json(200u16, "{\"items\":[]}")
+                    })
+                }
+                let args: Vec<str> = ["runs", "backup", "--limit", "12"]
+                let res = dispatch(args.view_of())
+                srv.join_ok()
+                assert res == DispatchResult.Exit(0u8)
+                assert (std.sys.Stdio.Capture.stdout_text()?).contains("\"items\"")
+            }
+
+            std.sys.Stdio.Capture.clear_stdout()
+            scope {
+                let srv = fork {
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "POST"
+                        assert req.path == "/api/v1/token/rotate"
+                        minicrond.http_wire.resp_json(200u16, "{\"token\":\"new-tok\"}")
+                    })
+                }
+                let args: Vec<str> = ["token", "--rotate"]
+                let res = dispatch(args.view_of())
+                srv.join_ok()
+                assert res == DispatchResult.Exit(0u8)
+                assert (std.sys.Stdio.Capture.stdout_text()?).contains("\"token\": \"new-tok\"")
+            }
+
+            // 5. export --format toml writes raw body
+            std.sys.Stdio.Capture.clear_stdout()
+            scope {
+                let srv = fork {
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "GET"
+                        assert req.path == "/api/v1/export"
+                        assert req.query_param("format") == .Some("toml")
+                        minicrond.http_wire.resp_text(200u16, "[[job]]\nname = \"a\"\n")
+                    })
+                }
+                let args: Vec<str> = ["export", "--format", "toml"]
+                let res = dispatch(args.view_of())
+                srv.join_ok()
+                assert res == DispatchResult.Exit(0u8)
+                assert (std.sys.Stdio.Capture.stdout_text()?) == "[[job]]\nname = \"a\"\n"
+            }
+
+            // 6. import PATH -> preview then apply
+            let imp_path = std.path.join(dir.path(), "jobs.toml")
+            std.sys.Fs.write(imp_path, std.bytes.of_str("[[job]]\nname = \"j1\"\ncommand = \"echo 1\"\n"))?
+            std.sys.Stdio.Capture.clear_stdout()
+            scope {
+                let srv = fork {
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "POST"
+                        assert req.path == "/api/v1/import/preview"
+                        let body_s = std.text.from_utf8(req.body) ?? ""
+                        assert body_s.contains("echo 1")
+                        minicrond.http_wire.resp_json(200u16, "{\"content_hash\":\"abc123\"}")
+                    })
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "POST"
+                        assert req.path == "/api/v1/import/apply"
+                        let body_s = std.text.from_utf8(req.body) ?? ""
+                        assert body_s.contains("\"hash\":\"abc123\"")
+                        minicrond.http_wire.resp_json(200u16, "{\"applied\":3}")
+                    })
+                }
+                let args: Vec<str> = ["import", imp_path]
+                let res = dispatch(args.view_of())
+                srv.join_ok()
+                assert res == DispatchResult.Exit(0u8)
+                assert (std.sys.Stdio.Capture.stdout_text()?) == "imported 3 definitions\n"
+            }
+
+            // 7. healthcheck -> 200 silent exit 0; 503 exit 1
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            scope {
+                let srv = fork {
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "GET"
+                        assert req.path == "/readyz"
+                        minicrond.http_wire.resp_text(200u16, "ready\n")
+                    })
+                }
+                let args: Vec<str> = ["healthcheck"]
+                let res = dispatch(args.view_of())
+                srv.join_ok()
+                assert res == DispatchResult.Exit(0u8)
+                assert (std.sys.Stdio.Capture.stdout_text()?) == ""
+                assert (std.sys.Stdio.Capture.stderr_text()?) == ""
+            }
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            scope {
+                let srv = fork {
+                    run_mock_http_once(lfd, { _ =>
+                        minicrond.http_wire.resp_text(503u16, "not ready\n")
+                    })
+                }
+                let args: Vec<str> = ["healthcheck"]
+                let res = dispatch(args.view_of())
+                srv.join_ok()
+                assert res == DispatchResult.Exit(1u8)
+            }
+        }
+    }
+}
+
+test "live CLI run --wait polls until terminal and logs decodes streams and retries 503" {
+    provide { std.sys.Host, minicrond.posix.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("mc-cli-wait-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let sock = std.path.join(dir.path(), "minicrond.sock")
+        let sp = std.bytes.of_str(sock)
+        let lfd = minicrond.posix.Raw.unix_listen(sp.view_of(), 0o600u32)
+        assert lfd >= 0
+        defer { let _ = minicrond.posix.Raw.fd_close(lfd) }
+
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("MINICROND_DATA", dir.path().clone())
+
+            // 1. run --wait: POST ?wait=true returns running -> polls GET /api/v1/runs/<id> -> succeeded
+            let wait_calls: u64 = 0
+            scope {
+                let srv = fork {
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "POST"
+                        assert req.path == "/api/v1/jobs/nightly/trigger"
+                        assert req.query_param("wait") == .Some("true")
+                        minicrond.http_wire.resp_json(200u16, "{\"run_id\":\"r-42\",\"status\":\"running\"}")
+                    })
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "GET"
+                        assert req.path == "/api/v1/runs/r-42"
+                        minicrond.http_wire.resp_json(200u16, "{\"run_id\":\"r-42\",\"status\":\"succeeded\",\"exit_code\":0}")
+                    })
+                }
+                let res = try trigger_with_wait("nightly", true, { ms =>
+                    assert ms == FOLLOW_POLL_INTERVAL_MS
+                    wait_calls = wait_calls + 1
+                    true
+                })
+                srv.join_ok()
+                res?
+            }
+            assert wait_calls == 1
+            assert (std.sys.Stdio.Capture.stderr_text()?).contains("run r-42 is running; waiting for it to finish")
+            assert (std.sys.Stdio.Capture.stdout_text()?).contains("\"status\": \"succeeded\"")
+
+            // 2. logs: 503 read_busy (Retry-After: 3) -> page 1 (stdout, stderr, system) -> page 2 (empty) -> done
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let recorded_waits: Vec<i32> = []
+            scope {
+                let srv = fork {
+                    // First call: 503 read_busy with Retry-After: 3
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "GET"
+                        assert req.path == "/api/v1/runs/r-42/log"
+                        assert req.query_param("after") == .Some("0")
+                        assert req.query_param("limit") == .Some("1000")
+                        let r = minicrond.http_wire.resp_error_json(503u16, "read_busy", "busy")
+                        r.headers.push(("Retry-After", "3"))
+                        r
+                    })
+                    // Second call (same cursor after=0): returns 3 frames
+                    // "hello" = aGVsbG8= , "oops" = b29wcw== , "started" = c3RhcnRlZA==
+                    run_mock_http_once(lfd, { req =>
+                        assert req.query_param("after") == .Some("0")
+                        minicrond.http_wire.resp_json(200u16, "{\"items\":[{\"sequence\":1,\"stream\":1,\"payload\":\"aGVsbG8=\"},{\"sequence\":2,\"stream\":2,\"payload\":\"b29wcw==\"},{\"sequence\":3,\"stream\":3,\"payload\":\"c3RhcnRlZA==\"}]}")
+                    })
+                    // Third call (after=3): empty -> terminates when follow=false
+                    run_mock_http_once(lfd, { req =>
+                        assert req.query_param("after") == .Some("3")
+                        minicrond.http_wire.resp_json(200u16, "{\"items\":[]}")
+                    })
+                }
+                let res = try follow_logs_with_wait("r-42", false, { ms =>
+                    recorded_waits.push(ms)
+                    true
+                })
+                srv.join_ok()
+                res?
+            }
+            assert recorded_waits.len() == 1
+            assert recorded_waits[0] == 3000
+            assert (std.sys.Stdio.Capture.stdout_text()?) == "hello\n[err] oops\n[minicrond] started\n"
+
+            // 3. logs --follow polls after empty page, picks up late frame, stops when wait hook signals stop
+            std.sys.Stdio.Capture.clear_stdout()
+            let follow_polls: u64 = 0
+            scope {
+                let srv = fork {
+                    run_mock_http_once(lfd, { req =>
+                        assert req.query_param("after") == .Some("0")
+                        minicrond.http_wire.resp_json(200u16, "{\"items\":[]}")
+                    })
+                    run_mock_http_once(lfd, { req =>
+                        assert req.query_param("after") == .Some("0")
+                        // "late" = bGF0ZQ==
+                        minicrond.http_wire.resp_json(200u16, "{\"items\":[{\"sequence\":1,\"stream\":1,\"payload\":\"bGF0ZQ==\"}]}")
+                    })
+                    run_mock_http_once(lfd, { req =>
+                        assert req.query_param("after") == .Some("1")
+                        minicrond.http_wire.resp_json(200u16, "{\"items\":[]}")
+                    })
+                }
+                let res = try follow_logs_with_wait("r-42", true, { ms =>
+                    assert ms == FOLLOW_POLL_INTERVAL_MS
+                    follow_polls = follow_polls + 1
+                    follow_polls < 2
+                })
+                srv.join_ok()
+                res?
+            }
+            assert follow_polls == 2
+            assert (std.sys.Stdio.Capture.stdout_text()?) == "late\n"
+
+            // 4. logs: 503 read_timeout exhausts 5 retries when follow=false, clamping Retry-After: 99 -> 10000ms
+            std.sys.Stdio.Capture.clear_stdout()
+            let clamp_waits: Vec<i32> = []
+            scope {
+                let srv = fork {
+                    for _ in 0u64..6u64 {
+                        run_mock_http_once(lfd, { _ =>
+                            let r = minicrond.http_wire.resp_error_json(503u16, "read_timeout", "timed out")
+                            r.headers.push(("Retry-After", "99"))
+                            r
+                        })
+                    }
+                }
+                let res = try follow_logs_with_wait("r-42", false, { ms =>
+                    clamp_waits.push(ms)
+                    true
+                })
+                srv.join_ok()
+                assert res.is_err()
+            }
+            assert clamp_waits.len() == 5
+            for w in clamp_waits {
+                assert w == 10000
+            }
+
+            // 5. MINICROND_BASE_PATH prepended on Unix socket + crontab guards (non-TTY and MINICROND_URL)
+            std.sys.Env.Test.set("MINICROND_BASE_PATH", "/ops/mc")
+            std.sys.Stdio.Capture.clear_stdout()
+            scope {
+                let srv = fork {
+                    run_mock_http_once(lfd, { req =>
+                        assert req.method == "POST"
+                        assert req.path == "/ops/mc/api/v1/workers/worker1/start"
+                        minicrond.http_wire.resp_json(200u16, "{\"started\":true}")
+                    })
+                }
+                let args: Vec<str> = ["start", "worker1"]
+                let res = dispatch(args.view_of())
+                srv.join_ok()
+                assert res == DispatchResult.Exit(0u8)
+                assert (std.sys.Stdio.Capture.stdout_text()?).contains("\"started\": true")
+            }
+
+            // crontab refuses non-TTY
+            std.sys.Stdio.Capture.set_tty(false)
+            std.sys.Stdio.Capture.clear_stderr()
+            let ct_args: Vec<str> = ["crontab"]
+            assert dispatch(ct_args.view_of()) == DispatchResult.Exit(1u8)
+            assert (std.sys.Stdio.Capture.stderr_text()?).contains("interactive terminal")
+
+            // crontab refuses MINICROND_URL
+            std.sys.Env.Test.set("MINICROND_URL", "http://127.0.0.1:7423")
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.clear_stderr()
+            assert dispatch(ct_args.view_of()) == DispatchResult.Exit(1u8)
+            assert (std.sys.Stdio.Capture.stderr_text()?).contains("local daemon")
+        }
+    }
+}

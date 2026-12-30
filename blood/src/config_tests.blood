@@ -1,0 +1,400 @@
+namespace minicrond.config
+
+test "config defaults and basic load" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let cfg = parse_config_toml("")?
+        assert cfg.server.bind == "127.0.0.1:7423"
+        assert cfg.server.tcp_on()
+        assert cfg.server.unix_on()
+        assert cfg.scheduler.timezone == "UTC"
+        assert cfg.scheduler.max_concurrent_runs == 32
+        assert cfg.scheduler.trusted_path is .None
+        assert cfg.queue.is_on()
+        assert cfg.queue.max_items == 100
+        assert cfg.queue.max_per_job == 25
+        assert cfg.queue.max_bytes == 256
+        assert cfg.queue.max_age == 900
+        assert cfg.queue.drain_rate == 5
+        assert cfg.queue.max_pending_retries == 500
+        assert cfg.storage.keep_runs_default == 10000
+        assert cfg.storage.keep_for_default == 7
+        assert cfg.storage.audit_keep == 10000
+        assert cfg.storage.synchronous == "full"
+        assert cfg.logs.backend == "file"
+        assert cfg.logs.max_line == 256
+        assert cfg.logs.worker_flush_interval == 15
+        assert cfg.logs.db_keep_for == 30
+        assert cfg.logs.db_prune_at == "03:30"
+        assert cfg.logs.db_max_size == 0
+        assert cfg.logs.durability == "batch"
+        assert cfg.logs.sync_interval == 2000
+        assert cfg.logs.sync_max_dirty == 1024
+        assert cfg.logs.disk_budget_bytes() == 0
+        assert cfg.logs.disk_min_free_bytes() == 512 * 1024 * 1024
+        assert cfg.logs.quarantine_max_bytes() == 0
+        assert cfg.logs.quarantine_keep_secs() == 0
+        assert cfg.reads.slots == 4
+        assert cfg.reads.budget == 32
+        assert cfg.reads.work_timeout == 20
+
+        // Load from file via TempDir
+        let dir = std.r#test.TempDir.with_prefix("mc-cfg-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path = "${dir.path()}/minicrond.toml"
+        std.sys.write_text(path, "[server]\nbind = '127.0.0.1:9000'\n[scheduler]\ntimezone = 'UTC'\n")?
+        let loaded = load(path)?
+        assert loaded.server.bind == "127.0.0.1:9000"
+    }
+}
+
+test "config server listeners bind and split_host_port" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let (h1, p1) = split_host_port("127.0.0.1:7423")?
+        assert h1 == "127.0.0.1" && p1 == 7423u16
+        let (h2, p2) = split_host_port("[::1]:8080")?
+        assert h2 == "::1" && p2 == 8080u16
+        let (h3, p3) = split_host_port("localhost:1")?
+        assert h3 == "localhost" && p3 == 1u16
+        let (_, p4) = split_host_port("127.0.0.1:65535")?
+        assert p4 == 65535u16
+
+        assert (try split_host_port("127.0.0.1:0")).is_err()
+        assert (try split_host_port("127.0.0.1:65536")).is_err()
+        assert (try split_host_port("127.0.0.1:-1")).is_err()
+        assert (try split_host_port("127.0.0.1:abc")).is_err()
+        assert (try split_host_port("127.0.0.1:")).is_err()
+        assert (try split_host_port("not a TCP address")).is_err()
+
+        // Unix-only ignores invalid bind
+        let ucfg = parse_config_toml("[server]\ntcp_enabled = false\nbind = 'not a TCP address'\n")?
+        assert !ucfg.server.tcp_on()
+        assert ucfg.server.unix_on()
+
+        // Both disabled rejected
+        assert (try parse_config_toml("[server]\ntcp_enabled = false\nunix_socket = false\n")).is_err()
+
+        // Non-loopback without allow_insecure_remote rejected; allowed with true
+        assert (try parse_config_toml("[server]\nbind = '0.0.0.0:7423'\n")).is_err()
+        let rcfg = parse_config_toml("[server]\nbind = '0.0.0.0:7423'\nallow_insecure_remote = true\n")?
+        assert rcfg.server.allow_insecure_remote
+    }
+}
+
+test "config definitions explicit zero and defaults" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let content = """
+[defaults]
+shell = "/bin/bash"
+timeout = 60
+retries = 3
+
+[[init]]
+name = "prepare"
+command = "true"
+timeout = 0
+
+[[init]]
+name = "prepare-default"
+command = "true"
+
+[[job]]
+name = "explicit"
+command = "true"
+schedule = "@every 1m"
+timeout = 0
+retries = 0
+
+[[job]]
+name = "omitted"
+command = "true"
+schedule = "@every 1m"
+
+[[worker]]
+name = "serve"
+command = "sleep 60"
+"""
+        let cfg = parse_config_toml(content)?
+        assert cfg.all_definitions().len() == 5
+        assert cfg.init_defs[0].run_on_start
+        assert cfg.init_defs[0].source == "config"
+        assert cfg.init_defs[0].timeout == 0
+        assert cfg.init_defs[1].timeout == 60
+        assert cfg.init_defs[1].retries == 0
+
+        assert cfg.job_defs[0].timeout == 0
+        assert cfg.job_defs[0].retries == 0
+        assert cfg.job_defs[0].shell == "/bin/bash"
+        assert cfg.job_defs[1].timeout == 60
+        assert cfg.job_defs[1].retries == 3
+
+        assert cfg.worker_defs[0].kind == minicrond.model.KIND_WORKER
+        assert cfg.worker_defs[0].retries == 0
+        assert cfg.worker_defs[0].retry_delay == 0
+        assert cfg.worker_defs[0].timeout == 60
+
+        // Reject invalid config shapes
+        assert (try parse_config_toml("[include]\npaths = ['jobs/*.toml']\n")).is_err()
+        assert (try parse_config_toml("[[alert_channel]]\nname = 'ops'\n")).is_err()
+        assert (try parse_config_toml("[[init]]\nname = 'bad'\ncommand = 'true'\nschedule = '@daily'\n")).is_err()
+        assert (try parse_config_toml("[[init]]\nname = 'same'\ncommand = 'true'\n[[job]]\nname = 'same'\ncommand = 'true'\nschedule = '@daily'\n")).is_err()
+        assert (try parse_config_toml("[[job]]\nname = 'no-sched'\ncommand = 'true'\n")).is_err()
+        assert (try parse_config_toml("[defaults]\ncommand = 'true'\n")).is_err()
+        assert (try parse_config_toml("[defaults]\nunknown = 1\n")).is_err()
+    }
+}
+
+test "config parse_import export_toml and editable_input_json roundtrip" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let global = minicrond.model.Definition {
+            shell: "/bin/bash",
+            grace: 40,
+            timeout: 60,
+            retries: 3,
+            retry_delay: 15,
+            timezone: "UTC",
+        }
+        let bundle = """
+[defaults]
+shell = "/bin/zsh"
+
+[[job]]
+name = "explicit"
+command = "true"
+schedule = "0 9 * * *"
+timeout = 0
+retries = 0
+[job.env]
+FOO = "bar"
+
+[[job]]
+name = "omitted"
+command = "true"
+schedule = "@every 5m"
+
+[[worker]]
+name = "w1"
+argv = ["/bin/sleep", "10"]
+timeout = 0
+"""
+        let defs = parse_import(bundle, global)?
+        assert defs.len() == 3
+        assert defs[0].shell == "/bin/zsh"
+        assert defs[0].grace == 40
+        assert defs[0].timeout == 0
+        assert defs[0].retries == 0
+        assert defs[0].retry_delay == 15
+        assert defs[1].timeout == 60
+        assert defs[1].retries == 3
+        assert defs[2].kind == minicrond.model.KIND_WORKER
+        assert defs[2].timeout == 0
+        assert defs[2].retries == 0
+
+        // editable_input_json preserves explicit zero when default is nonzero
+        let ed_json = editable_input_json(defs[0], global)
+        assert ed_json.contains("\"timeout\":0")
+        assert ed_json.contains("\"retries\":0")
+
+        // Without nonzero default, explicit zero is omitted
+        let plain_json = editable_input_json(defs[0], minicrond.model.Definition {})
+        assert !plain_json.contains("\"timeout\":")
+        assert !plain_json.contains("\"retries\":")
+
+        // export_toml -> parse_import roundtrip preserves explicit zeros and env
+        let exported = export_toml(defs.view_of())
+        let reimported = parse_import(exported, global)?
+        assert reimported.len() == 3
+        assert reimported[0].name == "explicit"
+        assert reimported[0].timeout == 0
+        assert reimported[0].retries == 0
+        assert (reimported[0].env.get_view("FOO") ?? "") == "bar"
+        assert reimported[1].timeout == 60
+        assert reimported[1].retries == 3
+        assert reimported[2].kind == minicrond.model.KIND_WORKER
+        assert reimported[2].timeout == 0
+    }
+}
+
+test "config schedule clock timezone and disk budget validation" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        // Clock validation
+        assert validate_clock("00:00")
+        assert validate_clock("03:30")
+        assert validate_clock("23:59")
+        assert !validate_clock("24:00")
+        assert !validate_clock("25:00")
+        assert !validate_clock("3:30")
+        assert !validate_clock("12:60")
+
+        // Schedule validation
+        assert validate_schedule_syntax("@every 1s")
+        assert validate_schedule_syntax("@every 1m30s")
+        assert validate_schedule_syntax("@every 1.5s")
+        assert validate_schedule_syntax("@every 2h")
+        assert !validate_schedule_syntax("@every 500ms")
+        assert !validate_schedule_syntax("@every 0s")
+        assert !validate_schedule_syntax("@every -5s")
+        assert !validate_schedule_syntax("@every nope")
+        assert validate_schedule_syntax("@daily")
+        assert validate_schedule_syntax("@hourly")
+        assert validate_schedule_syntax("@midnight")
+        assert !validate_schedule_syntax("@bogus")
+        assert validate_schedule_syntax("*/5 9-17 * * 1-5")
+        assert validate_schedule_syntax("0 0 1 jan-dec mon-fri")
+        assert validate_schedule_syntax("0 9 * * ?")
+        assert !validate_schedule_syntax("60 * * * *")
+        assert !validate_schedule_syntax("* 24 * * *")
+        assert !validate_schedule_syntax("* * 0 * *")
+        assert !validate_schedule_syntax("* * * * 7")
+        assert !validate_schedule_syntax("* * * *")
+        assert !validate_schedule_syntax("* * * * * *")
+
+        // Explicit zero disk_min_free disables headroom
+        let dcfg = parse_config_toml("[logs]\ndisk_min_free = 0\ndisk_budget = 2048\nquarantine_keep_for = 14\nquarantine_max_size = 256\n")?
+        assert dcfg.logs.disk_min_free_bytes() == 0
+        assert dcfg.logs.disk_budget_bytes() == 2048 * 1024 * 1024
+        assert dcfg.logs.quarantine_max_bytes() == 256 * 1024 * 1024
+        assert dcfg.logs.quarantine_keep_secs() == 14 * 86400
+
+        // Queue and reads bounds
+        assert (try parse_config_toml("[queue]\nmax_items = 10\nmax_per_job = 11\n")).is_err()
+        assert (try parse_config_toml("[reads]\nbudget = 7\n")).is_err()
+        assert (try parse_config_toml("[storage]\nsynchronous = 'off'\n")).is_err()
+        assert (try parse_config_toml("[logs]\ndurability = 'always'\n")).is_err()
+        assert (try parse_config_toml("[logs]\nsync_interval = 99\n")).is_err()
+
+        // Timezone validation via system zoneinfo & effective_job_defaults
+        let tz_cfg = parse_config_toml("[scheduler]\ntimezone = 'Asia/Ho_Chi_Minh'\n")?
+        assert effective_job_defaults(tz_cfg).timezone == "Asia/Ho_Chi_Minh"
+        let tz_override = parse_config_toml("[scheduler]\ntimezone = 'Asia/Ho_Chi_Minh'\n[defaults]\ntimezone = 'Europe/Berlin'\n")?
+        assert effective_job_defaults(tz_override).timezone == "Europe/Berlin"
+        assert (try parse_config_toml("[scheduler]\ntimezone = 'Mars/Olympus_Mons'\n")).is_err()
+
+        // Trusted path validation in config
+        let tp_ok = parse_config_toml("[scheduler]\ntrusted_path = ['/bin', '/usr/bin']\n")?
+        assert tp_ok.scheduler.trusted_path is .Some(_)
+        assert (try parse_config_toml("[scheduler]\ntrusted_path = []\n")).is_err()
+        assert (try parse_config_toml("[scheduler]\ntrusted_path = ['/tmp']\n")).is_err()
+    }
+}
+
+test "config run_as validation" {
+    provide { minicrond.posix.Raw } {
+        validate_run_as_for_euid("", 1000u32)?
+        assert (try validate_run_as_for_euid("root", 1000u32)).is_err()
+        validate_run_as_for_euid("root", 0u32)?
+        validate_run_as_for_euid("0", 0u32)?
+        validate_run_as_for_euid("root:root", 0u32)?
+        validate_run_as_for_euid("0:0", 0u32)?
+        assert (try validate_run_as_for_euid("root:", 0u32)).is_err()
+        assert (try validate_run_as_for_euid(":root", 0u32)).is_err()
+        assert (try validate_run_as_for_euid(":", 0u32)).is_err()
+        assert (try validate_run_as_for_euid("definitely-not-a-user-xyz", 0u32)).is_err()
+        assert (try validate_run_as_for_euid("root:definitely-not-a-group-xyz", 0u32)).is_err()
+        assert (try validate_run_as_for_euid("root:99999999", 0u32)).is_err()
+    }
+}
+
+test "config definition field validation and policies" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let empty = minicrond.model.Definition {}
+
+        // on_history_unavailable policy
+        let base = "[[job]]\nname = 'billing'\ncommand = 'true'\nschedule = '@every 1m'\n"
+        let d_def = parse_import(base, empty)?
+        assert d_def[0].on_history_unavailable == ""
+        let d_run = parse_import("${base}on_history_unavailable = 'run'\n", empty)?
+        assert d_run[0].on_history_unavailable == "run"
+        let d_skip = parse_import("${base}on_history_unavailable = 'skip'\n", empty)?
+        assert d_skip[0].on_history_unavailable == "skip"
+        assert (try parse_import("${base}on_history_unavailable = 'never'\n", empty)).is_err()
+        assert (try parse_import("[[worker]]\nname = 'w'\ncommand = 'true'\non_history_unavailable = 'skip'\n", empty)).is_err()
+
+        // Default on_history_unavailable applies only to jobs
+        let hist_defaults = minicrond.model.Definition { on_history_unavailable: "skip" }
+        let mixed = parse_import(
+            "${base}[[job]]\nname = 'cleanup'\ncommand = 'true'\nschedule = '@every 1m'\non_history_unavailable = 'run'\n[[worker]]\nname = 'w'\ncommand = 'true'\n",
+            hist_defaults,
+        )?
+        assert mixed[0].on_history_unavailable == "skip"
+        assert mixed[1].on_history_unavailable == "run"
+        assert mixed[2].on_history_unavailable == ""
+
+        // Retry bounds for jobs and workers
+        let r_ok = parse_import("${base}retries = 2\nretry_delay = 1\n", empty)?
+        assert r_ok[0].retries == 2 && r_ok[0].retry_delay == 1
+        assert (try parse_import("${base}retries = -1\n", empty)).is_err()
+        assert (try parse_import("${base}retries = 1001\n", empty)).is_err()
+        assert (try parse_import("${base}retry_delay = -1\n", empty)).is_err()
+        assert (try parse_import("${base}retry_delay = 86401\n", empty)).is_err()
+        assert (try parse_import("[[worker]]\nname = 'w'\ncommand = 'true'\nretries = 1\n", empty)).is_err()
+        assert (try parse_import("[[worker]]\nname = 'w'\ncommand = 'true'\nretry_delay = 5\n", empty)).is_err()
+        assert (try parse_import("[[worker]]\nname = 'w'\ncommand = 'true'\nschedule = '@daily'\n", empty)).is_err()
+
+        // log_max bounds and duration string rejection
+        let lm_ok = parse_import("${base}log_max = 1048576\n", empty)?
+        assert lm_ok[0].log_max == 1048576
+        assert (try parse_import("${base}log_max = -1\n", empty)).is_err()
+        assert (try parse_import("${base}log_max = 1048577\n", empty)).is_err()
+        assert (try parse_import("${base}timeout = '10s'\n", empty)).is_err()
+
+        // argv[0], command/argv exclusivity, env & secret_env, env_file, signals, success_codes, priority
+        let argv_ok = minicrond.model.Definition { name: "exec", argv: ["/bin/echo", ""] }
+        validate_definition_input(mut argv_ok, empty)?
+        let argv_empty0 = minicrond.model.Definition { name: "exec", argv: ["", "arg"] }
+        assert (try validate_definition_input(mut argv_empty0, empty)).is_err()
+        let both_cmd_argv = minicrond.model.Definition { name: "exec", command: "true", argv: ["/bin/true"] }
+        assert (try validate_definition_input(mut both_cmd_argv, empty)).is_err()
+        let neither_cmd_argv = minicrond.model.Definition { name: "exec" }
+        assert (try validate_definition_input(mut neither_cmd_argv, empty)).is_err()
+
+        let bad_env = minicrond.model.Definition { name: "e", command: "true" }
+        bad_env.env.insert("BAD=KEY", "v")
+        assert (try validate_definition_input(mut bad_env, empty)).is_err()
+
+        let ok_sec = minicrond.model.Definition { name: "s", command: "true" }
+        ok_sec.secret_env.insert("API_KEY", "env:MY_KEY")
+        ok_sec.secret_env.insert("CERT", "file:/etc/ssl/cert.pem")
+        validate_definition_input(mut ok_sec, empty)?
+
+        let bad_sec = minicrond.model.Definition { name: "s", command: "true" }
+        bad_sec.secret_env.insert("CERT", "file:relative/path")
+        assert (try validate_definition_input(mut bad_sec, empty)).is_err()
+
+        let bad_env_file = minicrond.model.Definition { name: "f", command: "true", env_file: "rel.env" }
+        assert (try validate_definition_input(mut bad_env_file, empty)).is_err()
+
+        let ok_sig = minicrond.model.Definition { name: "sig", command: "true", stop_signal: "INT" }
+        validate_definition_input(mut ok_sig, empty)?
+        let bad_sig = minicrond.model.Definition { name: "sig", command: "true", stop_signal: "SIGBOGUS" }
+        assert (try validate_definition_input(mut bad_sig, empty)).is_err()
+
+        let bad_code = minicrond.model.Definition { name: "c", command: "true", success_codes: [256], has_success_codes: true }
+        assert (try validate_definition_input(mut bad_code, empty)).is_err()
+
+        let bad_prio = minicrond.model.Definition { name: "p", command: "true", priority: 1 }
+        assert (try validate_definition_input(mut bad_prio, empty)).is_err()
+
+        let bad_ros = minicrond.model.Definition { name: "r", command: "true", run_on_start: true }
+        assert (try validate_definition_input(mut bad_ros, empty)).is_err()
+
+        let bad_backoff = minicrond.model.Definition { name: "w", kind: minicrond.model.KIND_WORKER, command: "true", restart_delay: 10, restart_backoff_max: 5 }
+        assert (try validate_definition_input(mut bad_backoff, empty)).is_err()
+
+        // Duration overflow protection
+        let max_sec = std.i64.MAX / 1_000_000_000
+        let max_days = std.i64.MAX / 86_400_000_000_000
+        let sec_ok = minicrond.model.Definition { name: "d1", command: "true", timeout: max_sec }
+        validate_definition_input(mut sec_ok, empty)?
+        let sec_over = minicrond.model.Definition { name: "d2", command: "true", timeout: max_sec + 1 }
+        assert (try validate_definition_input(mut sec_over, empty)).is_err()
+        let day_ok = minicrond.model.Definition { name: "d3", command: "true", keep_for: max_days }
+        validate_definition_input(mut day_ok, empty)?
+        let day_over = minicrond.model.Definition { name: "d4", command: "true", keep_for: max_days + 1 }
+        assert (try validate_definition_input(mut day_over, empty)).is_err()
+
+        // LogsConfig saturation on huge values
+        let huge_logs = LogsConfig { db_max_size: std.i64.MAX, disk_budget: std.i64.MAX }
+        assert huge_logs.max_size_bytes() == std.i64.MAX
+        assert huge_logs.disk_budget_bytes() == std.i64.MAX
+    }
+}

@@ -1,0 +1,1634 @@
+namespace minicrond.daemon
+
+priv const EXECUTOR_SHUTDOWN_TIMEOUT_MS: i64 = 15_000
+priv const INIT_WAIT_TIMEOUT_MS: i64 = 3_600_000
+priv const CONTROL_POLL_MS: i32 = 250i32
+priv const LOGS_LOOP_TICK_MS: i32 = 2000i32
+priv const MAINT_LOOP_TICK_MS: i32 = 10_000i32
+priv const RETENTION_INTERVAL_US: i64 = 3_600_000_000
+priv const PRUNE_RECHECK_INTERVAL_US: i64 = 3_600_000_000
+priv const DISK_CHECK_COOLDOWN_US: i64 = 10_000_000
+priv const RETENTION_PAGE_SIZE: i64 = 128
+priv const DAY_US: i64 = 86_400_000_000
+priv const MINUTE_US: i64 = 60_000_000
+priv const API_WORKER_COUNT: u64 = 4u64
+
+@derive(Show)
+pub struct DaemonError {
+    pub message: str
+}
+
+pub struct DaemonEnv {
+    pub force_commit_sync: bool = false
+    pub base_path: str = ""
+    pub allow_iframe: bool = false
+}
+
+pub fn read_daemon_env() -> DaemonEnv needs { std.sys.Env } {
+    DaemonEnv {
+        force_commit_sync: (std.sys.Env.var("MINICROND_HISTORY_SYNC") ?? "") == "commit",
+        base_path: std.sys.Env.var("MINICROND_BASE_PATH") ?? "",
+        allow_iframe: minicrond.http_wire.allow_iframe_from_env(std.sys.Env.var("MINICROND_ALLOW_IFRAME") ?? ""),
+    }
+}
+
+@derive(Copy)
+priv struct DaemonLocks {
+    dir_fd: i32 = -1i32
+    lock_fd: i32 = -1i32
+    read_only: bool = false
+}
+
+priv struct LiveConfig {
+    sync_interval_ms: i64 = 2000
+    storage: minicrond.config.StorageConfig = minicrond.config.StorageConfig {}
+    logs: minicrond.config.LogsConfig = minicrond.config.LogsConfig {}
+    timezone: str = "UTC"
+    disk_check_requested: bool = false
+    stop_efd: i32 = -1i32
+}
+
+// ---------------------------------------------------------------------------
+// Thread argument envelopes (all linear values moved cleanly across threads)
+// ---------------------------------------------------------------------------
+
+priv linear struct ReactorArg {
+    exec: minicrond.executor.Executor
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv linear struct ExecBgArg {
+    exec: minicrond.executor.Executor
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv linear struct SchedArg {
+    sched: minicrond.scheduler.Scheduler
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv linear struct SuperArg {
+    super: minicrond.supervisor.Supervisor
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv linear struct AlertsArg {
+    alerts: minicrond.alerts.Dispatcher
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv linear struct LogsBridgeArg {
+    logs: minicrond.logstore.LogStore
+    exec: minicrond.executor.Executor
+    super: minicrond.supervisor.Supervisor
+    alerts: minicrond.alerts.Dispatcher
+    live_cfg: std.sync.Shared<std.sync.Mutex<LiveConfig>>
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv linear struct ApiLoopArg {
+    server: minicrond.api.Server
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv linear struct MaintArg {
+    store: minicrond.store.Store
+    logs: minicrond.logstore.LogStore
+    ldb: Option<minicrond.logdb.LogDb>
+    live_cfg: std.sync.Shared<std.sync.Mutex<LiveConfig>>
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+// ---------------------------------------------------------------------------
+// Structured stderr logging (Go slog level=INFO/WARN/ERROR convention)
+// ---------------------------------------------------------------------------
+
+priv fn escape_log_value(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn log_line(level: str, msg: str) needs { std.sys.Stdio, minicrond.posix.Raw } {
+    let ts = minicrond.model.format_rfc3339_us(minicrond.posix.Raw.now_unix_us())
+    let emsg = escape_log_value(msg)
+    std.sys.Stdio.eprintln("time=$ts level=$level msg=\"$emsg\"")
+}
+
+priv fn log_info(msg: str) needs { std.sys.Stdio, minicrond.posix.Raw } {
+    log_line("INFO", msg)
+}
+
+priv fn log_warn(msg: str) needs { std.sys.Stdio, minicrond.posix.Raw } {
+    log_line("WARN", msg)
+}
+
+priv fn log_error(msg: str) needs { std.sys.Stdio, minicrond.posix.Raw } {
+    log_line("ERROR", msg)
+}
+
+// ---------------------------------------------------------------------------
+// Data directory privacy & flock locking (with ADR-16 RO-volume fallback)
+// ---------------------------------------------------------------------------
+
+priv fn ensure_private_data_dir(data_dir: str) needs { std.sys.Fs, std.sys.Stdio, minicrond.posix.Raw } fails { DaemonError } {
+    let st = minicrond.posix.lstat_path(data_dir) catch {
+        e => fail DaemonError { message: "stat data directory $data_dir failed: errno ${e.code}" },
+    }
+    if st.kind != minicrond.posix.KIND_DIR {
+        fail DaemonError { message: "data directory must be a private directory" }
+    }
+    let perm = st.mode & 0o777u32
+    if (perm & 0o077u32) == 0u32 {
+        return
+    }
+    let refuse = "data directory $data_dir must be a private directory (run chmod 700 on it, or point MINICROND_DATA at a subdirectory, which minicrond creates privately)"
+    let my_uid = minicrond.posix.Raw.geteuid()
+    if st.uid != my_uid {
+        fail DaemonError { message: refuse }
+    }
+    let entries = std.sys.Fs.list(data_dir) catch {
+        _ => fail DaemonError { message: refuse },
+    }
+    for i in 0u64..entries.len() {
+        if entries[i].name != "lost+found" {
+            fail DaemonError { message: refuse }
+        }
+    }
+    minicrond.posix.chmod_path(data_dir, 0o700u32) catch {
+        e => fail DaemonError { message: "$refuse (chmod failed: errno ${e.code})" },
+    }
+    log_warn("tightened an empty data directory to mode 0700: $data_dir")
+}
+
+priv fn write_lock_pid(fd: i32) needs { minicrond.posix.Raw } fails { DaemonError } {
+    let rc = minicrond.posix.Raw.ftruncate(fd, 0)
+    if rc < 0 {
+        fail DaemonError { message: "truncate daemon lock failed: errno ${-rc}" }
+    }
+    let pid = minicrond.posix.Raw.getpid()
+    let line = "$pid\n"
+    let bytes = std.bytes.of_str(line)
+    minicrond.posix.write_all_fd(fd, bytes.view_of()) catch {
+        e => fail DaemonError { message: "write daemon lock pid failed: errno ${e.code}" },
+    }
+    let src = minicrond.posix.Raw.fsync_fd(fd)
+    if src < 0 {
+        fail DaemonError { message: "sync daemon lock failed: errno ${-src}" }
+    }
+}
+
+priv fn acquire_lock(data_dir: str) -> DaemonLocks needs { std.sys.Fs, std.sys.Stdio, minicrond.posix.Raw } fails { DaemonError } {
+    match (try minicrond.posix.lstat_path(data_dir)) {
+        .Ok(st) => {
+            if st.kind == minicrond.posix.KIND_SYMLINK {
+                fail DaemonError { message: "data directory must not be a symlink" }
+            }
+            if st.kind != minicrond.posix.KIND_DIR {
+                fail DaemonError { message: "data directory must be a private directory" }
+            }
+        },
+        .Err(e) => {
+            if e.code == minicrond.posix.ENOENT {
+                std.sys.Fs.make_dir_all(data_dir) catch {
+                    ioe => fail DaemonError { message: "create data directory $data_dir failed: ${ioe.kind.message()}" },
+                }
+                minicrond.posix.chmod_path(data_dir, 0o700u32) catch {
+                    ce => fail DaemonError { message: "chmod data directory $data_dir failed: errno ${ce.code}" },
+                }
+            } else {
+                fail DaemonError { message: "lstat data directory $data_dir failed: errno ${e.code}" }
+            }
+        },
+    }
+
+    ensure_private_data_dir(data_dir)?
+
+    // Lock the data directory itself so RO and RW daemons exclude each other.
+    let dir_bytes = std.bytes.of_str(data_dir)
+    let dir_fd: i32 = -1i32
+    let drc = minicrond.posix.Raw.open_lock(dir_bytes.view_of(), 1i32, 1i32, mut dir_fd)
+    if drc < 0 {
+        fail DaemonError { message: "open data directory $data_dir for lock failed: errno ${-drc}" }
+    }
+    let dfrc = minicrond.posix.Raw.flock_fd(dir_fd, 1i32)
+    if dfrc < 0 {
+        let _ = minicrond.posix.Raw.fd_close(dir_fd)
+        fail DaemonError { message: "data directory is locked by another daemon (errno ${-dfrc})" }
+    }
+
+    // Lock <data_dir>/minicrond.lock, falling back to RO lock on EROFS/EACCES (ADR-16).
+    let lock_path = std.path.join(data_dir, "minicrond.lock")
+    let lock_bytes = std.bytes.of_str(lock_path)
+    let lock_fd: i32 = -1i32
+    let lrc = minicrond.posix.Raw.open_lock(lock_bytes.view_of(), 0i32, 0i32, mut lock_fd)
+    let read_only = false
+    if lrc < 0 {
+        let err = -lrc
+        if err == minicrond.posix.EROFS || err == minicrond.posix.EACCES {
+            read_only = true
+            let ro_rc = minicrond.posix.Raw.open_lock(lock_bytes.view_of(), 1i32, 0i32, mut lock_fd)
+            if ro_rc < 0 {
+                let ro_err = -ro_rc
+                if ro_err == minicrond.posix.ENOENT {
+                    log_warn("data directory is not writable; running without history writes: $data_dir")
+                    return DaemonLocks { dir_fd, lock_fd: -1i32, read_only: true }
+                }
+                let _ = minicrond.posix.Raw.fd_close(dir_fd)
+                fail DaemonError { message: "open lock file $lock_path read-only failed: errno $ro_err" }
+            }
+        } else {
+            let _ = minicrond.posix.Raw.fd_close(dir_fd)
+            fail DaemonError { message: "open lock file $lock_path failed: errno $err" }
+        }
+    }
+
+    let lfrc = minicrond.posix.Raw.flock_fd(lock_fd, 1i32)
+    if lfrc < 0 {
+        let _ = minicrond.posix.Raw.fd_close(lock_fd)
+        let _ = minicrond.posix.Raw.fd_close(dir_fd)
+        fail DaemonError { message: "data directory is locked by another daemon (errno ${-lfrc})" }
+    }
+
+    if read_only {
+        log_warn("data directory is not writable; running without history writes: $data_dir")
+    } else {
+        let wres = try write_lock_pid(lock_fd)
+        if wres is .Err(we) {
+            let _ = minicrond.posix.Raw.fd_close(lock_fd)
+            let _ = minicrond.posix.Raw.fd_close(dir_fd)
+            fail we
+        }
+    }
+
+    DaemonLocks { dir_fd, lock_fd, read_only }
+}
+
+priv fn release_locks(locks: DaemonLocks) needs { minicrond.posix.Raw } {
+    if locks.lock_fd >= 0 {
+        let _ = minicrond.posix.Raw.fd_close(locks.lock_fd)
+    }
+    if locks.dir_fd >= 0 {
+        let _ = minicrond.posix.Raw.fd_close(locks.dir_fd)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Config helpers, boot_id, alert validation, daily schedule
+// ---------------------------------------------------------------------------
+
+priv fn read_boot_id() -> str needs { std.sys.Fs, std.sys.Random } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id")
+    if raw_opt is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    (try minicrond.model.new_uuid_v4()).ok() ?? "unknown-boot"
+}
+
+priv fn make_queue_options(q: minicrond.config.QueueConfig) -> minicrond.executor.QueueOptions {
+    minicrond.executor.QueueOptions {
+        disabled: !q.is_on(),
+        max_items: q.max_items,
+        max_per_job: q.max_per_job,
+        max_bytes: q.max_bytes * 1024,
+        max_age_s: q.max_age,
+        drain_rate: q.drain_rate,
+        max_pending_retries: q.max_pending_retries,
+    }
+}
+
+priv fn queue_equal(a: minicrond.config.QueueConfig, b: minicrond.config.QueueConfig) -> bool {
+    a.is_on() == b.is_on()
+        && a.max_items == b.max_items
+        && a.max_per_job == b.max_per_job
+        && a.max_bytes == b.max_bytes
+        && a.max_age == b.max_age
+        && a.drain_rate == b.drain_rate
+        && a.max_pending_retries == b.max_pending_retries
+}
+
+priv fn apply_disk_policy(
+    logs: minicrond.logstore.LogStore,
+    data_dir: str,
+    lcfg: minicrond.config.LogsConfig,
+) {
+    logs.set_disk_policy(.Some(minicrond.logstore.DiskPolicy {
+        dir: data_dir.clone(),
+        budget_bytes: lcfg.disk_budget_bytes(),
+        min_free_bytes: lcfg.disk_min_free_bytes(),
+    }))
+}
+
+priv fn validate_alert_references(
+    defs: [minicrond.model.Definition],
+    channels: [minicrond.model.AlertChannel],
+) -> Option<str> {
+    let available: Set<str> = Set.new()
+    for ch in channels {
+        let _ = available.insert(ch.name.clone())
+    }
+    for d in defs {
+        for name in d.alerts {
+            if !available.contains(name) {
+                return .Some("${d.name}.alerts: unknown channel \"$name\"")
+            }
+        }
+    }
+    .None
+}
+
+priv fn check_restart_required(
+    current: minicrond.config.Config,
+    next: minicrond.config.Config,
+) -> Option<str> {
+    if next.server.bind != current.server.bind
+        || next.server.unix_on() != current.server.unix_on()
+        || next.server.tcp_on() != current.server.tcp_on()
+    {
+        return .Some("server.bind, server.tcp_enabled, and server.unix_socket require daemon restart")
+    }
+    if next.scheduler.max_concurrent_runs != current.scheduler.max_concurrent_runs
+        || next.logs.max_line != current.logs.max_line
+    {
+        return .Some("scheduler.max_concurrent_runs and logs.max_line require daemon restart")
+    }
+    if next.scheduler.trusted_path != current.scheduler.trusted_path {
+        return .Some("scheduler.trusted_path requires daemon restart")
+    }
+    if !queue_equal(next.queue, current.queue) {
+        return .Some("[queue] settings require daemon restart")
+    }
+    if next.storage.synchronous != current.storage.synchronous {
+        return .Some("storage.synchronous requires daemon restart")
+    }
+    if next.reads != current.reads {
+        return .Some("the [reads] limits require daemon restart")
+    }
+    .None
+}
+
+priv fn parse_clock_hm(clock: str) -> (u8, u8) {
+    let hour: u8 = 3u8
+    let minute: u8 = 30u8
+    if (try clock.find(":")) is .Ok(colon) {
+        let hh: view str = clock[0u64..colon]
+        let mm: view str = clock[(colon + 1u64)..clock.len()]
+        let h_opt: Option<u64> = try std.num.parse_u64(hh.to_owned())
+        if h_opt is .Some(h) && h <= 23u64 {
+            hour = h.to_u8()
+        }
+        let m_opt: Option<u64> = try std.num.parse_u64(mm.to_owned())
+        if m_opt is .Some(m) && m <= 59u64 {
+            minute = m.to_u8()
+        }
+    }
+    (hour, minute)
+}
+
+priv fn resolve_local_day_us(tz: time.TimeZone, date: std.time.Date, hour: u8, minute: u8) -> i64 {
+    let days = std.time.days_from_civil(date)
+    let local_secs = days * 86_400 + hour.to_i64() * 3600 + minute.to_i64() * 60
+    let offset_secs: i64 = match tz.resolve_local(local_secs) {
+        time.LocalResolve.Unique(zi) => zi.offset_secs.to_i64(),
+        time.LocalResolve.Ambiguous { earlier, .. } => earlier.offset_secs.to_i64(),
+        time.LocalResolve.Gap { after, .. } => after.offset_secs.to_i64(),
+    }
+    (local_secs - offset_secs) * 1_000_000
+}
+
+priv fn next_daily_us(now_us: i64, clock: str, tz_name: str) -> i64 needs { std.sys.Fs } {
+    let (hour, minute) = parse_clock_hm(clock)
+    let tz = (try minicrond.cron.load_timezone(tz_name)).ok() ?? time.TimeZone.utc()
+    let local_dt = tz.date_time_at(std.time.Timestamp { ns: now_us * 1000 })
+    let cand = resolve_local_day_us(tz, local_dt.date, hour, minute)
+    if cand > now_us {
+        return cand
+    }
+    let tomorrow = std.time.add_days(local_dt.date, 1)
+    resolve_local_day_us(tz, tomorrow, hour, minute)
+}
+
+// ---------------------------------------------------------------------------
+// Alert bridge & group-sync thread (`mc-logs`)
+// ---------------------------------------------------------------------------
+
+priv fn is_atomic_true(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(flag, { a => a.load(std.sync.Ordering.SeqCst) })
+}
+
+priv fn set_atomic_true(flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with(flag, { a => a.store(true, std.sync.Ordering.SeqCst) })
+}
+
+priv fn bridge_events_once(
+    exec: minicrond.executor.Executor,
+    super: minicrond.supervisor.Supervisor,
+    alerts: minicrond.alerts.Dispatcher,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let completed = exec.drain_completed_events()
+    for i in 0u64..completed.len() {
+        let ev = completed[i]
+        alerts.notify(ev.run, ev.def)
+    }
+    let stored_ids = exec.drain_stored_run_ids()
+    for i in 0u64..stored_ids.len() {
+        alerts.on_run_stored(stored_ids[i])
+    }
+    let exhausted = super.drain_exhausted_events()
+    for i in 0u64..exhausted.len() {
+        let ev = exhausted[i]
+        alerts.notify_exhausted(ev.def, ev.outcome)
+    }
+}
+
+priv fn run_logs_and_bridge_loop(
+    logs: minicrond.logstore.LogStore,
+    exec: minicrond.executor.Executor,
+    super: minicrond.supervisor.Supervisor,
+    alerts: minicrond.alerts.Dispatcher,
+    live_cfg: std.sync.Shared<std.sync.Mutex<LiveConfig>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Clock, minicrond.posix.Raw } {
+    let last_sync_mono = minicrond.posix.Raw.now_mono_us()
+    loop {
+        if is_atomic_true(stop) {
+            break
+        }
+        bridge_events_once(exec, super, alerts)
+        let (interval_ms, stop_efd) = std.sync.Shared.with_mutex(live_cfg, { mut lc =>
+            (lc.sync_interval_ms, lc.stop_efd)
+        })
+        let interval_us = if interval_ms > 0 { interval_ms * 1000 } else { 2_000_000 }
+        let now_mono = minicrond.posix.Raw.now_mono_us()
+        if now_mono - last_sync_mono >= interval_us {
+            logs.flush_group_sync()
+            last_sync_mono = minicrond.posix.Raw.now_mono_us()
+        }
+        let wait_ms = if exec.active_targets().len() > 0u64 { 200i32 } else { LOGS_LOOP_TICK_MS }
+        if stop_efd >= 0 {
+            let _ = minicrond.posix.Raw.poll_readable(stop_efd, wait_ms)
+        } else {
+            minicrond.posix.Raw.sleep_ms(wait_ms)
+        }
+    }
+    // Final drain before exiting so shutdown-killed run alerts are delivered.
+    bridge_events_once(exec, super, alerts)
+}
+
+// ---------------------------------------------------------------------------
+// Maintenance thread (`mc-maint`)
+// ---------------------------------------------------------------------------
+
+priv fn sweep_retention(
+    st: minicrond.store.Store,
+    logs: minicrond.logstore.LogStore,
+    storage_cfg: minicrond.config.StorageConfig,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, minicrond.posix.Raw } {
+    let defs = st.retention_definitions() catch {
+        e => {
+            log_error("retention list failed: ${e.message}")
+            return
+        },
+    }
+    let now_us = minicrond.posix.Raw.now_unix_us()
+    if (try st.prune_metadata(storage_cfg.audit_keep, now_us)) is .Err(e) {
+        log_error("metadata retention failed: ${e.message}")
+    }
+    for i in 0u64..defs.len() {
+        if is_atomic_true(stop) {
+            return
+        }
+        let def = defs[i]
+        let keep = if def.keep_runs > 0 { def.keep_runs } else { storage_cfg.keep_runs_default }
+        let keep_for = if def.keep_for > 0 { def.keep_for } else { storage_cfg.keep_for_default }
+        let older_than_us: Option<i64> = if keep_for > 0 {
+            .Some(now_us - keep_for * DAY_US)
+        } else {
+            .None
+        }
+        let cursor: Option<minicrond.store.RetentionCursor> = .None
+        loop {
+            if is_atomic_true(stop) {
+                return
+            }
+            let page = st.retention_candidates(def.id, keep, older_than_us, cursor, RETENTION_PAGE_SIZE, now_us) catch {
+                e => {
+                    log_error("run retention selection failed for ${def.name}: ${e.message}")
+                    break
+                },
+            }
+            if page.is_empty() {
+                break
+            }
+            let deletable: Vec<str> = Vec.with_capacity(page.len())
+            for j in 0u64..page.len() {
+                if is_atomic_true(stop) {
+                    return
+                }
+                let run_id = page[j].id
+                match (try logs.delete_run(run_id)) {
+                    .Ok(_) => deletable.push(run_id.clone()),
+                    .Err(le) => log_error("retained log deletion failed for $run_id: ${le.message}"),
+                }
+            }
+            if !deletable.is_empty() {
+                if (try st.delete_runs(deletable.view_of(), now_us)) is .Err(de) {
+                    log_error("retained run batch deletion failed: ${de.message}")
+                    for j in 0u64..deletable.len() {
+                        if is_atomic_true(stop) {
+                            return
+                        }
+                        let single: Vec<str> = [deletable[j].clone()]
+                        if (try st.delete_runs(single.view_of(), now_us)) is .Err(se) {
+                            log_error("retained run deletion failed for ${deletable[j]}: ${se.message}")
+                        }
+                    }
+                }
+            }
+            let last = page[page.len() - 1u64]
+            cursor = .Some(minicrond.store.RetentionCursor {
+                id: last.id.clone(),
+                sort_us: last.sort_us,
+            })
+            if page.len() < RETENTION_PAGE_SIZE.to_u64() {
+                break
+            }
+        }
+    }
+}
+
+priv fn run_daily_log_prune(
+    ldb_opt: Option<minicrond.logdb.LogDb>,
+    logs: minicrond.logstore.LogStore,
+    lcfg: minicrond.config.LogsConfig,
+) needs { std.sys.Fs, std.sys.Stdio, minicrond.posix.Raw } {
+    if ldb_opt is .Some(ldb) {
+        let now_us = minicrond.posix.Raw.now_unix_us()
+        if lcfg.db_keep_for > 0 {
+            let cutoff_us = now_us - lcfg.db_keep_for * DAY_US
+            match (try ldb.prune_before(cutoff_us)) {
+                .Ok(n) => {
+                    if n > 0 {
+                        log_info("pruned $n archived log runs older than ${lcfg.db_keep_for} days")
+                    }
+                },
+                .Err(e) => log_error("log prune failed: ${e.message}"),
+            }
+        }
+        let max_size = lcfg.max_size_bytes()
+        if max_size > 0 {
+            match (try ldb.prune_to_size(max_size)) {
+                .Ok(n) => {
+                    if n > 0 {
+                        log_warn("pruned $n oldest archived log runs to fit logs.db_max_size")
+                    }
+                },
+                .Err(e) => log_error("log size prune failed: ${e.message}"),
+            }
+        }
+        if (try ldb.compact()) is .Err(e) {
+            log_error("log archive compaction failed: ${e.message}")
+        }
+    }
+    if lcfg.quarantine_keep_for > 0 || lcfg.quarantine_max_size > 0 {
+        let _ = logs.purge_quarantine(lcfg.quarantine_keep_for, lcfg.quarantine_max_size)
+    }
+}
+
+priv fn run_maintenance_loop(
+    st: minicrond.store.Store,
+    logs: minicrond.logstore.LogStore,
+    ldb_opt: Option<minicrond.logdb.LogDb>,
+    live_cfg: std.sync.Shared<std.sync.Mutex<LiveConfig>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, minicrond.posix.Raw } {
+    if is_atomic_true(stop) {
+        return
+    }
+    // Startup disk budget pass + initial retention sweep
+    let _ = logs.check_disk_budget()
+    let (init_storage, init_logs, init_tz) = std.sync.Shared.with_mutex(live_cfg, { mut lc =>
+        lc.disk_check_requested = false
+        (lc.storage.clone(), lc.logs.clone(), lc.timezone.clone())
+    })
+    if !is_atomic_true(stop) {
+        sweep_retention(st, logs, init_storage, stop)
+    }
+
+    let now_mono = minicrond.posix.Raw.now_mono_us()
+    let last_retention_mono = now_mono
+    let last_worker_flush_mono = now_mono
+    let last_disk_check_mono = now_mono
+    let last_prune_recheck_mono = now_mono
+    let prune_clock = init_logs.db_prune_at.clone()
+    let prune_tz = init_tz.clone()
+    let next_prune_us = next_daily_us(minicrond.posix.Raw.now_unix_us(), prune_clock, prune_tz)
+    let want_disk_check = false
+
+    let maint_stop_efd = std.sync.Shared.with_mutex(live_cfg, { mut lc => lc.stop_efd })
+    loop {
+        if is_atomic_true(stop) {
+            break
+        }
+        if maint_stop_efd >= 0 {
+            let _ = minicrond.posix.Raw.poll_readable(maint_stop_efd, MAINT_LOOP_TICK_MS)
+        } else {
+            minicrond.posix.Raw.sleep_ms(MAINT_LOOP_TICK_MS)
+        }
+        if is_atomic_true(stop) {
+            break
+        }
+
+        let (storage_cfg, logs_cfg, tz_name, ext_disk_req) = std.sync.Shared.with_mutex(live_cfg, { mut lc =>
+            let req = lc.disk_check_requested
+            lc.disk_check_requested = false
+            (lc.storage.clone(), lc.logs.clone(), lc.timezone.clone(), req)
+        })
+        if ext_disk_req {
+            want_disk_check = true
+        }
+
+        let cur_mono = minicrond.posix.Raw.now_mono_us()
+
+        // (b) Hourly retention sweep
+        if cur_mono - last_retention_mono >= RETENTION_INTERVAL_US {
+            sweep_retention(st, logs, storage_cfg, stop)
+            last_retention_mono = minicrond.posix.Raw.now_mono_us()
+            want_disk_check = true
+        }
+        if is_atomic_true(stop) {
+            break
+        }
+
+        // (c) Worker active log flush + orphan retry
+        let flush_mins = if logs_cfg.worker_flush_interval > 0 { logs_cfg.worker_flush_interval } else { 15 }
+        let flush_us = flush_mins * MINUTE_US
+        if cur_mono - last_worker_flush_mono >= flush_us {
+            let _ = logs.flush_active()
+            if (try logs.archive_orphans()) is .Err(e) {
+                log_error("orphaned log retry failed: ${e.message}")
+            }
+            last_worker_flush_mono = minicrond.posix.Raw.now_mono_us()
+            want_disk_check = true
+        }
+        if is_atomic_true(stop) {
+            break
+        }
+
+        // (d) Daily log archive prune + compaction + quarantine purge
+        let cur_unix_us = minicrond.posix.Raw.now_unix_us()
+        if logs_cfg.db_prune_at != prune_clock
+            || tz_name != prune_tz
+            || cur_mono - last_prune_recheck_mono >= PRUNE_RECHECK_INTERVAL_US
+        {
+            prune_clock = logs_cfg.db_prune_at.clone()
+            prune_tz = tz_name.clone()
+            next_prune_us = next_daily_us(cur_unix_us, prune_clock, prune_tz)
+            last_prune_recheck_mono = cur_mono
+        }
+        if cur_unix_us >= next_prune_us {
+            run_daily_log_prune(ldb_opt, logs, logs_cfg)
+            want_disk_check = true
+            next_prune_us = next_daily_us(minicrond.posix.Raw.now_unix_us(), prune_clock, prune_tz)
+            last_prune_recheck_mono = minicrond.posix.Raw.now_mono_us()
+        }
+        if is_atomic_true(stop) {
+            break
+        }
+
+        // (a) Coalesced disk-budget pass with cooldown
+        let now2_mono = minicrond.posix.Raw.now_mono_us()
+        if want_disk_check && now2_mono - last_disk_check_mono >= DISK_CHECK_COOLDOWN_US {
+            let _ = logs.check_disk_budget()
+            want_disk_check = false
+            last_disk_check_mono = minicrond.posix.Raw.now_mono_us()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signal polling helper
+// ---------------------------------------------------------------------------
+
+priv fn poll_signal_pipe(sig_read_fd: i32, wait_ms: i32) -> (bool, bool) needs { minicrond.posix.Raw } {
+    let want_stop = false
+    let want_reload = false
+    if sig_read_fd < 0 {
+        minicrond.posix.Raw.sleep_ms(wait_ms)
+        return (false, false)
+    }
+    let ready = minicrond.posix.Raw.poll_readable(sig_read_fd, wait_ms)
+    if ready <= 0 {
+        return (false, false)
+    }
+    let buf = Vec.filled(64u64, 0u8)
+    loop {
+        let n = minicrond.posix.Raw.fd_read(sig_read_fd, mut buf.items.slice_mut(0u64, 64u64))
+        if n <= 0 {
+            break
+        }
+        for i in 0u64..n.to_u64() {
+            let sig = buf[i].to_i32()
+            if sig == minicrond.posix.SIGINT
+                || sig == minicrond.posix.SIGTERM
+                || sig == minicrond.posix.SIGQUIT
+            {
+                want_stop = true
+            } else if sig == minicrond.posix.SIGHUP {
+                want_reload = true
+            }
+        }
+    }
+    (want_stop, want_reload)
+}
+
+// ---------------------------------------------------------------------------
+// Reload execution
+// ---------------------------------------------------------------------------
+
+priv fn perform_reload(
+    config_path: str,
+    data_dir: str,
+    mut current_cfg: minicrond.config.Config,
+    st: minicrond.store.Store,
+    logs: minicrond.logstore.LogStore,
+    exec: minicrond.executor.Executor,
+    sched: minicrond.scheduler.Scheduler,
+    super: minicrond.supervisor.Supervisor,
+    alerts: minicrond.alerts.Dispatcher,
+    live_cfg: std.sync.Shared<std.sync.Mutex<LiveConfig>>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, minicrond.posix.Raw } {
+    let next_cfg = minicrond.config.load(config_path) catch {
+        e => return .Some(e.message),
+    }
+    if check_restart_required(current_cfg, next_cfg) is .Some(msg) {
+        return .Some(msg)
+    }
+    let existing_defs = st.read_definitions() catch {
+        e => return .Some(e.message),
+    }
+    let channels = st.alert_channels() catch {
+        e => return .Some(e.message),
+    }
+    let active = next_cfg.all_definitions()
+    for i in 0u64..existing_defs.len() {
+        if existing_defs[i].source != "config" {
+            active.push(existing_defs[i].clone())
+        }
+    }
+    if validate_alert_references(active.view_of(), channels.view_of()) is .Some(err_msg) {
+        return .Some(err_msg)
+    }
+    let cfg_defs = next_cfg.all_definitions()
+    if (try st.sync_config_definitions(cfg_defs.view_of())) is .Err(e) {
+        return .Some("sync config definitions: ${e.message}")
+    }
+
+    // Apply live settings
+    exec.set_shutdown_grace(next_cfg.scheduler.shutdown_grace)
+    logs.set_frame_sync(next_cfg.logs.durability == "frame")
+    logs.set_group_sync(next_cfg.logs.sync_interval * 1000, next_cfg.logs.sync_max_dirty * 1024)
+    apply_disk_policy(logs, data_dir, next_cfg.logs)
+    sched.set_default_timezone(next_cfg.scheduler.timezone)
+    std.sync.Shared.with_mutex(live_cfg, { mut lc =>
+        lc.sync_interval_ms = next_cfg.logs.sync_interval
+        lc.storage = next_cfg.storage.clone()
+        lc.logs = next_cfg.logs.clone()
+        lc.timezone = next_cfg.scheduler.timezone.clone()
+        lc.disk_check_requested = true
+    })
+
+    // Reload runtime components from authoritative registry
+    let defs = st.read_definitions() catch {
+        e => return .Some(e.message),
+    }
+    sched.reload(defs.view_of())
+    super.reload(defs.view_of())
+    if (try alerts.reload_channels(channels.view_of())) is .Err(_) {
+        alerts.apply_channels(channels.view_of())
+    }
+    current_cfg = next_cfg
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Thread spawning helpers (linear-safe error cleanup)
+// ---------------------------------------------------------------------------
+
+priv fn spawn_reactor(
+    exec: minicrond.executor.Executor,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut threads: Vec<std.sys.Thread<()>>,
+) needs { std.sys.Fs, std.sys.Threads, minicrond.posix.Raw } fails { DaemonError } {
+    let arg = ReactorArg { exec: exec.share(), stop: stop.share() }
+    let opts = std.sys.Thread.Options { name: .Some("mc-reactor") }
+    let res = std.sys.Thread.spawn(move arg, opts, { move a =>
+        let ReactorArg { exec: ex, stop: st } = move a
+        ex.run_reactor_loop(st)
+        minicrond.executor.Executor.release(move ex)
+        std.sync.Shared.release_atomic(move st)
+    })
+    match move res {
+        .Ok(t) => Vec.push_linear(mut threads, move t),
+        .Err(err) => {
+            let ReactorArg { exec: ex, stop: st } = move err.arg
+            minicrond.executor.Executor.release(move ex)
+            std.sync.Shared.release_atomic(move st)
+            fail DaemonError { message: "spawn mc-reactor failed: ${err.error.kind.message()}" }
+        },
+    }
+}
+
+priv fn spawn_exec_bg(
+    exec: minicrond.executor.Executor,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut threads: Vec<std.sys.Thread<()>>,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Threads, minicrond.posix.Raw } fails { DaemonError } {
+    let arg = ExecBgArg { exec: exec.share(), stop: stop.share() }
+    let opts = std.sys.Thread.Options { name: .Some("mc-exec-bg") }
+    let res = std.sys.Thread.spawn(move arg, opts, { move a =>
+        let ExecBgArg { exec: ex, stop: st } = move a
+        ex.run_background_loop(st)
+        minicrond.executor.Executor.release(move ex)
+        std.sync.Shared.release_atomic(move st)
+    })
+    match move res {
+        .Ok(t) => Vec.push_linear(mut threads, move t),
+        .Err(err) => {
+            let ExecBgArg { exec: ex, stop: st } = move err.arg
+            minicrond.executor.Executor.release(move ex)
+            std.sync.Shared.release_atomic(move st)
+            fail DaemonError { message: "spawn mc-exec-bg failed: ${err.error.kind.message()}" }
+        },
+    }
+}
+
+priv fn spawn_sched(
+    sched: minicrond.scheduler.Scheduler,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut threads: Vec<std.sys.Thread<()>>,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Threads, minicrond.posix.Raw } fails { DaemonError } {
+    let arg = SchedArg { sched: sched.share(), stop: stop.share() }
+    let opts = std.sys.Thread.Options { name: .Some("mc-sched") }
+    let res = std.sys.Thread.spawn(move arg, opts, { move a =>
+        let SchedArg { sched: sc, stop: st } = move a
+        sc.run_loop(st)
+        minicrond.scheduler.Scheduler.release(move sc)
+        std.sync.Shared.release_atomic(move st)
+    })
+    match move res {
+        .Ok(t) => Vec.push_linear(mut threads, move t),
+        .Err(err) => {
+            let SchedArg { sched: sc, stop: st } = move err.arg
+            minicrond.scheduler.Scheduler.release(move sc)
+            std.sync.Shared.release_atomic(move st)
+            fail DaemonError { message: "spawn mc-sched failed: ${err.error.kind.message()}" }
+        },
+    }
+}
+
+priv fn spawn_super(
+    super: minicrond.supervisor.Supervisor,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut threads: Vec<std.sys.Thread<()>>,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Threads, minicrond.posix.Raw } fails { DaemonError } {
+    let arg = SuperArg { super: super.share(), stop: stop.share() }
+    let opts = std.sys.Thread.Options { name: .Some("mc-super") }
+    let res = std.sys.Thread.spawn(move arg, opts, { move a =>
+        let SuperArg { super: sp, stop: st } = move a
+        sp.run_loop(st)
+        minicrond.supervisor.Supervisor.release(move sp)
+        std.sync.Shared.release_atomic(move st)
+    })
+    match move res {
+        .Ok(t) => Vec.push_linear(mut threads, move t),
+        .Err(err) => {
+            let SuperArg { super: sp, stop: st } = move err.arg
+            minicrond.supervisor.Supervisor.release(move sp)
+            std.sync.Shared.release_atomic(move st)
+            fail DaemonError { message: "spawn mc-super failed: ${err.error.kind.message()}" }
+        },
+    }
+}
+
+priv fn spawn_alerts(
+    alerts: minicrond.alerts.Dispatcher,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut threads: Vec<std.sys.Thread<()>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Threads } fails { DaemonError } {
+    let arg = AlertsArg { alerts: alerts.share(), stop: stop.share() }
+    let opts = std.sys.Thread.Options { name: .Some("mc-alerts") }
+    let res = std.sys.Thread.spawn(move arg, opts, { move a =>
+        let AlertsArg { alerts: al, stop: st } = move a
+        al.run_loop(st)
+        minicrond.alerts.Dispatcher.release(move al)
+        std.sync.Shared.release_atomic(move st)
+    })
+    match move res {
+        .Ok(t) => Vec.push_linear(mut threads, move t),
+        .Err(err) => {
+            let AlertsArg { alerts: al, stop: st } = move err.arg
+            minicrond.alerts.Dispatcher.release(move al)
+            std.sync.Shared.release_atomic(move st)
+            fail DaemonError { message: "spawn mc-alerts failed: ${err.error.kind.message()}" }
+        },
+    }
+}
+
+priv fn spawn_logs_bridge(
+    logs: minicrond.logstore.LogStore,
+    exec: minicrond.executor.Executor,
+    super: minicrond.supervisor.Supervisor,
+    alerts: minicrond.alerts.Dispatcher,
+    live_cfg: std.sync.Shared<std.sync.Mutex<LiveConfig>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut threads: Vec<std.sys.Thread<()>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, minicrond.posix.Raw } fails { DaemonError } {
+    let arg = LogsBridgeArg {
+        logs: logs.share(),
+        exec: exec.share(),
+        super: super.share(),
+        alerts: alerts.share(),
+        live_cfg: live_cfg.share(),
+        stop: stop.share(),
+    }
+    let opts = std.sys.Thread.Options { name: .Some("mc-logs") }
+    let res = std.sys.Thread.spawn(move arg, opts, { move a =>
+        let LogsBridgeArg { logs: lg, exec: ex, super: sp, alerts: al, live_cfg: lc, stop: st } = move a
+        run_logs_and_bridge_loop(lg, ex, sp, al, lc, st)
+        minicrond.alerts.Dispatcher.release(move al)
+        minicrond.supervisor.Supervisor.release(move sp)
+        minicrond.executor.Executor.release(move ex)
+        minicrond.logstore.LogStore.close(move lg)
+        std.sync.Shared.release_mutex(move lc)
+        std.sync.Shared.release_atomic(move st)
+    })
+    match move res {
+        .Ok(t) => Vec.push_linear(mut threads, move t),
+        .Err(err) => {
+            let LogsBridgeArg { logs: lg, exec: ex, super: sp, alerts: al, live_cfg: lc, stop: st } = move err.arg
+            minicrond.alerts.Dispatcher.release(move al)
+            minicrond.supervisor.Supervisor.release(move sp)
+            minicrond.executor.Executor.release(move ex)
+            minicrond.logstore.LogStore.close(move lg)
+            std.sync.Shared.release_mutex(move lc)
+            std.sync.Shared.release_atomic(move st)
+            fail DaemonError { message: "spawn mc-logs failed: ${err.error.kind.message()}" }
+        },
+    }
+}
+
+priv fn spawn_api_accept(
+    server: minicrond.api.Server,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut threads: Vec<std.sys.Thread<()>>,
+) needs { std.sys.Fs, std.sys.Threads, minicrond.posix.Raw } fails { DaemonError } {
+    let arg = ApiLoopArg { server: server.share(), stop: stop.share() }
+    let opts = std.sys.Thread.Options { name: .Some("mc-api-accept") }
+    let res = std.sys.Thread.spawn(move arg, opts, { move a =>
+        let ApiLoopArg { server: sv, stop: st } = move a
+        sv.run_accept_loop(st)
+        minicrond.api.Server.release(move sv)
+        std.sync.Shared.release_atomic(move st)
+    })
+    match move res {
+        .Ok(t) => Vec.push_linear(mut threads, move t),
+        .Err(err) => {
+            let ApiLoopArg { server: sv, stop: st } = move err.arg
+            minicrond.api.Server.release(move sv)
+            std.sync.Shared.release_atomic(move st)
+            fail DaemonError { message: "spawn mc-api-accept failed: ${err.error.kind.message()}" }
+        },
+    }
+}
+
+priv fn spawn_api_sse(
+    server: minicrond.api.Server,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut threads: Vec<std.sys.Thread<()>>,
+) needs { std.sys.Fs, std.sys.Threads, minicrond.posix.Raw } fails { DaemonError } {
+    let arg = ApiLoopArg { server: server.share(), stop: stop.share() }
+    let opts = std.sys.Thread.Options { name: .Some("mc-api-sse") }
+    let res = std.sys.Thread.spawn(move arg, opts, { move a =>
+        let ApiLoopArg { server: sv, stop: st } = move a
+        sv.run_sse_loop(st)
+        minicrond.api.Server.release(move sv)
+        std.sync.Shared.release_atomic(move st)
+    })
+    match move res {
+        .Ok(t) => Vec.push_linear(mut threads, move t),
+        .Err(err) => {
+            let ApiLoopArg { server: sv, stop: st } = move err.arg
+            minicrond.api.Server.release(move sv)
+            std.sync.Shared.release_atomic(move st)
+            fail DaemonError { message: "spawn mc-api-sse failed: ${err.error.kind.message()}" }
+        },
+    }
+}
+
+priv fn spawn_api_worker(
+    idx: u64,
+    server: minicrond.api.Server,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut threads: Vec<std.sys.Thread<()>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Threads, minicrond.posix.Raw } fails { DaemonError } {
+    let arg = ApiLoopArg { server: server.share(), stop: stop.share() }
+    let opts = std.sys.Thread.Options { name: .Some("mc-api-w$idx") }
+    let res = std.sys.Thread.spawn(move arg, opts, { move a =>
+        let ApiLoopArg { server: sv, stop: st } = move a
+        sv.run_worker_loop(st)
+        minicrond.api.Server.release(move sv)
+        std.sync.Shared.release_atomic(move st)
+    })
+    match move res {
+        .Ok(t) => Vec.push_linear(mut threads, move t),
+        .Err(err) => {
+            let ApiLoopArg { server: sv, stop: st } = move err.arg
+            minicrond.api.Server.release(move sv)
+            std.sync.Shared.release_atomic(move st)
+            fail DaemonError { message: "spawn mc-api-w$idx failed: ${err.error.kind.message()}" }
+        },
+    }
+}
+
+priv fn release_opt_ldb(move opt: Option<minicrond.logdb.LogDb>) needs { std.sys.Fs } {
+    match move opt {
+        .Some(d) => d.close(),
+        .None => {},
+    }
+}
+
+priv fn close_store_logged(move st: minicrond.store.Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, minicrond.posix.Raw } {
+    if (try st.close(minicrond.posix.Raw.now_unix_us())) is .Err(e) {
+        log_error("closing metadata store failed: ${e.message}")
+    }
+}
+
+priv fn spawn_maint(
+    st: minicrond.store.Store,
+    logs: minicrond.logstore.LogStore,
+    move ldb_opt: Option<minicrond.logdb.LogDb>,
+    live_cfg: std.sync.Shared<std.sync.Mutex<LiveConfig>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut threads: Vec<std.sys.Thread<()>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, minicrond.posix.Raw } fails { DaemonError } {
+    let arg = MaintArg {
+        store: st.share(),
+        logs: logs.share(),
+        ldb: move ldb_opt,
+        live_cfg: live_cfg.share(),
+        stop: stop.share(),
+    }
+    let opts = std.sys.Thread.Options { name: .Some("mc-maint") }
+    let res = std.sys.Thread.spawn(move arg, opts, { move a =>
+        let MaintArg { store: s, logs: lg, ldb, live_cfg: lc, stop: stp } = move a
+        run_maintenance_loop(s, lg, ldb, lc, stp)
+        release_opt_ldb(move ldb)
+        minicrond.logstore.LogStore.close(move lg)
+        minicrond.store.Store.release(move s)
+        std.sync.Shared.release_mutex(move lc)
+        std.sync.Shared.release_atomic(move stp)
+    })
+    match move res {
+        .Ok(t) => Vec.push_linear(mut threads, move t),
+        .Err(err) => {
+            let MaintArg { store: s, logs: lg, ldb, live_cfg: lc, stop: stp } = move err.arg
+            release_opt_ldb(move ldb)
+            minicrond.logstore.LogStore.close(move lg)
+            minicrond.store.Store.release(move s)
+            std.sync.Shared.release_mutex(move lc)
+            std.sync.Shared.release_atomic(move stp)
+            fail DaemonError { message: "spawn mc-maint failed: ${err.error.kind.message()}" }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sequential [[init]] runner
+// ---------------------------------------------------------------------------
+
+priv fn run_init_definitions(
+    init_defs: [minicrond.model.Definition],
+    st: minicrond.store.Store,
+    exec: minicrond.executor.Executor,
+    ext_stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    sig_read_fd: i32,
+) -> Option<str> needs { std.sys.Fs, std.sys.Random, minicrond.posix.Raw } {
+    for i in 0u64..init_defs.len {
+        let init_def = init_defs[i]
+        if !init_def.is_enabled() {
+            continue
+        }
+        if is_atomic_true(ext_stop) {
+            return .Some("interrupted during startup init")
+        }
+        let (def, hash) = match (try st.definition(init_def.name)) {
+            .Ok(pair) => pair,
+            .Err(_) => {
+                let (_, h) = minicrond.model.canonical_definition(init_def)
+                (init_def.clone(), h)
+            },
+        }
+        let (run, _) = exec.trigger(def, hash, minicrond.model.TRIGGER_STARTUP, .None, .None) catch {
+            e => return .Some("init ${init_def.name}: ${e.message}"),
+        }
+        let deadline_mono = minicrond.posix.Raw.now_mono_us() + INIT_WAIT_TIMEOUT_MS * 1000
+        let finished_opt: Option<minicrond.model.Run> = .None
+        loop {
+            if is_atomic_true(ext_stop) {
+                let _ = exec.stop_run(run.id, true)
+                return .Some("init ${init_def.name}: interrupted by shutdown")
+            }
+            if sig_read_fd >= 0 {
+                let (want_stop, _) = poll_signal_pipe(sig_read_fd, 0i32)
+                if want_stop {
+                    let _ = exec.stop_run(run.id, true)
+                    return .Some("init ${init_def.name}: interrupted by signal")
+                }
+            }
+            if exec.wait_run(run.id, 250) is .Some(fin) {
+                finished_opt = .Some(fin)
+                break
+            }
+            if minicrond.posix.Raw.now_mono_us() >= deadline_mono {
+                let _ = exec.stop_run(run.id, true)
+                return .Some("init ${init_def.name}: timed out waiting for completion")
+            }
+        }
+        let _ = exec.take_outcome(run.id)
+        let status = match finished_opt {
+            .Some(fin) => fin.status,
+            .None => match (try st.read_run_by_id(run.id)) {
+                .Ok(r) => r.status,
+                .Err(e) => return .Some("init ${init_def.name}: ${e.message}"),
+            },
+        }
+        if status != minicrond.model.STATUS_SUCCEEDED {
+            return .Some("init ${init_def.name}: run ${run.id} ended $status")
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points: `run` and testable `run_with_stop`
+// ---------------------------------------------------------------------------
+
+pub fn run(config_path: str, data_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.sys.Threads, minicrond.posix.Raw } {
+    let env = read_daemon_env()
+    let ext_stop = std.sync.Shared.new_atomic(false)
+    let code = run_with_stop(config_path, data_dir, ext_stop, true, env)
+    std.sync.Shared.release_atomic(move ext_stop)
+    code
+}
+
+pub fn run_with_stop(
+    config_path: str,
+    data_dir: str,
+    ext_stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    install_signals: bool,
+    env: DaemonEnv = DaemonEnv {},
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.sys.Threads, minicrond.posix.Raw } {
+    minicrond.posix.Raw.ignore_sigpipe()
+
+    // 1. Acquire data directory & lockfile flocks
+    let locks = acquire_lock(data_dir) catch {
+        e => {
+            log_error(e.message)
+            return 1u8
+        },
+    }
+    defer release_locks(locks)
+
+    // 2. Load configuration
+    let cfg = minicrond.config.load(config_path) catch {
+        e => {
+            log_error("load config failed: ${e.message}")
+            return 1u8
+        },
+    }
+
+    // 3. Open metadata Store (with MINICROND_HISTORY_SYNC check)
+    let force_commit_sync = env.force_commit_sync
+    let st = minicrond.store.Store.open(data_dir, cfg.storage.synchronous, force_commit_sync) catch {
+        e => {
+            log_error("open metadata store failed: ${e.message}")
+            return 1u8
+        },
+    }
+
+    // Best-effort interrupt_alerts on boot (ADR-16)
+    let boot_now_us = minicrond.posix.Raw.now_unix_us()
+    if (try st.interrupt_alerts(boot_now_us)) is .Err(e) {
+        log_error("marking interrupted alerts failed; continuing startup: ${e.message}")
+    }
+
+    // 4. Open LogDb (ADR-16: fall back to file buffers only on failure)
+    let (opt_ldb, maint_ldb): (Option<minicrond.logdb.LogDb>, Option<minicrond.logdb.LogDb>) = match (try minicrond.logdb.LogDb.open(data_dir, cfg.storage.synchronous)) {
+        .Ok(ldb) => {
+            let shared_ldb = ldb.share()
+            (Option.Some(move ldb), Option.Some(move shared_ldb))
+        },
+        .Err(e) => {
+            log_error("opening the log archive database failed; running with file log buffers only until the next start: ${e.message}")
+            (Option.None, Option.None)
+        },
+    }
+
+    // 5. Open LogStore
+    let logs_res = try minicrond.logstore.LogStore.open(data_dir, move opt_ldb)
+    let logs = match move logs_res {
+        .Ok(lg) => lg,
+        .Err(e) => {
+            log_error("open log store failed: ${e.message}")
+            release_opt_ldb(move maint_ldb)
+            close_store_logged(move st)
+            return 1u8
+        },
+    }
+    logs.set_frame_sync(cfg.logs.durability == "frame")
+    logs.set_group_sync(cfg.logs.sync_interval * 1000, cfg.logs.sync_max_dirty * 1024)
+    apply_disk_policy(logs, data_dir, cfg.logs)
+
+    // 6. Validate base path before constructing server
+    let base_path = minicrond.http_wire.validate_base_path(env.base_path) catch {
+        e => {
+            log_error("invalid MINICROND_BASE_PATH: ${e.message}")
+            release_opt_ldb(move maint_ldb)
+            minicrond.logstore.LogStore.close(move logs)
+            close_store_logged(move st)
+            return 1u8
+        },
+    }
+    let allow_iframe = env.allow_iframe
+
+    // 7. Create Executor & Dispatcher
+    let boot_id = read_boot_id()
+    let exec_opts = minicrond.executor.ExecutorOptions {
+        max_concurrent_runs: cfg.scheduler.max_concurrent_runs,
+        shutdown_grace_s: cfg.scheduler.shutdown_grace,
+        trusted_path: cfg.scheduler.trusted_path.clone(),
+        max_line_bytes: cfg.logs.max_line * 1024,
+        queue: make_queue_options(cfg.queue),
+        boot_id,
+    }
+    let exec = minicrond.executor.Executor.new(st, logs, exec_opts)
+    let alerts = minicrond.alerts.Dispatcher.new(st)
+
+    // 8. Crash recovery (best-effort on DB error per ADR-16)
+    let recoverable = match (try st.recoverable()) {
+        .Ok(recs) => recs,
+        .Err(e) => {
+            log_error("reading runs to recover failed; continuing startup: ${e.message}")
+            []
+        },
+    }
+    exec.cleanup_recovered(recoverable.view_of())
+    if (try st.recover(minicrond.posix.Raw.now_unix_us())) is .Err(e) {
+        log_error("marking interrupted runs failed; continuing startup: ${e.message}")
+    }
+
+    // 9. Load alert channels & validate config alert references
+    let channels = match (try st.alert_channels()) {
+        .Ok(chs) => chs,
+        .Err(e) => {
+            log_error("reading alert channels failed; starting without alert channels: ${e.message}")
+            []
+        },
+    }
+    let cfg_defs = cfg.all_definitions()
+    if validate_alert_references(cfg_defs.view_of(), channels.view_of()) is .Some(err_msg) {
+        log_error(err_msg)
+        minicrond.alerts.Dispatcher.release(move alerts)
+        minicrond.executor.Executor.release(move exec)
+        release_opt_ldb(move maint_ldb)
+        minicrond.logstore.LogStore.close(move logs)
+        close_store_logged(move st)
+        return 1u8
+    }
+    alerts.apply_channels(channels.view_of())
+
+    // 10. Sync config definitions (non-fatal on DB error per ADR-16)
+    if (try st.sync_config_definitions(cfg_defs.view_of())) is .Err(e) {
+        log_error("syncing config definitions failed; running stored/config definitions: ${e.message}")
+    }
+
+    // 11. Orphaned log & archive file sweeps
+    if (try logs.archive_orphans()) is .Err(e) {
+        log_error("orphaned log sweep failed: ${e.message}")
+    }
+    if (try logs.sweep_archive_files()) is .Err(e) {
+        log_error("archived log file sweep failed: ${e.message}")
+    }
+
+    // 12. Create Scheduler, Supervisor, api.Server
+    let sched = minicrond.scheduler.Scheduler.new(st, exec, cfg.scheduler.timezone)
+    let super = minicrond.supervisor.Supervisor.new(st, exec)
+    let socket_path = if cfg.server.unix_on() {
+        std.path.join(data_dir, "minicrond.sock")
+    } else {
+        ""
+    }
+    let api_cfg = minicrond.api.ServerConfig {
+        version: minicrond.cli.VERSION,
+        data_dir: data_dir.clone(),
+        bind: cfg.server.bind.clone(),
+        socket_path: socket_path.clone(),
+        tcp_enabled: cfg.server.tcp_on(),
+        unix_enabled: cfg.server.unix_on(),
+        base_path,
+        allow_iframe,
+        timezone: cfg.scheduler.timezone.clone(),
+        job_defaults: minicrond.config.effective_job_defaults(cfg),
+        read_slots: cfg.reads.slots,
+        read_budget_bytes: cfg.reads.budget * 1_048_576,
+        read_work_timeout_ms: cfg.reads.work_timeout * 1000,
+    }
+    let api_server = minicrond.api.Server.new(st, logs, exec, sched, super, alerts, api_cfg)
+
+    // Best-effort token init (ADR-16)
+    if (try api_server.initialize_token()) is .Err(e) {
+        log_error("initializing the API token failed; TCP API requests refused until a token exists: ${e.message}")
+    }
+
+    // 13. Load authoritative definitions (fallback to config definitions on DB error)
+    let defs = match (try st.read_definitions()) {
+        .Ok(ds) => ds,
+        .Err(e) => {
+            log_error("reading definitions failed; using config definitions: ${e.message}")
+            cfg.all_definitions()
+        },
+    }
+    if validate_alert_references(defs.view_of(), channels.view_of()) is .Some(err_msg) {
+        log_error(err_msg)
+        minicrond.api.Server.release(move api_server)
+        minicrond.supervisor.Supervisor.release(move super)
+        minicrond.scheduler.Scheduler.release(move sched)
+        minicrond.alerts.Dispatcher.release(move alerts)
+        minicrond.executor.Executor.release(move exec)
+        release_opt_ldb(move maint_ldb)
+        minicrond.logstore.LogStore.close(move logs)
+        close_store_logged(move st)
+        return 1u8
+    }
+
+    // 14. Install signal pipe if requested
+    let sig_read_fd: i32 = -1i32
+    let sig_write_fd: i32 = -1i32
+    if install_signals {
+        let src = minicrond.posix.Raw.install_signal_pipe(mut sig_read_fd, mut sig_write_fd, 0i32)
+        if src < 0 {
+            log_error("install signal pipe failed: errno ${-src}")
+            minicrond.api.Server.release(move api_server)
+            minicrond.supervisor.Supervisor.release(move super)
+            minicrond.scheduler.Scheduler.release(move sched)
+            minicrond.alerts.Dispatcher.release(move alerts)
+            minicrond.executor.Executor.release(move exec)
+            release_opt_ldb(move maint_ldb)
+            minicrond.logstore.LogStore.close(move logs)
+            close_store_logged(move st)
+            return 1u8
+        }
+    }
+
+    // 15. Shared loop state & spawned thread handles
+    let stop = std.sync.Shared.new_atomic(false)
+    let stop_efd = minicrond.posix.Raw.eventfd()
+    let live_cfg = std.sync.Shared.new_mutex(LiveConfig {
+        sync_interval_ms: cfg.logs.sync_interval,
+        storage: cfg.storage.clone(),
+        logs: cfg.logs.clone(),
+        timezone: cfg.scheduler.timezone.clone(),
+        disk_check_requested: false,
+        stop_efd,
+    })
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    let exit_code: u8 = 0u8
+    let startup_ok = true
+
+    // Spawn core 6 runtime threads via std.sys.Thread.spawn
+    if startup_ok {
+        if (try spawn_reactor(exec, stop, mut threads)) is .Err(e) {
+            log_error(e.message)
+            startup_ok = false
+            exit_code = 1u8
+        }
+    }
+    if startup_ok {
+        if (try spawn_exec_bg(exec, stop, mut threads)) is .Err(e) {
+            log_error(e.message)
+            startup_ok = false
+            exit_code = 1u8
+        }
+    }
+    if startup_ok {
+        if (try spawn_sched(sched, stop, mut threads)) is .Err(e) {
+            log_error(e.message)
+            startup_ok = false
+            exit_code = 1u8
+        }
+    }
+    if startup_ok {
+        if (try spawn_super(super, stop, mut threads)) is .Err(e) {
+            log_error(e.message)
+            startup_ok = false
+            exit_code = 1u8
+        }
+    }
+    if startup_ok {
+        if (try spawn_alerts(alerts, stop, mut threads)) is .Err(e) {
+            log_error(e.message)
+            startup_ok = false
+            exit_code = 1u8
+        }
+    }
+    if startup_ok {
+        if (try spawn_logs_bridge(logs, exec, super, alerts, live_cfg, stop, mut threads)) is .Err(e) {
+            log_error(e.message)
+            startup_ok = false
+            exit_code = 1u8
+        }
+    }
+
+    // 16. Run [[init]] definitions sequentially
+    if startup_ok {
+        if run_init_definitions(cfg.init_defs.view_of(), st, exec, ext_stop, sig_read_fd) is .Some(init_err) {
+            log_error(init_err)
+            startup_ok = false
+            exit_code = 1u8
+        }
+    }
+
+    // 17. Resume durable queue, load scheduler & supervisor, start API + maintenance
+    if startup_ok {
+        exec.resume_queue()
+        sched.reload(defs.view_of())
+        super.reload(defs.view_of())
+
+        if (try api_server.start_listeners()) is .Err(e) {
+            log_error("start API listeners failed: ${e.message}")
+            startup_ok = false
+            exit_code = 1u8
+        }
+    }
+    if startup_ok {
+        if (try spawn_api_accept(api_server, stop, mut threads)) is .Err(e) {
+            log_error(e.message)
+            startup_ok = false
+            exit_code = 1u8
+        }
+    }
+    if startup_ok {
+        if (try spawn_api_sse(api_server, stop, mut threads)) is .Err(e) {
+            log_error(e.message)
+            startup_ok = false
+            exit_code = 1u8
+        }
+    }
+    if startup_ok {
+        for i in 0u64..API_WORKER_COUNT {
+            if (try spawn_api_worker(i, api_server, stop, mut threads)) is .Err(e) {
+                log_error(e.message)
+                startup_ok = false
+                exit_code = 1u8
+                break
+            }
+        }
+    }
+    if startup_ok {
+        api_server.set_ready(true)
+        let maint_arg_ldb = std.mem.replace(mut maint_ldb, .None)
+        if (try spawn_maint(st, logs, move maint_arg_ldb, live_cfg, stop, mut threads)) is .Err(e) {
+            log_error(e.message)
+            startup_ok = false
+            exit_code = 1u8
+        }
+    }
+
+    // 18. Main control loop (signals, external stop, API reload)
+    if startup_ok {
+        log_info("minicrond ready (tcp_enabled=${cfg.server.tcp_on()}, bind=${cfg.server.bind}, socket=$socket_path)")
+        loop {
+            if is_atomic_true(ext_stop) {
+                break
+            }
+            let (sig_stop, sig_reload) = poll_signal_pipe(sig_read_fd, CONTROL_POLL_MS)
+            if sig_stop || is_atomic_true(ext_stop) {
+                break
+            }
+            let api_reload = api_server.take_pending_reload()
+            if sig_reload || api_reload {
+                let err_opt = perform_reload(
+                    config_path,
+                    data_dir,
+                    mut cfg,
+                    st,
+                    logs,
+                    exec,
+                    sched,
+                    super,
+                    alerts,
+                    live_cfg,
+                )
+                match err_opt {
+                    .Some(err_msg) => {
+                        log_error("reload failed: $err_msg")
+                        if api_reload {
+                            api_server.complete_reload(
+                                .Some(err_msg),
+                                cfg.scheduler.timezone,
+                                minicrond.config.effective_job_defaults(cfg),
+                            )
+                        }
+                    },
+                    .None => {
+                        log_info("configuration reloaded")
+                        api_server.complete_reload(
+                            .None,
+                            cfg.scheduler.timezone,
+                            minicrond.config.effective_job_defaults(cfg),
+                        )
+                    },
+                }
+            }
+        }
+    }
+
+    // 19. Staged graceful shutdown
+    api_server.begin_shutdown()
+    super.begin_shutdown()
+    exec.begin_shutdown()
+    sched.stop()
+
+    // Stop active runs gracefully, then SIGKILL + join (reactor still active!)
+    exec.shutdown(EXECUTOR_SHUTDOWN_TIMEOUT_MS)
+    super.shutdown()
+
+    // Drain any final completed/stored/exhausted events to alerts before closing alerts
+    bridge_events_once(exec, super, alerts)
+    alerts.close()
+
+    // Stop all background loops & close API listeners
+    set_atomic_true(stop)
+    exec.begin_shutdown()
+    super.begin_shutdown()
+    sched.stop()
+    api_server.begin_shutdown()
+    if stop_efd >= 0 {
+        let _ = minicrond.posix.Raw.eventfd_signal(stop_efd)
+    }
+    api_server.close_listeners()
+
+    // Join all spawned OS threads cleanly
+    Vec.drain_with(move threads, { move t =>
+        let _ = std.sys.Thread.join(move t)
+    })
+    if stop_efd >= 0 {
+        let _ = minicrond.posix.Raw.fd_close(stop_efd)
+    }
+
+    // Release component handles that hold shared references to logs and store
+    minicrond.api.Server.release(move api_server)
+    minicrond.alerts.Dispatcher.release(move alerts)
+    minicrond.supervisor.Supervisor.release(move super)
+    minicrond.scheduler.Scheduler.release(move sched)
+    minicrond.executor.Executor.release(move exec)
+    release_opt_ldb(move maint_ldb)
+
+    // Final group-sync + archive flush, then close LogStore (last reference)
+    logs.flush_group_sync()
+    if (try logs.archive_pending()) is .Err(e) {
+        log_error("final log archival failed: ${e.message}")
+    }
+    minicrond.logstore.LogStore.close(move logs)
+
+    // Release shared state
+    std.sync.Shared.release_mutex(move live_cfg)
+    std.sync.Shared.release_atomic(move stop)
+
+    // Final Store.close (flushes ADR-23 deferred history sync & checkpoints WAL)
+    close_store_logged(move st)
+
+    if install_signals {
+        minicrond.posix.Raw.uninstall_signal_pipe(sig_read_fd, sig_write_fd)
+    }
+
+    exit_code
+}

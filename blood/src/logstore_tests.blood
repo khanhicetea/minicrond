@@ -1,0 +1,716 @@
+namespace minicrond.logstore
+
+priv fn make_bytes(len: u64, byte_val: u8) -> Vec<u8> {
+    Vec.filled(len, byte_val)
+}
+
+@overflow(wrap)
+priv fn make_incompressible_bytes(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let x: u64 = seed ^ 0x9e3779b97f4a7c15u64
+    for _ in 0u64..len {
+        x = x ^ (x << 13u64)
+        x = x ^ (x >> 7u64)
+        x = x ^ (x << 17u64)
+        // Keep printable ASCII so UTF-8 stays valid while remaining high-entropy
+        let b: u8 = (33u64 + (x % 90u64)).to_u8()
+        out.push(b)
+    }
+    out
+}
+
+test "frame encode decode round-trip json and raw line" {
+    let f1 = Frame {
+        sequence: 1u64,
+        timestamp_us: 1_700_000_000_123_456,
+        stream: STREAM_STDOUT,
+        flags: 0u8,
+        payload: std.bytes.of_str("hello stdout"),
+    }
+    let f2 = Frame {
+        sequence: 2u64,
+        timestamp_us: 1_700_000_001_000_000,
+        stream: STREAM_STDERR,
+        flags: FLAG_PARTIAL | FLAG_TRUNCATED,
+        payload: std.bytes.of_str("partial err"),
+    }
+    let f3 = Frame {
+        sequence: 3u64,
+        timestamp_us: 1_700_000_002_000_000,
+        stream: STREAM_SYSTEM,
+        flags: FLAG_INVALID_UTF8,
+        payload: [0xffu8, 0xfeu8, 0x41u8],
+    }
+
+    let b = std.bytes.Bytes.new()
+    append_frame(mut b, f1)
+    append_frame(mut b, f2)
+    append_frame(mut b, f3)
+    let raw = std.bytes.Bytes.into_vec(move b)
+
+    let decoded = decode_frames_from_bytes(raw.view_of())?
+    assert decoded.len() == 3u64
+    assert decoded[0u64].sequence == 1u64
+    assert decoded[0u64].timestamp_us == 1_700_000_000_123_456
+    assert decoded[0u64].stream == STREAM_STDOUT
+    assert decoded[0u64].flags == 0u8
+    assert std.bytes.to_str(decoded[0u64].payload.view_of())? == "hello stdout"
+
+    assert decoded[1u64].sequence == 2u64
+    assert decoded[1u64].stream == STREAM_STDERR
+    assert decoded[1u64].flags == (FLAG_PARTIAL | FLAG_TRUNCATED)
+
+    assert decoded[2u64].sequence == 3u64
+    assert decoded[2u64].stream == STREAM_SYSTEM
+    assert decoded[2u64].flags == FLAG_INVALID_UTF8
+    assert decoded[2u64].payload.len() == 3u64
+    assert decoded[2u64].payload[0u64] == 0xffu8
+
+    // JSON encoding matches Go format
+    let j1 = encode_frame_json(f1)
+    assert j1.contains("\"sequence\":1")
+    assert j1.contains("\"stream\":1")
+    assert j1.contains("\"flags\":0")
+    assert j1.contains("\"payload\":\"aGVsbG8gc3Rkb3V0\"")
+
+    // Raw line formatting
+    let r1 = std.bytes.to_str(format_raw_line(f1).view_of())?
+    let r2 = std.bytes.to_str(format_raw_line(f2).view_of())?
+    let r3 = format_raw_line(Frame {
+        sequence: 4u64,
+        timestamp_us: 0,
+        stream: STREAM_SYSTEM,
+        flags: 0u8,
+        payload: std.bytes.of_str("started"),
+    })
+    assert r1 == "hello stdout\n"
+    assert r2 == "[err] partial err\n"
+    assert std.bytes.to_str(r3.view_of())? == "[minicrond] started\n"
+
+    // Torn tail detected by decode & salvaged by salvage_frames_from_bytes
+    let torn = raw.slice(0u64, raw.len() - 2u64)
+    let bad = try { decode_frames_from_bytes(torn.view_of())? }
+    assert bad.is_err()
+    let salv = salvage_frames_from_bytes(torn.view_of())
+    assert salv.torn_tail
+    assert !salv.corrupt
+    assert salv.frames.len() == 2u64
+}
+
+test "plain zstd raw-block interoperability with std.compress.zstd.decompress" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-plain-zstd-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let store = LogStore.open(dir, move none_db)?
+        defer store.close()
+        {
+            let w = store.open_writer("run-plain-1", "job-a", "job")?
+            defer w.release()
+            assert store.writer_is_plain("run-plain-1")
+            w.write_line(STREAM_STDOUT, std.bytes.of_str("line one").view_of())?
+            w.write_line(STREAM_STDERR, std.bytes.of_str("line two").view_of())?
+            assert store.writer_is_plain("run-plain-1")
+        }
+        store.seal_run("run-plain-1")?
+
+        // Read the flat buffer chunk file directly and verify it is valid zstd
+        let chunk_p = std.path.join(std.path.join(dir, "logs"), "run-plain-1.000001.zst")
+        let chunk_bytes = std.sys.Fs.read(chunk_p)?
+        assert chunk_bytes.len() > 6u64
+        assert chunk_bytes[0u64] == 0x28u8
+        assert chunk_bytes[1u64] == 0xb5u8
+        assert chunk_bytes[2u64] == 0x2fu8
+        assert chunk_bytes[3u64] == 0xfdu8
+        assert chunk_bytes[4u64] == 0x00u8
+        assert chunk_bytes[5u64] == 0x38u8
+
+        // Decompress with standard zstd decompressor
+        let decompressed = std.compress.zstd.decompress(chunk_bytes.view_of(), 1_048_576u64)?
+        let records = plain_records(chunk_bytes.view_of())?
+        assert std.bytes.eq(decompressed.view_of(), records.view_of())
+
+        let frames = decode_frames_from_bytes(decompressed.view_of())?
+        assert frames.len() == 2u64
+        assert std.bytes.to_str(frames[0u64].payload.view_of())? == "line one"
+        assert std.bytes.to_str(frames[1u64].payload.view_of())? == "line two"
+    }
+}
+
+test "adaptive capture plain to compressed promotion and checkpoint demotion" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-adaptive-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let store = LogStore.open_with_db(dir, "normal")?
+        defer store.close()
+        let w = store.open_writer("worker-1", "wjob", "worker")?
+        defer w.release()
+        assert store.writer_is_plain("worker-1")
+
+        // Write ~10 KiB: still plain
+        let line1k = make_bytes(1000u64, 'a')
+        for _ in 0..10 {
+            w.write_line(STREAM_STDOUT, line1k.view_of())?
+        }
+        assert store.writer_is_plain("worker-1")
+
+        // Write another 10 KiB -> passes 16 KiB plain_limit and promotes to compressed
+        for _ in 0..10 {
+            w.write_line(STREAM_STDOUT, line1k.view_of())?
+        }
+        assert !store.writer_is_plain("worker-1")
+
+        // Live read sees all 20 frames across chunk 1 (plain) + chunk 2 (live compressed)
+        let live_frames = store.read_page("worker-1", 0u64, 100, 16_777_216)?
+        assert live_frames.len() == 20u64
+        assert live_frames[0u64].sequence == 1u64
+        assert live_frames[19u64].sequence == 20u64
+
+        // Worker checkpoint (flush_active) archives sealed chunks and demotes back to plain
+        let archived_chunks = store.flush_active()
+        assert archived_chunks >= 2
+        assert store.writer_is_plain("worker-1")
+
+        // Write 2 more lines in new plain chunk -> merged read across archive + live buffer
+        w.write_line(STREAM_STDOUT, std.bytes.of_str("after-checkpoint-1").view_of())?
+        w.write_line(STREAM_STDOUT, std.bytes.of_str("after-checkpoint-2").view_of())?
+
+        let all = store.read_page("worker-1", 0u64, 100, 16_777_216)?
+        assert all.len() == 22u64
+        assert all[20u64].sequence == 21u64
+        assert std.bytes.to_str(all[21u64].payload.view_of())? == "after-checkpoint-2"
+
+        // Cursor pagination after seq 18
+        let tail = store.read_page("worker-1", 18u64, 100, 16_777_216)?
+        assert tail.len() == 4u64
+        assert tail[0u64].sequence == 19u64
+        assert tail[3u64].sequence == 22u64
+
+        // Oversized single frame still admitted even when max_bytes is tiny
+        let tiny_page = store.read_page("worker-1", 0u64, 100, 10)?
+        assert tiny_page.len() == 1u64
+        assert tiny_page[0u64].sequence == 1u64
+
+        store.seal_run("worker-1")?
+        store.flush_group_sync()
+    }
+}
+
+test "group sync multi-run batch archival and skipped fsyncs for removed buffers" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-groupsync-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let store = LogStore.open_with_db(dir, "normal")?
+        defer store.close()
+
+        // Create 5 short runs and seal them (stays queued, deferred seal, NO fsync yet)
+        for i in 1..=5 {
+            let rid = "short-run-$i"
+            let w = store.open_writer(rid, "batch-job", "job")?
+            let wr = try {
+                w.write_lines_batch(
+                    STREAM_STDOUT,
+                    [std.bytes.of_str("msg-$i-a"), std.bytes.of_str("msg-$i-b")],
+                    [0u8, 0u8],
+                )?
+            }
+            if wr is .Err(e) {
+                w.release()
+                fail e
+            }
+            w.seal()?
+        }
+
+        let before_sync = store.storage_stats()
+        assert before_sync.fsync_count == 0
+        let astats_before = store.archive_stats()
+        assert astats_before.queued == 5
+
+        // Group sync asks archiver first -> commits all 5 in one put_runs tx from in-memory images,
+        // removes all 5 buffers, and performs 0 buffer fsyncs!
+        store.flush_group_sync()
+
+        let after_sync = store.storage_stats()
+        assert after_sync.fsync_count == 0
+        assert after_sync.archived_from_image == 5
+
+        let astats_after = store.archive_stats()
+        assert astats_after.queued == 0
+        assert astats_after.sealed_runs == 0
+
+        // All 5 runs are readable from logdb archive
+        for i in 1..=5 {
+            let rid = "short-run-$i"
+            let frames = store.read_page(rid, 0u64, 10, 1_048_576)?
+            assert frames.len() == 2u64
+            assert std.bytes.to_str(frames[0u64].payload.view_of())? == "msg-$i-a"
+            assert std.bytes.to_str(frames[1u64].payload.view_of())? == "msg-$i-b"
+        }
+
+        // Now keep an active dirty writer: group sync fsyncs its open fd
+        let active = store.open_writer("live-run", "live-job", "worker")?
+        defer active.release()
+        active.write_line(STREAM_STDOUT, std.bytes.of_str("live data").view_of())?
+        store.flush_group_sync()
+        assert store.storage_stats().fsync_count >= 1
+        store.seal_run("live-run")?
+    }
+}
+
+test "external file chunks >= 64 KiB commit-before-rename and sweep" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-filechunk-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let store = LogStore.open_with_db(dir, "normal")?
+        defer store.close()
+        // Lower plain_limit so chunk 1 promotes quickly, keep file_chunk_min = 64 KiB
+        store.set_limits(4096, 1_048_576, 65_536, 8_388_608)
+
+        {
+            let w = store.open_writer("big-run", "big-job", "job")?
+            defer w.release()
+            // Write > 90 KiB of high-entropy data so the compressed chunk exceeds 64 KiB
+            for i in 0u64..100u64 {
+                let payload = make_incompressible_bytes(1024u64, i + 1u64)
+                w.write_line(STREAM_STDOUT, payload.view_of())?
+            }
+        }
+        store.seal_run("big-run")?
+        store.flush_group_sync()
+
+        // Verify chunk 2 was archived as an external file under log-archive/big-run/000002.zst
+        let ext_path = std.path.join(std.path.join(std.path.join(dir, "log-archive"), "big-run"), "000002.zst")
+        assert std.sys.Fs.exists(ext_path)?
+
+        // Verify merged reader reads all 100 frames seamlessly across blob chunk 1 + file chunk 2
+        let frames = store.read_page("big-run", 0u64, 200, 16_777_216)?
+        assert frames.len() == 100u64
+        assert frames[0u64].sequence == 1u64
+        assert frames[99u64].sequence == 100u64
+
+        // Drop a stray unreferenced file in log-archive/big-run/ and verify sweep_archive_files cleans it
+        let stray = std.path.join(std.path.join(std.path.join(dir, "log-archive"), "big-run"), "000099.zst")
+        std.sys.Fs.write(stray, std.bytes.of_str("stray"))?
+        assert std.sys.Fs.exists(stray)?
+        let swept = store.sweep_archive_files()?
+        assert swept == 1
+        assert !std.sys.Fs.exists(stray)?
+        assert std.sys.Fs.exists(ext_path)?
+
+        // Deleting the run removes both DB rows and the external archive directory
+        store.delete_run("big-run")?
+        assert !std.sys.Fs.exists(ext_path)?
+        let after_del = store.read_page("big-run", 0u64, 10, 1_048_576)?
+        assert after_del.is_empty()
+    }
+}
+
+test "orphan salvage quarantine and purge policy" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-salvage-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let logs_dir = std.path.join(dir, "logs")
+        let store = LogStore.open_with_db(dir, "normal")?
+        defer store.close()
+
+        // 1. Create a valid unindexed orphan chunk with a torn tail (2 intact frames + 4 garbage tail bytes)
+        let f1 = Frame { sequence: 1u64, timestamp_us: 1000, stream: STREAM_STDOUT, flags: 0u8, payload: std.bytes.of_str("salvaged-1") }
+        let f2 = Frame { sequence: 2u64, timestamp_us: 2000, stream: STREAM_STDOUT, flags: 0u8, payload: std.bytes.of_str("salvaged-2") }
+        let raw_b = std.bytes.Bytes.new()
+        append_frame(mut raw_b, f1)
+        append_frame(mut raw_b, f2)
+        // Append partial header (torn tail)
+        raw_b.push_byte(VERSION)
+        raw_b.push_byte(STREAM_STDOUT)
+        raw_b.push_byte(0u8)
+        raw_b.push_byte(0u8)
+        let raw_v = std.bytes.Bytes.into_vec(move raw_b)
+        let comp = std.compress.zstd.compress(raw_v.view_of())
+        std.sys.Fs.write(std.path.join(logs_dir, "torn-run.000001.zst"), comp)?
+
+        // 2. Create an undecodable corrupt chunk alongside a good chunk
+        let good_raw = encode_frame(Frame { sequence: 1u64, timestamp_us: 3000, stream: STREAM_STDOUT, flags: 0u8, payload: std.bytes.of_str("good-chunk") })
+        std.sys.Fs.write(std.path.join(logs_dir, "mixed-run.000001.zst"), std.compress.zstd.compress(good_raw.view_of()))?
+        std.sys.Fs.write(std.path.join(logs_dir, "mixed-run.000002.zst"), std.bytes.of_str("not valid zstd data at all!!!"))?
+
+        // 3. Create a buffer with a corrupt JSON index (quarantined after 3 failed sweeps)
+        std.sys.Fs.write(std.path.join(logs_dir, "badidx-run.json"), std.bytes.of_str("{not json"))?
+        std.sys.Fs.write(std.path.join(logs_dir, "badidx-run.000001.zst"), std.bytes.of_str("dummy"))?
+
+        let _ = try { store.archive_orphans()? }
+        // torn-run salvaged its 2 intact frames
+        let tf = store.read_page("torn-run", 0u64, 10, 1_048_576)?
+        assert tf.len() == 2u64
+        assert std.bytes.to_str(tf[0u64].payload.view_of())? == "salvaged-1"
+        assert std.bytes.to_str(tf[1u64].payload.view_of())? == "salvaged-2"
+
+        // mixed-run archived chunk 1 and quarantined corrupt chunk 2
+        let mf = store.read_page("mixed-run", 0u64, 10, 1_048_576)?
+        assert mf.len() == 1u64
+        assert std.bytes.to_str(mf[0u64].payload.view_of())? == "good-chunk"
+        let qchunk = std.path.join(std.path.join(logs_dir, QUARANTINE_DIR), "mixed-run.000002.zst.corrupt")
+        assert std.sys.Fs.exists(qchunk)?
+
+        // Two more orphan sweeps trigger whole-buffer quarantine of badidx-run (3 failures total)
+        let _ = try { store.archive_orphans()? }
+        let _ = try { store.archive_orphans()? }
+        let qdir_bad = std.path.join(std.path.join(logs_dir, QUARANTINE_DIR), "badidx-run")
+        assert std.sys.Fs.exists(qdir_bad)?
+
+        // Purge quarantine by byte limit (keep max 1 byte -> removes everything)
+        let purged = store.purge_quarantine_at(0, 1, minicrond.posix.Raw.now_unix_us())
+        assert purged.entries == 2
+        assert purged.by_bytes == 2
+        assert !std.sys.Fs.exists(qchunk)?
+        assert !std.sys.Fs.exists(qdir_bad)?
+    }
+}
+
+test "log_max drop_old drop_new and max_line truncation" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-logmax-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let store = LogStore.open(dir, move none_db)?
+        defer store.close()
+
+        // drop_new with max_bytes = 120, max_line_bytes = 10
+        {
+            let w_new = store.open_writer_with_options(
+                "run-drop-new",
+                "j1",
+                "job",
+                WriterOptions { max_bytes: 120, max_line_bytes: 10, drop_new: true },
+            )?
+            defer w_new.release()
+            // Frame 1: 24 + 10 = 34 bytes (truncated from 20 bytes)
+            w_new.write_line(STREAM_STDOUT, std.bytes.of_str("0123456789abcdefghij").view_of())?
+            // Frames 2..9: only 3 frames fit in 120 bytes (3 * 34 = 102 <= 120; 4 * 34 = 136 > 120)
+            for _ in 0..8 {
+                w_new.write_line(STREAM_STDOUT, std.bytes.of_str("abcdefghij").view_of())?
+            }
+            let (_, trunc_new) = w_new.stats()
+            assert trunc_new
+        }
+        store.seal_run("run-drop-new")?
+        let f_new = store.read_page("run-drop-new", 0u64, 50, 1_048_576)?
+        assert f_new.len() == 3u64
+        assert (f_new[0u64].flags & FLAG_TRUNCATED) != 0u8
+        assert std.bytes.to_str(f_new[0u64].payload.view_of())? == "0123456789"
+
+        // drop_old with max_bytes = 120: keeps newest frames and evicts oldest chunks
+        {
+            let w_old = store.open_writer_with_options(
+                "run-drop-old",
+                "j2",
+                "job",
+                WriterOptions { max_bytes: 120, max_line_bytes: 0, drop_new: false },
+            )?
+            defer w_old.release()
+            for i in 1..=6 {
+                w_old.write_line(STREAM_STDOUT, std.bytes.of_str("payload-line-000$i").view_of())?
+            }
+            let (_, trunc_old) = w_old.stats()
+            assert trunc_old
+        }
+        store.seal_run("run-drop-old")?
+        let f_old = store.read_page("run-drop-old", 0u64, 50, 1_048_576)?
+        assert !f_old.is_empty()
+        assert f_old.len() < 6u64
+        // Last written frame (seq 6) must survive drop_old
+        assert f_old[f_old.len() - 1u64].sequence == 6u64
+    }
+}
+
+test "degraded capture exponential backoff and recovery system frame" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-degraded-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let store = LogStore.open(dir, move none_db)?
+        defer store.close()
+        let t0: i64 = 1_700_000_000_000_000
+        store.set_now_override(.Some(t0))
+
+        {
+            let w = store.open_degraded_writer(
+                "run-deg",
+                "jdeg",
+                "job",
+                WriterOptions { max_bytes: 1_048_576, max_line_bytes: 0, drop_new: false },
+                "simulated disk full",
+            )
+            defer w.release()
+            assert w.capture_status().degraded
+
+            // Before 1s retry_at_us, lines are discarded
+            store.set_now_override(.Some(t0 + 500_000))
+            w.write_line(STREAM_STDOUT, std.bytes.of_str("lost-1").view_of())?
+            w.write_line(STREAM_STDOUT, std.bytes.of_str("lost-2").view_of())?
+            let cs1 = w.capture_status()
+            assert cs1.degraded
+            assert cs1.dropped_frames == 2
+
+            // At t0 + 1.5s, storage is healthy -> recovers and emits recovery system frame + new line
+            store.set_now_override(.Some(t0 + 1_500_000))
+            w.write_line(STREAM_STDOUT, std.bytes.of_str("recovered-line").view_of())?
+            let cs2 = w.capture_status()
+            assert !cs2.degraded
+            assert cs2.dropped_frames == 2
+        }
+
+        store.seal_run("run-deg")?
+        let frames = store.read_page("run-deg", 0u64, 20, 1_048_576)?
+        assert frames.len() == 2u64
+        assert frames[0u64].stream == STREAM_SYSTEM
+        assert (frames[0u64].flags & FLAG_TRUNCATED) != 0u8
+        assert std.bytes.to_str(frames[0u64].payload.view_of())?.contains("log capture recovered: 2 lines")
+        assert std.bytes.to_str(frames[1u64].payload.view_of())? == "recovered-line"
+    }
+}
+
+test "disk budget watermarks headroom clamping active tail protection and sealed pruning" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-budget-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let store = LogStore.open_with_db(dir, "normal")?
+        defer store.close()
+        store.set_limits(2048, 4096, 65_536, 4096)
+
+        let base_ts: i64 = 1_700_000_000_000_000
+        // Archive 3 old completed runs with increasing timestamps
+        for r in 1u64..=3u64 {
+            store.set_now_override(.Some(base_ts + r.to_i64() * 1_000_000))
+            let rid = "old-run-$r"
+            {
+                let w = store.open_writer(rid, "old-job", "job")?
+                defer w.release()
+                for k in 0u64..8u64 {
+                    let p = make_incompressible_bytes(1024u64, (r * 100u64) + k)
+                    w.write_line(STREAM_STDOUT, p.view_of())?
+                }
+            }
+            store.seal_run(rid)?
+        }
+        store.flush_group_sync()
+
+        // Create an active worker with archived chunks (its newest tail must stay protected!)
+        store.set_now_override(.Some(base_ts + 10_000_000))
+        let ww = store.open_writer("active-worker", "w", "worker")?
+        defer ww.release()
+        for k in 0u64..6u64 {
+            let p = make_incompressible_bytes(1024u64, 900u64 + k)
+            ww.write_line(STREAM_STDOUT, p.view_of())?
+        }
+        let _ = store.flush_active()
+        ww.write_line(STREAM_STDOUT, std.bytes.of_str("live-worker-line").view_of())?
+
+        // Create a quarantined file: disk pressure must NEVER delete quarantine
+        let qdir = std.path.join(std.path.join(dir, "logs"), QUARANTINE_DIR)
+        std.sys.Fs.make_dir_all(qdir)?
+        let qfile = std.path.join(qdir, "evidence.corrupt")
+        std.sys.Fs.write(qfile, std.bytes.of_str("do not delete"))?
+
+        // Test headroom clamping: min_free_bytes = 500 MiB on a 1000 MiB disk clamps to 250 MiB (total / 4)
+        // With avail = 100 MiB (< 250 MiB), pressure triggers and reclaims old completed runs
+        store.set_statvfs_override(.Some((100_000_000u64, 1_000_000_000u64)))
+        store.set_disk_policy(.Some(DiskPolicy {
+            dir: dir.clone(),
+            budget_bytes: 10_000,
+            min_free_bytes: 500_000_000,
+        }))
+
+        let status = store.check_disk_budget()
+        assert status.enabled
+        assert status.min_free_bytes == 250_000_000
+        assert status.pressure
+        assert status.pruned_chunks > 0
+        assert status.pruned_runs >= 1
+
+        // Active worker's newest output and live line are still readable
+        let wframes = store.read_page("active-worker", 0u64, 100, 1_048_576)?
+        assert !wframes.is_empty()
+        assert std.bytes.to_str(wframes[wframes.len() - 1u64].payload.view_of())? == "live-worker-line"
+
+        // Quarantine untouched by disk pressure
+        assert std.sys.Fs.exists(qfile)?
+
+        store.seal_run("active-worker")?
+    }
+}
+
+test "logdb direct api prune_before prune_to_size prune_oldest compact and fallback read" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-logdb-api-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+
+        {
+            let db = minicrond.logdb.LogDb.open(dir, "full")?
+            defer db.close()
+            let shared = db.share()
+            defer shared.close()
+            shared.ping()?
+
+            // Put two runs via put_runs (multi-run tx)
+            let b1 = minicrond.logdb.RunBatch {
+                run_id: "r1",
+                job: "j1",
+                kind: "job",
+                created_us: 1000,
+                updated_us: 1000,
+                chunks: [minicrond.logdb.Chunk {
+                    number: 1,
+                    first_seq: 1u64,
+                    last_seq: 5u64,
+                    raw_bytes: 500,
+                    archived_us: 1000,
+                    blob: make_bytes(200u64, 'x'),
+                    file_bytes: 0,
+                }],
+            }
+            let b2 = minicrond.logdb.RunBatch {
+                run_id: "r2",
+                job: "j2",
+                kind: "worker",
+                created_us: 2000,
+                updated_us: 2000,
+                chunks: [
+                    minicrond.logdb.Chunk {
+                        number: 1,
+                        first_seq: 1u64,
+                        last_seq: 3u64,
+                        raw_bytes: 300,
+                        archived_us: 2000,
+                        blob: make_bytes(250u64, 'y'),
+                        file_bytes: 0,
+                    },
+                    minicrond.logdb.Chunk {
+                        number: 2,
+                        first_seq: 4u64,
+                        last_seq: 6u64,
+                        raw_bytes: 300,
+                        archived_us: 3000,
+                        blob: make_bytes(250u64, 'z'),
+                        file_bytes: 0,
+                    },
+                ],
+            }
+            db.put_runs([b1, b2])?
+
+            // Verify file chunk fallback read when archive file hasn't been renamed yet
+            let buf_base = std.path.join(dir, "buf-r3")
+            let buf_chunk = "$buf_base.000001.zst"
+            std.sys.Fs.write(buf_chunk, std.bytes.of_str("fallback-file-chunk-data"))?
+            db.put_chunks("r3", "j3", "job", 4000, 4000, [minicrond.logdb.Chunk {
+                number: 1,
+                first_seq: 1u64,
+                last_seq: 2u64,
+                raw_bytes: 100,
+                archived_us: 4000,
+                blob: [],
+                file_bytes: 24,
+            }])?
+            let fnums = db.file_chunks("r3")?
+            assert fnums.len() == 1u64
+            assert fnums[0u64] == 1
+            let r3_chunks = db.chunks_after("r3", 0u64, buf_base)?
+            assert r3_chunks.len() == 1u64
+            assert std.bytes.to_str(r3_chunks[0u64].blob.view_of())? == "fallback-file-chunk-data"
+
+            let st = db.stats()?
+            assert st.runs == 3
+            assert st.chunks == 4
+            assert st.blob_bytes == 700
+            assert st.file_bytes == 24
+            assert db.disk_bytes() > 0
+
+            // prune_before(1500) removes r1 only
+            let pruned_runs = db.prune_before(1500)?
+            assert pruned_runs == 1
+            assert db.chunks_after("r1", 0u64)?.is_empty()
+
+            // prune_oldest protects r2 chunk >= 2, deletes r2 chunk 1
+            let prot: Map<str, i64> = Map.new()
+            prot.insert("r2", 2)
+            prot.insert("r3", 0)
+            let freed = db.prune_oldest(200, prot)?
+            assert freed == 250
+            let r2_left = db.chunks_after("r2", 0u64)?
+            assert r2_left.len() == 1u64
+            assert r2_left[0u64].number == 2
+
+            // compact + prune_to_size(0)
+            db.compact()?
+            let _ = db.prune_to_size(0)?
+            let st_end = db.stats()?
+            assert st_end.chunks == 0
+            assert st_end.runs == 0
+        }
+
+        // Reopen verifies application_id & user_version persist cleanly
+        let reopened = minicrond.logdb.LogDb.open(dir, "normal")?
+        defer reopened.close()
+        let st2 = reopened.stats()?
+        assert st2.runs == 0
+    }
+}
+
+test "disk budget stage 2 sealed buffer deletion and store share" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-stage2-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let store = LogStore.open(dir, move none_db)?
+        defer store.close()
+        let shared = store.share()
+        defer shared.close()
+
+        // Create 2 sealed runs (no DB, so they stay as sealed buffers on disk)
+        for i in 1u64..=2u64 {
+            let rid = "sealed-$i"
+            {
+                let w = shared.open_writer(rid, "sj", "job")?
+                defer w.release()
+                for k in 0u64..6u64 {
+                    let p = make_incompressible_bytes(1024u64, i * 50u64 + k)
+                    w.write_line(STREAM_STDOUT, p.view_of())?
+                }
+            }
+            shared.seal_run(rid)?
+        }
+
+        // Keep 1 active hot writer (must NOT be deleted by stage 2)
+        let hot = store.open_writer("hot-run", "hj", "worker")?
+        defer hot.release()
+        hot.write_line(STREAM_STDOUT, std.bytes.of_str("still-alive").view_of())?
+
+        store.set_statvfs_override(.Some((1_000_000_000u64, 2_000_000_000u64)))
+        store.set_disk_policy(.Some(DiskPolicy {
+            dir: dir.clone(),
+            budget_bytes: 2000,
+            min_free_bytes: 0,
+        }))
+
+        let status = store.check_disk_budget()
+        assert status.pressure
+        assert status.sealed_runs_deleted >= 1
+        assert status.sealed_bytes_deleted > 0
+
+        // Active hot writer still has its output intact
+        let hot_frames = store.read_page("hot-run", 0u64, 10, 1_048_576)?
+        assert hot_frames.len() == 1u64
+        assert std.bytes.to_str(hot_frames[0u64].payload.view_of())? == "still-alive"
+
+        store.seal_run("hot-run")?
+    }
+}

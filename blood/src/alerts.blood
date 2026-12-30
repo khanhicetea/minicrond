@@ -1,0 +1,1323 @@
+namespace minicrond.alerts
+
+pub const TELEGRAM_API_BASE: str = "https://api.telegram.org"
+
+pub const MAX_QUEUE: u64 = 256u64
+pub const MAX_DROP_OBSERVATIONS: u64 = 256u64
+pub const MAX_PARKED_ALERTS: u64 = 256u64
+pub const MAX_BATCH_BYTES: u64 = 3500u64
+pub const MAX_BATCH_ITEMS: u64 = 256u64
+pub const MAX_DELIVERY_ATTEMPTS: i64 = 3
+pub const DEFAULT_RETRY_BACKOFF_MS: i64 = 1000
+pub const TELEGRAM_MAX_RESPONSE_BYTES: u64 = 65_536u64
+pub const TELEGRAM_TIMEOUT_MS: u64 = 10_000u64
+
+priv const IDLE_WAKE_SLICE_NS: u64 = 10_000_000_000u64
+priv const BACKOFF_SLICE_MS: i64 = 50
+priv const BATCH_HEADER: str = "minicrond alerts\n"
+priv const SINGLE_HEADER: str = "minicrond alert\n"
+
+// Bit mask over model.alert_status_order:
+// 0=succeeded, 1=failed, 2=timeout, 3=skipped, 4=missed, 5=exhausted
+priv const DEFAULT_NOTIFY_ON_MASK: u8 = 0x26u8 // failed (2) | timeout (4) | exhausted (32)
+
+@derive(Copy, Eq, Show)
+pub enum AlertErrorKind {
+    NotFound,
+    Closed,
+    Validation,
+    DeliveryFailed,
+}
+
+@derive(Eq, Show)
+pub struct AlertError {
+    pub kind: AlertErrorKind
+    pub message: str
+}
+
+pub fn alert_err(kind: AlertErrorKind, message: str) -> AlertError {
+    AlertError { kind, message: message.clone() }
+}
+
+@derive(Eq)
+pub struct Alert {
+    pub run: minicrond.model.Run = minicrond.model.Run {}
+    pub runs: Vec<minicrond.model.Run> = []
+}
+
+@derive(Eq)
+pub struct SentAlert {
+    pub channel_name: str = ""
+    pub channel: minicrond.model.AlertChannel = minicrond.model.AlertChannel {}
+    pub alert: Alert = Alert {}
+    pub text: str = ""
+    pub attempt: i64 = 1
+}
+
+@derive(Eq)
+pub struct MockReply {
+    pub fail_error: Option<str> = .None
+    pub delay_ms: i64 = 0
+}
+
+@derive(Eq)
+pub struct TestSender {
+    pub replies: Vec<MockReply> = []
+    pub default_error: Option<str> = .None
+}
+
+@derive(Copy, Eq)
+pub struct DispatcherStats {
+    pub queue_depth: i64 = 0
+    pub pending_drops: u64 = 0
+    pub total_drop_overflow: u64 = 0
+    pub parked_count: i64 = 0
+    pub parked_overflow: u64 = 0
+}
+
+// ---------- Status Bitmask ----------
+
+priv fn status_mask_of(statuses: [str]) -> u8 {
+    let mask: u8 = 0u8
+    for s in statuses {
+        if minicrond.model.alert_status_order(s) is .Some(idx) {
+            mask = mask | (1u8 << idx.to_u8())
+        }
+    }
+    mask
+}
+
+priv fn status_mask_has(mask: u8, status: str) -> bool {
+    match minicrond.model.alert_status_order(status) {
+        .Some(idx) => (mask & (1u8 << idx.to_u8())) != 0u8,
+        .None => false,
+    }
+}
+
+// ---------- Formatting (exact match to Go) ----------
+
+/// Formats a microsecond duration rounded to nearest millisecond using Go's
+/// `time.Duration.Round(time.Millisecond).String()` rules.
+pub fn format_duration_ms(diff_us: i64) -> str {
+    if diff_us == 0 {
+        return "0s"
+    }
+    let neg = diff_us < 0
+    let abs_us: u64 = if neg {
+        (-(diff_us + 1)).to_u64() + 1u64
+    } else {
+        diff_us.to_u64()
+    }
+    let abs_ms = (abs_us + 500u64) / 1000u64
+    if abs_ms == 0u64 {
+        return "0s"
+    }
+    let out = std.bytes.Bytes.with_capacity(24)
+    if neg {
+        out.push_byte('-')
+    }
+    if abs_ms < 1000u64 {
+        out.push_u64(abs_ms)
+        out.push_str("ms")
+        return out.to_str() ?? "0s"
+    }
+    let total_s = abs_ms / 1000u64
+    let rem_ms = abs_ms % 1000u64
+    let hours = total_s / 3600u64
+    let mins = (total_s % 3600u64) / 60u64
+    let secs = total_s % 60u64
+    if hours > 0u64 {
+        out.push_u64(hours)
+        out.push_byte('h')
+        out.push_u64(mins)
+        out.push_byte('m')
+    } else if mins > 0u64 {
+        out.push_u64(mins)
+        out.push_byte('m')
+    }
+    out.push_u64(secs)
+    if rem_ms > 0u64 {
+        out.push_byte('.')
+        let d0 = rem_ms / 100u64
+        let d1 = (rem_ms / 10u64) % 10u64
+        let d2 = rem_ms % 10u64
+        out.push_byte((48u64 + d0).to_u8())
+        if d1 != 0u64 || d2 != 0u64 {
+            out.push_byte((48u64 + d1).to_u8())
+        }
+        if d2 != 0u64 {
+            out.push_byte((48u64 + d2).to_u8())
+        }
+    }
+    out.push_byte('s')
+    out.to_str() ?? "0s"
+}
+
+pub fn format_run_block(run: minicrond.model.Run) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("Definition: ")
+    out.push_str(run.job)
+    out.push_str("\nStatus: ")
+    out.push_str(run.status)
+    out.push_str("\nRun: ")
+    out.push_str(run.id)
+    if !run.end_reason.is_empty() {
+        out.push_str("\nReason: ")
+        out.push_str(run.end_reason)
+    }
+    if run.exit_code is .Some(ec) {
+        out.push_str("\nExit code: ")
+        out.push_i64(ec)
+    }
+    if run.started_us is .Some(st) {
+        if run.ended_us is .Some(en) {
+            out.push_str("\nDuration: ")
+            out.push_str(format_duration_ms(en - st))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_telegram(run: minicrond.model.Run) -> str {
+    let block = format_run_block(run)
+    let out = std.bytes.Bytes.with_capacity(SINGLE_HEADER.len() + block.len())
+    out.push_str(SINGLE_HEADER)
+    out.push_str(block)
+    out.to_str() ?? ""
+}
+
+pub fn format_alert(alert: Alert) -> str {
+    if alert.runs.is_empty() {
+        return format_telegram(alert.run)
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str(BATCH_HEADER)
+    for i in 0u64..alert.runs.len() {
+        if i > 0u64 {
+            out.push_str("\n\n")
+        }
+        out.push_str(format_run_block(alert.runs[i]))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn delivery_record_name(channel_name: str, run: minicrond.model.Run) -> str {
+    if run.status == minicrond.model.STATUS_EXHAUSTED {
+        "$channel_name~worker_exhausted"
+    } else {
+        channel_name.clone()
+    }
+}
+
+/// Splits runs into groups so each batched message stays within `max_bytes` (default 3500).
+pub fn split_batch_runs(runs: [minicrond.model.Run], max_bytes: u64 = MAX_BATCH_BYTES) -> Vec<Vec<minicrond.model.Run>> {
+    let out: Vec<Vec<minicrond.model.Run>> = []
+    let group: Vec<minicrond.model.Run> = []
+    let cur_len = BATCH_HEADER.len()
+    for run in runs {
+        let block_len = format_run_block(run).len()
+        let added = if group.is_empty() { block_len } else { 2u64 + block_len }
+        if !group.is_empty() && cur_len + added > max_bytes {
+            out.push(std.mem.take(mut group))
+            cur_len = BATCH_HEADER.len()
+            added = block_len
+        }
+        group.push(run.clone())
+        cur_len = cur_len + added
+    }
+    if !group.is_empty() {
+        out.push(move group)
+    }
+    out
+}
+
+// ---------- URL Form Encoding & Telegram HTTP Transport ----------
+
+priv fn push_form_encoded(mut out: std.bytes.Bytes, s: str) {
+    let hex = "0123456789ABCDEF"
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+}
+
+pub fn form_encode_component(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    push_form_encoded(mut out, s)
+    out.to_str() ?? ""
+}
+
+pub fn encode_telegram_form(chat_id: str, text: str, disable_notification: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(chat_id.len() + text.len() + 64u64)
+    out.push_str("chat_id=")
+    push_form_encoded(mut out, chat_id)
+    out.push_str("&disable_notification=")
+    if disable_notification {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str("&text=")
+    push_form_encoded(mut out, text)
+    out.to_str() ?? ""
+}
+
+pub fn telegram_endpoint(api_base: str, bot_token: str) -> str {
+    let end = api_base.len()
+    while end > 0u64 && api_base.byte(end - 1u64) == '/' {
+        end = end - 1u64
+    }
+    let trimmed: view str = api_base[0u64..end]
+    "$trimmed/bot$bot_token/sendMessage"
+}
+
+priv fn parse_telegram_ok(body: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(body) catch {
+        _ => return false,
+    }
+    let val = std.json.decode<std.json.Value>(text) catch {
+        _ => return false,
+    }
+    match val {
+        std.json.Value.Object { keys, values } => {
+            let ok = false
+            for i in 0u64..keys.len() {
+                if keys.get(i) == "ok" {
+                    match values.get(i) {
+                        std.json.Value.Bool { value } => ok = value,
+                        _ => return false,
+                    }
+                }
+            }
+            ok
+        },
+        _ => false,
+    }
+}
+
+/// Sends a Telegram alert using the ambient `http.Client` service (works with both
+/// `http.ClientFetch` / `http.Client.Live` and `http.Client.Stub`).
+/// Never includes the bot token or raw URL in any returned error message.
+pub fn send_telegram_with_client(
+    channel: minicrond.model.AlertChannel,
+    alert: Alert,
+    api_base: str = TELEGRAM_API_BASE,
+) needs { http.Client } fails { AlertError } {
+    let text = format_alert(alert)
+    let form_body = encode_telegram_form(channel.chat_id, text, channel.disable_notification)
+    let endpoint = telegram_endpoint(api_base, channel.bot_token)
+
+    let req = http.ClientRequest.post(endpoint)
+    req = req.with_header("Content-Type", "application/x-www-form-urlencoded") catch {
+        _ => fail alert_err(AlertErrorKind.DeliveryFailed, "build Telegram request failed"),
+    }
+    req = req.with_bytes_body(std.bytes.of_str(form_body))
+    req = req.with_timeout(http.ClientTimeout {
+        connect_ms: TELEGRAM_TIMEOUT_MS,
+        headers_ms: TELEGRAM_TIMEOUT_MS,
+        total_ms: TELEGRAM_TIMEOUT_MS,
+        idle_ms: TELEGRAM_TIMEOUT_MS,
+    })
+    req = req.with_max_response_bytes(TELEGRAM_MAX_RESPONSE_BYTES)
+
+    // Never propagate raw http.ClientError details: they contain the request URL with bot token.
+    let opened = http.Client.open(req) catch {
+        _ => fail alert_err(AlertErrorKind.DeliveryFailed, "Telegram request failed"),
+    }
+    let (status, _headers, body_handle) = http.OpenedResponse.into_parts(move opened)
+
+    let resp_body = std.bytes.Bytes.new()
+    let read_failed = false
+    loop {
+        if resp_body.len() >= TELEGRAM_MAX_RESPONSE_BYTES {
+            break
+        }
+        let remaining = TELEGRAM_MAX_RESPONSE_BYTES - resp_body.len()
+        let chunk_res = try http.Client.read_body(mut body_handle, remaining)
+        match chunk_res {
+            .Ok(chunk) => {
+                if !chunk.data.is_empty() {
+                    let take_len = std.num.min(chunk.data.len(), remaining)
+                    let view_data = chunk.data.view_of()
+                    resp_body.push_bytes(view_data[0u64..take_len])
+                }
+                if chunk.done {
+                    break
+                }
+            },
+            .Err(_) => {
+                read_failed = true
+                break
+            },
+        }
+    }
+    http.Client.close_body_quiet(move body_handle)
+
+    if read_failed {
+        fail alert_err(AlertErrorKind.DeliveryFailed, "reading Telegram response failed")
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail alert_err(AlertErrorKind.DeliveryFailed, "Telegram API returned $status")
+    }
+    if !resp_body.is_empty() {
+        if !parse_telegram_ok(resp_body.view_of()) {
+            fail alert_err(AlertErrorKind.DeliveryFailed, "Telegram API rejected the alert")
+        }
+    }
+}
+
+/// Sends a Telegram alert over live HTTPS (or local HTTP when `api_base` starts with `http://`).
+/// Never includes the bot token or raw URL in any returned error message.
+pub fn send_telegram(
+    channel: minicrond.model.AlertChannel,
+    alert: Alert,
+    api_base: str = TELEGRAM_API_BASE,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { AlertError } {
+    let fetch_cfg = if api_base.starts_with("http://") {
+        http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    } else {
+        http.ClientFetchConfig.default()
+    }
+    provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        send_telegram_with_client(channel, alert, api_base)?
+    }
+}
+
+// ---------- Channel Validation ----------
+
+pub fn prepare_channels(channels: [minicrond.model.AlertChannel]) -> Vec<minicrond.model.AlertChannel> fails { AlertError } {
+    let out: Vec<minicrond.model.AlertChannel> = Vec.with_capacity(channels.len)
+    let seen: Set<str> = Set.new()
+    for ch in channels {
+        let cfg = ch.clone()
+        cfg.normalize() catch {
+            e => fail alert_err(AlertErrorKind.Validation, "alert channel \"${cfg.name}\": ${e.message}"),
+        }
+        if seen.contains(cfg.name) {
+            fail alert_err(AlertErrorKind.Validation, "duplicate alert channel \"${cfg.name}\"")
+        }
+        let _ = seen.insert(cfg.name.clone())
+        out.push(move cfg)
+    }
+    out
+}
+
+// ---------- Dispatcher Internals ----------
+
+priv struct ChannelSnapshot {
+    id: u64 = 0u64
+    config: minicrond.model.AlertChannel = minicrond.model.AlertChannel {}
+    notify_mask: u8 = DEFAULT_NOTIFY_ON_MASK
+    window_ns: u64 = 10_000_000_000u64
+}
+
+priv struct QueuedDelivery {
+    channel: ChannelSnapshot
+    run: minicrond.model.Run
+    name: str
+}
+
+priv struct PendingBatch {
+    items: Vec<QueuedDelivery> = []
+    until_ns: u64 = 0u64
+}
+
+priv struct DispatcherState {
+    channels: Map<str, ChannelSnapshot> = Map.new()
+    next_channel_id: u64 = 1u64
+    queue: Vec<QueuedDelivery> = []
+    drops: Vec<minicrond.store.AlertUpdate> = []
+    drop_start: u64 = 0u64
+    drop_overflow: u64 = 0u64
+    total_drop_overflow: u64 = 0u64
+    parked_by_run: Map<str, Vec<minicrond.store.AlertUpdate>> = Map.new()
+    parked_count: i64 = 0
+    parked_overflow: u64 = 0u64
+    run_stored_seq: u64 = 0u64
+    closed: bool = false
+    cancelled: bool = false
+    api_base: str = TELEGRAM_API_BASE
+    retry_backoff_ms: i64 = DEFAULT_RETRY_BACKOFF_MS
+    batch_window_override_ms: Option<i64> = .None
+    mock_enabled: bool = false
+    mock_replies: Vec<MockReply> = []
+    mock_default_error: Option<str> = .None
+    mock_sent: Vec<SentAlert> = []
+}
+
+pub linear struct Dispatcher {
+    priv store: minicrond.store.Store
+    priv state: std.sync.Shared<std.sync.Mutex<DispatcherState>>
+    priv pending: std.sync.Shared<std.sync.Atomic<i64>>
+    priv wake: std.sync.Shared<std.sync.Channel<u8>>
+}
+
+pub fn Dispatcher.new(store: minicrond.store.Store) -> Dispatcher {
+    Dispatcher {
+        store: store.share(),
+        state: std.sync.Shared.new_mutex(DispatcherState {}),
+        pending: std.sync.Shared.new_atomic(0i64),
+        wake: std.sync.Shared.new(std.sync.Channel.new<u8>(1u64)),
+    }
+}
+
+pub fn Dispatcher.share(d: Dispatcher) -> Dispatcher {
+    Dispatcher {
+        store: d.store.share(),
+        state: d.state.share(),
+        pending: d.pending.share(),
+        wake: d.wake.share(),
+    }
+}
+
+pub fn Dispatcher.release(move d: Dispatcher) needs { std.sys.Fs } {
+    let Dispatcher { store, state, pending, wake } = move d
+    minicrond.store.Store.release(move store)
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_atomic(move pending)
+    std.sync.Shared.release_with(move wake, { move ch => std.sync.Channel.release(move ch) })
+}
+
+priv fn signal_wake(d: Dispatcher) {
+    let _ = std.sync.Shared.with(d.wake, { ch =>
+        let _ = ch.try_send(1u8)
+    })
+}
+
+priv fn add_pending(d: Dispatcher, delta: i64) {
+    if delta > 0 {
+        let _ = std.sync.Shared.with(d.pending, { a => a.fetch_add(delta, std.sync.Ordering.SeqCst) })
+    } else if delta < 0 {
+        let _ = std.sync.Shared.with(d.pending, { a => a.fetch_sub(-delta, std.sync.Ordering.SeqCst) })
+    }
+}
+
+pub fn Dispatcher.queue_depth(d: Dispatcher) -> i64 {
+    std.sync.Shared.with(d.pending, { a => a.load(std.sync.Ordering.SeqCst) })
+}
+
+pub fn Dispatcher.stats(d: Dispatcher) -> DispatcherStats {
+    let depth = d.queue_depth()
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        DispatcherStats {
+            queue_depth: depth,
+            pending_drops: st.drops.len(),
+            total_drop_overflow: st.total_drop_overflow,
+            parked_count: st.parked_count,
+            parked_overflow: st.parked_overflow,
+        }
+    })
+}
+
+// ---------- Registry Management ----------
+
+priv fn build_channel_snapshot(id: u64, ch: minicrond.model.AlertChannel) -> ChannelSnapshot {
+    let cfg = ch.clone()
+    if cfg.batch_window <= 0 {
+        cfg.batch_window = 10
+    }
+    if cfg.notify_on.is_empty() {
+        cfg.notify_on = minicrond.model.default_notify_on()
+    }
+    let notify_mask = status_mask_of(cfg.notify_on.view_of())
+    let window_ns = cfg.batch_window.to_u64() * 1_000_000_000u64
+    ChannelSnapshot { id, config: move cfg, notify_mask, window_ns }
+}
+
+/// Atomically swaps the channel registry. Already-queued deliveries and open
+/// batches keep their original channel snapshot and are never mixed across reloads.
+pub fn Dispatcher.apply_channels(d: Dispatcher, channels: [minicrond.model.AlertChannel]) {
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        if st.closed {
+            return
+        }
+        let next_map: Map<str, ChannelSnapshot> = Map.new()
+        for ch in channels {
+            if ch.name.is_empty() || ch.channel_type != "telegram" {
+                continue
+            }
+            let id = st.next_channel_id
+            st.next_channel_id = st.next_channel_id + 1u64
+            let snap = build_channel_snapshot(id, ch)
+            let name = snap.config.name.clone()
+            next_map.insert(move name, move snap)
+        }
+        st.channels = move next_map
+    })
+    signal_wake(d)
+}
+
+/// Validates and atomically replaces the channel registry.
+pub fn Dispatcher.reload_channels(d: Dispatcher, channels: [minicrond.model.AlertChannel]) fails { AlertError } {
+    let validated = prepare_channels(channels)?
+    let was_closed = std.sync.Shared.with_mutex(d.state, { mut st =>
+        if st.closed {
+            return true
+        }
+        let next_map: Map<str, ChannelSnapshot> = Map.new()
+        for ch in validated {
+            let id = st.next_channel_id
+            st.next_channel_id = st.next_channel_id + 1u64
+            let snap = build_channel_snapshot(id, ch)
+            let name = snap.config.name.clone()
+            next_map.insert(move name, move snap)
+        }
+        st.channels = move next_map
+        false
+    })
+    if was_closed {
+        fail alert_err(AlertErrorKind.Closed, "alert dispatcher is closed")
+    }
+    signal_wake(d)
+}
+
+pub fn Dispatcher.close(d: Dispatcher) {
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        st.closed = true
+    })
+    signal_wake(d)
+}
+
+pub fn Dispatcher.cancel(d: Dispatcher) {
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        st.closed = true
+        st.cancelled = true
+    })
+    signal_wake(d)
+}
+
+// ---------- Test / Mock Configuration ----------
+
+pub fn Dispatcher.set_test_sender(d: Dispatcher, sender: Option<TestSender>) {
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        match sender {
+            .Some(cfg) => {
+                st.mock_enabled = true
+                st.mock_replies = cfg.replies.clone()
+                st.mock_default_error = cfg.default_error.clone()
+            },
+            .None => {
+                st.mock_enabled = false
+                st.mock_replies.clear()
+                st.mock_default_error = .None
+            },
+        }
+    })
+}
+
+pub fn Dispatcher.enable_mock_sender(d: Dispatcher) {
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        st.mock_enabled = true
+    })
+}
+
+pub fn Dispatcher.disable_mock_sender(d: Dispatcher) {
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        st.mock_enabled = false
+    })
+}
+
+pub fn Dispatcher.push_mock_reply(d: Dispatcher, reply: MockReply) {
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        st.mock_replies.push(reply.clone())
+    })
+}
+
+pub fn Dispatcher.set_mock_default_error(d: Dispatcher, err: Option<str>) {
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        st.mock_default_error = err.clone()
+    })
+}
+
+pub fn Dispatcher.mock_sent(d: Dispatcher) -> Vec<SentAlert> {
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        st.mock_sent.clone()
+    })
+}
+
+pub fn Dispatcher.clear_mock_sent(d: Dispatcher) {
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        st.mock_sent.clear()
+    })
+}
+
+pub fn Dispatcher.set_api_base(d: Dispatcher, api_base: str) {
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        st.api_base = api_base.clone()
+    })
+}
+
+pub fn Dispatcher.set_retry_backoff_ms(d: Dispatcher, base_ms: i64) {
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        st.retry_backoff_ms = if base_ms < 0 { 0 } else { base_ms }
+    })
+}
+
+pub fn Dispatcher.set_batch_window_override_ms(d: Dispatcher, ms: Option<i64>) {
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        st.batch_window_override_ms = ms
+    })
+}
+
+// ---------- Producer Path (Zero DB / Network I/O!) ----------
+
+priv fn observe_drop_locked(mut st: DispatcherState, run_id: str, record_name: str, reason: str) {
+    let rec = minicrond.store.AlertUpdate {
+        run_id: run_id.clone(),
+        channel: record_name.clone(),
+        status: "dropped",
+        attempts: 0,
+        last_error: reason.clone(),
+        at_us: 0,
+    }
+    if st.drops.len() < MAX_DROP_OBSERVATIONS {
+        st.drops.push(move rec)
+    } else {
+        st.drops[st.drop_start] = move rec
+        st.drop_start = (st.drop_start + 1u64) % MAX_DROP_OBSERVATIONS
+        st.drop_overflow = st.drop_overflow + 1u64
+        st.total_drop_overflow = st.total_drop_overflow + 1u64
+    }
+}
+
+/// Queues alerts for runs whose status a configured channel delivers (`notify_on`).
+/// Runs on the completion path: performs ZERO database or network I/O and never blocks.
+pub fn Dispatcher.notify(
+    d: Dispatcher,
+    run: minicrond.model.Run,
+    def: minicrond.model.Definition,
+) {
+    if def.alerts.is_empty() {
+        return
+    }
+    let enqueued: i64 = 0
+    let should_wake = false
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        if st.closed {
+            return
+        }
+        for name in def.alerts {
+            let snap_opt = st.channels.get_view(name)
+            let notify_mask = match snap_opt {
+                .Some(snap) => snap.notify_mask,
+                .None => DEFAULT_NOTIFY_ON_MASK,
+            }
+            if !status_mask_has(notify_mask, run.status) {
+                continue
+            }
+            let record_name = delivery_record_name(name, run)
+            match snap_opt {
+                .None => {
+                    observe_drop_locked(mut st, run.id, record_name, "alert channel is unavailable")
+                    should_wake = true
+                },
+                .Some(snap) => {
+                    if st.queue.len() >= MAX_QUEUE {
+                        observe_drop_locked(mut st, run.id, record_name, "alert queue is full")
+                        should_wake = true
+                    } else {
+                        st.queue.push(QueuedDelivery {
+                            channel: snap.to_owned(),
+                            run: run.clone(),
+                            name: name.clone(),
+                        })
+                        enqueued = enqueued + 1
+                        should_wake = true
+                    }
+                },
+            }
+        }
+    })
+    if enqueued > 0 {
+        add_pending(d, enqueued)
+    }
+    if should_wake {
+        signal_wake(d)
+    }
+}
+
+/// Queues a synthetic worker-exhaustion alert through the bounded pipeline.
+/// Uses delivery key `<channel>~worker_exhausted` and skips DB persistence when `last_run_id` is empty.
+pub fn Dispatcher.notify_exhausted(
+    d: Dispatcher,
+    def: minicrond.model.Definition,
+    outcome: minicrond.model.WorkerExhaustion,
+) {
+    let synthetic = minicrond.model.Run {
+        id: outcome.last_run_id.clone(),
+        job: def.name.clone(),
+        kind: minicrond.model.KIND_WORKER,
+        status: minicrond.model.STATUS_EXHAUSTED,
+        end_reason: outcome.reason.clone(),
+        ended_us: if outcome.at_us != 0 { .Some(outcome.at_us) } else { .None },
+    }
+    d.notify(synthetic, def)
+}
+
+// ---------- Immediate Test Delivery ----------
+
+priv fn deliver_alert_once(
+    d: Dispatcher,
+    channel: minicrond.model.AlertChannel,
+    alert: Alert,
+    attempt: i64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { AlertError } {
+    let text = format_alert(alert)
+    let (mock_enabled, mock_reply, api_base) = std.sync.Shared.with_mutex(d.state, { mut st =>
+        let reply: Option<MockReply> = if st.mock_enabled {
+            st.mock_sent.push(SentAlert {
+                channel_name: channel.name.clone(),
+                channel: channel.clone(),
+                alert: alert.clone(),
+                text: text.clone(),
+                attempt,
+            })
+            if !st.mock_replies.is_empty() {
+                st.mock_replies.reverse()
+                let first = st.mock_replies.pop() catch {
+                    NotFound { .. } => MockReply {},
+                }
+                st.mock_replies.reverse()
+                .Some(move first)
+            } else {
+                .Some(MockReply { fail_error: st.mock_default_error.clone(), delay_ms: 0 })
+            }
+        } else {
+            .None
+        }
+        (st.mock_enabled, move reply, st.api_base.clone())
+    })
+
+    if mock_enabled {
+        if mock_reply is .Some(r) {
+            if r.delay_ms > 0 {
+                std.sys.Clock.sleep(std.time.Duration { ns: r.delay_ms * 1_000_000 })
+            }
+            if r.fail_error is .Some(msg) {
+                fail alert_err(AlertErrorKind.DeliveryFailed, msg)
+            }
+        }
+        return
+    }
+
+    send_telegram(channel, alert, api_base)?
+}
+
+/// Sends a synthetic test message immediately without creating a run or waiting for a batch window.
+pub fn Dispatcher.test_channel(
+    d: Dispatcher,
+    name: str,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { AlertError } {
+    let (closed, chan_opt) = std.sync.Shared.with_mutex(d.state, { mut st =>
+        let snap: Option<minicrond.model.AlertChannel> = match st.channels.get_view(name) {
+            .Some(s) => .Some(s.config.clone()),
+            .None => .None,
+        }
+        (st.closed, move snap)
+    })
+    if closed {
+        fail alert_err(AlertErrorKind.Closed, "alert dispatcher is closed")
+    }
+    let .Some(channel) = move chan_opt else {
+        fail alert_err(AlertErrorKind.NotFound, "unknown alert channel \"$name\"")
+    }
+    let test_alert = Alert {
+        run: minicrond.model.Run {
+            id: "test",
+            job: "test",
+            status: "test",
+        },
+        runs: [],
+    }
+    deliver_alert_once(d, channel, test_alert, 1)?
+}
+
+// ---------- Persistence & ADR-16 Parking ----------
+
+priv fn now_wall_us() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000
+}
+
+priv fn status_updates(
+    items: [QueuedDelivery],
+    status: str,
+    attempts: i64,
+    reason: str,
+    at_us: i64,
+) -> Vec<minicrond.store.AlertUpdate> {
+    let out: Vec<minicrond.store.AlertUpdate> = Vec.with_capacity(items.len)
+    for item in items {
+        out.push(minicrond.store.AlertUpdate {
+            run_id: item.run.id.clone(),
+            channel: delivery_record_name(item.name, item.run),
+            status: status.clone(),
+            attempts,
+            last_error: reason.clone(),
+            at_us,
+        })
+    }
+    out
+}
+
+priv fn park_missing_updates(
+    d: Dispatcher,
+    missing: Vec<minicrond.store.AlertUpdate>,
+) {
+    if missing.is_empty() {
+        return
+    }
+    std.sync.Shared.with_mutex(d.state, { mut st =>
+        for u in missing {
+            if st.parked_count >= MAX_PARKED_ALERTS.to_i64() {
+                st.parked_overflow = st.parked_overflow + 1u64
+                continue
+            }
+            let run_id = u.run_id.clone()
+            let existing = st.parked_by_run.remove(run_id)
+            let list = match move existing {
+                .Some(v) => move v,
+                .None => [],
+            }
+            list.push(u.clone())
+            st.parked_by_run.insert(move run_id, move list)
+            st.parked_count = st.parked_count + 1
+        }
+    })
+}
+
+priv fn report_all(
+    d: Dispatcher,
+    updates: Vec<minicrond.store.AlertUpdate>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if updates.is_empty() {
+        return
+    }
+    let now_us = now_wall_us()
+    let persistable: Vec<minicrond.store.AlertUpdate> = Vec.with_capacity(updates.len())
+    for u in updates {
+        // Admission may fail before a run exists (e.g. worker exhaustion without last_run_id).
+        // Deliver the alert anyway, but never violate alert_deliveries' run foreign key.
+        if u.run_id.is_empty() {
+            continue
+        }
+        let stamped = u.clone()
+        if stamped.at_us == 0 {
+            stamped.at_us = now_us
+        }
+        persistable.push(move stamped)
+    }
+    if persistable.is_empty() {
+        return
+    }
+    let seq_before = std.sync.Shared.with_mutex(d.state, { mut st => st.run_stored_seq })
+    let missing = d.store.record_alerts_for_stored_runs(persistable.view_of()) catch {
+        _ => return,
+    }
+    if missing.is_empty() {
+        return
+    }
+    let seq_after = std.sync.Shared.with_mutex(d.state, { mut st => st.run_stored_seq })
+    if seq_after != seq_before {
+        // A run row may have landed while our write was in flight; retry once before parking.
+        let retry_missing = d.store.record_alerts_for_stored_runs(missing.view_of()) catch {
+            _ => return,
+        }
+        if !retry_missing.is_empty() {
+            park_missing_updates(d, retry_missing)
+        }
+        return
+    }
+    park_missing_updates(d, missing)
+}
+
+/// Flushes ADR-16 parked alert observations for `run_id` once its run row exists in `store`.
+pub fn Dispatcher.on_run_stored(
+    d: Dispatcher,
+    run_id: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if run_id.is_empty() {
+        return
+    }
+    let parked_opt: Option<Vec<minicrond.store.AlertUpdate>> = std.sync.Shared.with_mutex(d.state, { mut st =>
+        st.run_stored_seq = st.run_stored_seq + 1u64
+        let removed = st.parked_by_run.remove(run_id)
+        if removed is .Some(v) {
+            st.parked_count = st.parked_count - v.len().to_i64()
+            if st.parked_count < 0 {
+                st.parked_count = 0
+            }
+            Option.Some(move v)
+        } else {
+            Option.None
+        }
+    })
+    let .Some(updates) = move parked_opt else {
+        return
+    }
+    if updates.is_empty() {
+        return
+    }
+    let _ = try d.store.record_alerts_for_stored_runs(updates.view_of())
+}
+
+priv fn flush_drops(d: Dispatcher) needs { std.sys.Fs, std.sys.Clock } {
+    let records = std.sync.Shared.with_mutex(d.state, { mut st =>
+        if st.drops.is_empty() {
+            return []
+        }
+        let ordered: Vec<minicrond.store.AlertUpdate> = Vec.with_capacity(st.drops.len())
+        if st.drop_start > 0u64 {
+            for i in st.drop_start..st.drops.len() {
+                ordered.push(st.drops[i].clone())
+            }
+            for i in 0u64..st.drop_start {
+                ordered.push(st.drops[i].clone())
+            }
+        } else {
+            for i in 0u64..st.drops.len() {
+                ordered.push(st.drops[i].clone())
+            }
+        }
+        st.drops.clear()
+        st.drop_start = 0u64
+        st.drop_overflow = 0u64
+        ordered
+    })
+    if !records.is_empty() {
+        report_all(d, records)
+    }
+}
+
+// ---------- Batching & Delivery Loop ----------
+
+priv fn is_cancelled(d: Dispatcher) -> bool {
+    std.sync.Shared.with_mutex(d.state, { mut st => st.cancelled })
+}
+
+priv fn is_closed_or_stopped(
+    d: Dispatcher,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool {
+    let stopped = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.SeqCst) })
+    if stopped {
+        return true
+    }
+    std.sync.Shared.with_mutex(d.state, { mut st => st.closed })
+}
+
+priv fn sleep_backoff_cancellable(d: Dispatcher, total_ms: i64) needs { std.sys.Clock } {
+    let rem = total_ms
+    while rem > 0 {
+        if is_cancelled(d) {
+            return
+        }
+        let slice = std.num.min(rem, BACKOFF_SLICE_MS)
+        std.sys.Clock.sleep(std.time.Duration { ns: slice * 1_000_000 })
+        rem = rem - slice
+    }
+}
+
+priv fn split_queued_deliveries(items: Vec<QueuedDelivery>) -> Vec<Vec<QueuedDelivery>> {
+    let out: Vec<Vec<QueuedDelivery>> = []
+    let group: Vec<QueuedDelivery> = []
+    let cur_len = BATCH_HEADER.len()
+    for item in items {
+        let block_len = format_run_block(item.run).len()
+        let added = if group.is_empty() { block_len } else { 2u64 + block_len }
+        if !group.is_empty() && cur_len + added > MAX_BATCH_BYTES {
+            out.push(std.mem.take(mut group))
+            cur_len = BATCH_HEADER.len()
+            added = block_len
+        }
+        group.push(item.clone())
+        cur_len = cur_len + added
+    }
+    if !group.is_empty() {
+        out.push(move group)
+    }
+    out
+}
+
+priv fn deliver_group(
+    d: Dispatcher,
+    group: Vec<QueuedDelivery>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let count = group.len().to_i64()
+    if count == 0 {
+        return
+    }
+    if is_cancelled(d) {
+        add_pending(d, -count)
+        return
+    }
+
+    let runs: Vec<minicrond.model.Run> = Vec.with_capacity(group.len())
+    for item in group {
+        runs.push(item.run.clone())
+    }
+    let alert = Alert { run: group[0].run.clone(), runs }
+    let channel = group[0].channel.config.clone()
+    let base_backoff_ms = std.sync.Shared.with_mutex(d.state, { mut st => st.retry_backoff_ms })
+
+    let attempts: i64 = 0
+    let last_err = ""
+    let succeeded = false
+
+    for attempt_idx in 0i64..MAX_DELIVERY_ATTEMPTS {
+        if is_cancelled(d) {
+            last_err = "alert delivery cancelled"
+            break
+        }
+        attempts = attempt_idx + 1
+        let send_ts = now_wall_us()
+        report_all(d, status_updates(group.view_of(), "sending", attempts, "", send_ts))
+        if is_cancelled(d) {
+            last_err = "alert delivery cancelled"
+            break
+        }
+        let send_res = try deliver_alert_once(d, channel, alert, attempts)
+        match send_res {
+            .Ok(_) => {
+                succeeded = true
+                last_err = ""
+                break
+            },
+            .Err(e) => {
+                last_err = e.message.clone()
+                if attempt_idx + 1 < MAX_DELIVERY_ATTEMPTS && !is_cancelled(d) {
+                    let mult: i64 = 1i64 << attempt_idx
+                    let wait_ms = base_backoff_ms * mult
+                    if wait_ms > 0 {
+                        sleep_backoff_cancellable(d, wait_ms)
+                    }
+                }
+            },
+        }
+    }
+
+    let final_ts = now_wall_us()
+    if succeeded {
+        report_all(d, status_updates(group.view_of(), "sent", attempts, "", final_ts))
+    } else {
+        report_all(d, status_updates(group.view_of(), "failed", attempts, last_err, final_ts))
+    }
+    add_pending(d, -count)
+}
+
+priv fn flush_pending_batch(
+    d: Dispatcher,
+    move batch: PendingBatch,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    if batch.items.is_empty() {
+        return
+    }
+    let groups = split_queued_deliveries(batch.items)
+    for g in groups {
+        deliver_group(d, g.clone())
+    }
+}
+
+priv fn add_item_to_batches(
+    d: Dispatcher,
+    mut batches: Map<str, PendingBatch>,
+    move item: QueuedDelivery,
+    now_ns: u64,
+    window_override_ns: Option<u64>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let key = item.name.clone()
+    let should_flush_existing = match batches.get_view(key) {
+        .Some(p) => !p.items.is_empty() && (now_ns >= p.until_ns || p.items[0].channel.id != item.channel.id),
+        .None => false,
+    }
+    if should_flush_existing {
+        if batches.remove(key) is .Some(old_batch) {
+            flush_pending_batch(d, move old_batch)
+        }
+    }
+
+    let batch = match batches.remove(key) {
+        .Some(existing) => move existing,
+        .None => {
+            let win_ns = match window_override_ns {
+                .Some(ms_ns) => ms_ns,
+                .None => item.channel.window_ns,
+            }
+            PendingBatch {
+                items: [],
+                until_ns: now_ns + win_ns,
+            }
+        },
+    }
+    batch.items.push(move item)
+    if batch.items.len() >= MAX_BATCH_ITEMS {
+        flush_pending_batch(d, move batch)
+    } else {
+        batches.insert(move key, move batch)
+    }
+}
+
+priv fn flush_expired_batches(
+    d: Dispatcher,
+    mut batches: Map<str, PendingBatch>,
+    now_ns: u64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let expired_keys: Vec<str> = []
+    for k in batches.keys_view() {
+        if batches.get_view(k) is .Some(p) {
+            if now_ns >= p.until_ns {
+                expired_keys.push(k.clone())
+            }
+        }
+    }
+    for k in expired_keys {
+        if batches.remove(k) is .Some(batch) {
+            flush_pending_batch(d, move batch)
+        }
+    }
+}
+
+priv fn flush_all_batches(
+    d: Dispatcher,
+    mut batches: Map<str, PendingBatch>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let keys: Vec<str> = []
+    for k in batches.keys_view() {
+        keys.push(k.clone())
+    }
+    for k in keys {
+        if batches.remove(k) is .Some(batch) {
+            flush_pending_batch(d, move batch)
+        }
+    }
+}
+
+priv fn drop_all_pending_on_cancel(
+    d: Dispatcher,
+    mut batches: Map<str, PendingBatch>,
+) {
+    let dropped_count: i64 = 0
+    let keys: Vec<str> = []
+    for k in batches.keys_view() {
+        keys.push(k.clone())
+    }
+    for k in keys {
+        if batches.remove(k) is .Some(batch) {
+            dropped_count = dropped_count + batch.items.len().to_i64()
+        }
+    }
+    let q_count = std.sync.Shared.with_mutex(d.state, { mut st =>
+        let n = st.queue.len().to_i64()
+        st.queue.clear()
+        n
+    })
+    dropped_count = dropped_count + q_count
+    if dropped_count > 0 {
+        add_pending(d, -dropped_count)
+    }
+}
+
+priv fn earliest_deadline_ns(batches: Map<str, PendingBatch>) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for k in batches.keys_view() {
+        if batches.get_view(k) is .Some(p) {
+            match earliest {
+                .None => earliest = .Some(p.until_ns),
+                .Some(cur) if p.until_ns < cur => earliest = .Some(p.until_ns),
+                _ => {},
+            }
+        }
+    }
+    earliest
+}
+
+priv fn drain_queue_and_batch(
+    d: Dispatcher,
+    mut batches: Map<str, PendingBatch>,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let (items, win_override_ns) = std.sync.Shared.with_mutex(d.state, { mut st =>
+        let drained = std.mem.take(mut st.queue)
+        let ov: Option<u64> = match st.batch_window_override_ms {
+            .Some(ms) if ms >= 0 => .Some(ms.to_u64() * 1_000_000u64),
+            _ => .None,
+        }
+        (move drained, ov)
+    })
+    if items.is_empty() {
+        return false
+    }
+    let queued_ts = now_wall_us()
+    report_all(d, status_updates(items.view_of(), "queued", 0, "", queued_ts))
+    let now_ns = std.sys.Clock.now()
+    for item in items {
+        add_item_to_batches(d, mut batches, item.clone(), now_ns, win_override_ns)
+    }
+    true
+}
+
+/// Runs the background alert batching, persistence, drop-recording, and delivery loop
+/// until `stop` becomes `true` or `Dispatcher.close` / `Dispatcher.cancel` is called.
+pub fn Dispatcher.run_loop(
+    d: Dispatcher,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let batches: Map<str, PendingBatch> = Map.new()
+    loop {
+        if is_cancelled(d) {
+            drop_all_pending_on_cancel(d, mut batches)
+            return
+        }
+
+        flush_drops(d)
+        let did_work = drain_queue_and_batch(d, mut batches)
+        let now_ns = std.sys.Clock.now()
+        flush_expired_batches(d, mut batches, now_ns)
+
+        if is_closed_or_stopped(d, stop) {
+            if is_cancelled(d) {
+                drop_all_pending_on_cancel(d, mut batches)
+                return
+            }
+            // Final drain of anything queued right before stop/close, then flush all open batches & drops.
+            let _ = drain_queue_and_batch(d, mut batches)
+            flush_all_batches(d, mut batches)
+            flush_drops(d)
+            return
+        }
+
+        if did_work {
+            continue
+        }
+
+        let wait_ns = match earliest_deadline_ns(batches) {
+            .Some(dl) => {
+                let cur = std.sys.Clock.now()
+                if cur >= dl {
+                    0u64
+                } else {
+                    std.num.min(dl - cur, IDLE_WAKE_SLICE_NS)
+                }
+            },
+            .None => IDLE_WAKE_SLICE_NS,
+        }
+        if wait_ns > 0u64 {
+            let _ = std.sync.Shared.with(d.wake, { ch =>
+                let _ = ch.recv_timeout(wait_ns)
+            })
+        }
+    }
+}

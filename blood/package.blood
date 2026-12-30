@@ -1,0 +1,25 @@
+Package {
+    name: "minicrond"
+    version: "0.1.0"
+    entry: "minicrond.main"
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http.tls", "tls"], caps: [.Fs] }
+        Grant { via: ["http.tls", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: ["mc_*"]
+        linux: Link {
+            c_sources: ["c/posix_helper.c", "c/assets_data.c"]
+            c_flags: ["-O2", "-Wall", "-D_GNU_SOURCE"]
+            ld_flags: ["-pthread"]
+        }
+    }
+}

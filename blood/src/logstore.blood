@@ -1,0 +1,3862 @@
+namespace minicrond.logstore
+
+pub const VERSION: u8 = 1u8
+pub const HEADER_LEN: u64 = 24u64
+pub const MAX_FRAME_PAYLOAD: u64 = 16_777_216u64
+
+pub const STREAM_STDOUT: u8 = 1u8
+pub const STREAM_STDERR: u8 = 2u8
+pub const STREAM_SYSTEM: u8 = 3u8
+
+pub const FLAG_PARTIAL: u8 = 1u8
+pub const FLAG_INVALID_UTF8: u8 = 2u8
+pub const FLAG_TRUNCATED: u8 = 4u8
+
+pub const DEFAULT_LOG_MAX_MIB: i64 = 100
+pub const DEFAULT_PLAIN_LIMIT: i64 = 16_384
+pub const DEFAULT_CHUNK_LIMIT: i64 = 1_048_576
+pub const DEFAULT_FILE_CHUNK_MIN: i64 = 65_536
+pub const DEFAULT_MAX_SEALED_IMAGES: i64 = 8_388_608
+pub const DEFAULT_ARCHIVE_BATCH_BYTES: i64 = 8_388_608
+pub const DEFAULT_ARCHIVE_BATCH_CHUNKS: u64 = 64u64
+pub const DEFAULT_ARCHIVE_RUN_BATCH: u64 = 32u64
+pub const DEFAULT_SYNC_INTERVAL_US: i64 = 2_000_000
+pub const DEFAULT_SYNC_MAX_DIRTY: i64 = 1_048_576
+pub const DEFAULT_ACTIVE_TAIL_BYTES: i64 = 8_388_608
+pub const MAX_DEFERRED_SEALS: u64 = 4096u64
+pub const MAX_ARCHIVE_QUEUE: u64 = 4096u64
+pub const ORPHAN_QUARANTINE_AFTER: i64 = 3
+pub const QUARANTINE_DIR: str = ".quarantine"
+pub const LOGS_DIR_NAME: str = "logs"
+
+priv const CAPTURE_RETRY_MIN_US: i64 = 1_000_000
+priv const CAPTURE_RETRY_MAX_US: i64 = 30_000_000
+priv const BUDGET_HIGH_PERCENT: i64 = 90
+priv const BUDGET_LOW_PERCENT: i64 = 80
+priv const FREE_LOW_DIVISOR: i64 = 4
+priv const FREE_MAX_SHARE: i64 = 4
+priv const ZSTD_BLOCK_MAX: u64 = 131_072u64
+
+@derive(Show)
+pub struct LogStoreError {
+    pub message: str
+    pub is_db_error: bool = false
+}
+
+@derive(Eq)
+pub struct Frame {
+    pub sequence: u64 = 0u64
+    pub timestamp_us: i64 = 0
+    pub stream: u8 = STREAM_STDOUT
+    pub flags: u8 = 0u8
+    pub payload: Vec<u8> = []
+}
+
+pub struct SalvageResult {
+    pub frames: Vec<Frame> = []
+    pub torn_tail: bool = false
+    pub corrupt: bool = false
+    pub error: str = ""
+}
+
+@derive(Copy, Eq)
+pub struct WriterOptions {
+    pub max_bytes: i64 = 104_857_600
+    pub max_line_bytes: i64 = 0
+    pub drop_new: bool = false
+}
+
+@derive(Eq)
+pub struct CaptureStatus {
+    pub degraded: bool = false
+    pub dropped_frames: i64 = 0
+    pub dropped_bytes: i64 = 0
+    pub sync_failures: i64 = 0
+    pub error: str = ""
+}
+
+@derive(Copy, Eq)
+pub struct ArchiveStats {
+    pub queued: i64 = 0
+    pub overflow: bool = false
+    pub overflow_total: i64 = 0
+    pub sealed_runs: i64 = 0
+    pub sealed_bytes: i64 = 0
+    pub archived_from_image: i64 = 0
+    pub truncated: bool = false
+}
+
+@derive(Eq)
+pub struct DiskPolicy {
+    pub dir: str = ""
+    pub budget_bytes: i64 = 0
+    pub min_free_bytes: i64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct DiskUsage {
+    pub archive_bytes: i64 = 0
+    pub archive_wal_bytes: i64 = 0
+    pub sealed_bytes: i64 = 0
+    pub hot_bytes: i64 = 0
+    pub sealed_runs: i64 = 0
+    pub hot_runs: i64 = 0
+    pub quarantine_bytes: i64 = 0
+    pub quarantine_entries: i64 = 0
+    pub quarantine_oldest_us: i64 = 0
+    pub measured_at_us: i64 = 0
+}
+
+pub fn DiskUsage.log_bytes(u: DiskUsage) -> i64 {
+    u.archive_bytes + u.sealed_bytes + u.hot_bytes
+}
+
+@derive(Eq)
+pub struct DiskStatus {
+    pub enabled: bool = false
+    pub checked_at_us: i64 = 0
+    pub free_bytes: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    pub statfs_error: str = ""
+    pub min_free_bytes: i64 = 0
+    pub budget_bytes: i64 = 0
+    pub usage: DiskUsage = DiskUsage {}
+    pub pressure: bool = false
+    pub insufficient: bool = false
+    pub passes: i64 = 0
+    pub pressure_passes: i64 = 0
+    pub insufficient_passes: i64 = 0
+    pub pruned_runs: i64 = 0
+    pub pruned_chunks: i64 = 0
+    pub pruned_bytes: i64 = 0
+    pub sealed_runs_deleted: i64 = 0
+    pub sealed_bytes_deleted: i64 = 0
+    pub last_pruned_at_us: i64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct QuarantineResult {
+    pub entries: i64 = 0
+    pub by_age: i64 = 0
+    pub by_bytes: i64 = 0
+    pub bytes: i64 = 0
+}
+
+@derive(Eq)
+pub struct StorageStats {
+    pub disk: DiskStatus = DiskStatus {}
+    pub active_writers: i64 = 0
+    pub degraded_writers: i64 = 0
+    pub capture_failures: i64 = 0
+    pub dropped_frames: i64 = 0
+    pub dropped_bytes: i64 = 0
+    pub sync_failures: i64 = 0
+    pub fsync_count: i64 = 0
+    pub archived_from_image: i64 = 0
+    pub quarantine_purged_entries: i64 = 0
+    pub quarantine_purged_bytes: i64 = 0
+}
+
+priv struct ChunkMeta {
+    number: i64 = 0
+    first: u64 = 0u64
+    last: u64 = 0u64
+    bytes: i64 = 0
+    raw: i64 = 0
+    archived: bool = false
+    plain: bool = false
+}
+
+priv struct RunIndex {
+    job: str = ""
+    kind: str = ""
+    version: i64 = 1
+    chunks: Vec<ChunkMeta> = []
+    is_final: bool = false
+    truncated: bool = false
+    open: i64 = 0
+    dropped_frames: i64 = 0
+    dropped_bytes: i64 = 0
+    sync_failures: i64 = 0
+}
+
+priv struct ChunkFile {
+    number: i64
+    path: str
+}
+
+priv struct RunFiles {
+    id: str
+    chunks: Vec<ChunkFile> = []
+    has_index: bool = false
+    has_tmp: bool = false
+    bytes: i64 = 0
+    chunk_bytes: i64 = 0
+    mod_us: i64 = 0
+}
+
+priv struct SealedChunkSync {
+    buf: str = ""
+    path: str = ""
+    index_path: str = ""
+    dir: str = ""
+}
+
+priv struct SealedRunImage {
+    job: str = ""
+    kind: str = ""
+    meta: ChunkMeta = ChunkMeta {}
+    image: Vec<u8> = []
+}
+
+priv struct MovedChunk {
+    number: i64
+    src: str
+    queued: bool = false
+    foreign: bool = false
+}
+
+priv struct QuarantineEntry {
+    name: str
+    path: str
+    size: i64
+    mod_us: i64
+}
+
+priv struct WriterState {
+    run_id: str
+    job: str
+    kind: str
+    base: str
+    fd: i32 = -1
+    enc: Option<std.compress.zstd.Encoder> = .None
+    chunk: i64 = 0
+    chunk_raw: i64 = 0
+    chunk_bytes_written: i64 = 0
+    chunk_first: u64 = 1u64
+    seq: u64 = 0u64
+    last_stored: u64 = 0u64
+    pend_frames: i64 = 0
+    pend_raw: i64 = 0
+    plain: bool = true
+    plain_img: std.bytes.Bytes = std.bytes.Bytes.new()
+    plain_out: u64 = 0u64
+    plain_blk: i64 = -1
+    promoted: bool = false
+    total: i64 = 0
+    buffered: i64 = 0
+    max_bytes: i64 = 104_857_600
+    max_line: i64 = 0
+    drop_new: bool = false
+    frame_sync: bool = false
+    unsynced: i64 = 0
+    syncs: i64 = 0
+    truncated: bool = false
+    idx: RunIndex = RunIndex {}
+    closed: bool = false
+    chunk_err: str = ""
+    chunk_index_only: bool = false
+    degraded: bool = false
+    degraded_err: str = ""
+    retry_at_us: i64 = 0
+    retry_delay_us: i64 = CAPTURE_RETRY_MIN_US
+    episode_frames: i64 = 0
+    episode_bytes: i64 = 0
+    dropped_frames: i64 = 0
+    dropped_bytes: i64 = 0
+    sync_failures: i64 = 0
+}
+
+priv linear struct LogStoreInner {
+    root: str
+    db: Option<minicrond.logdb.LogDb>
+    writers: Map<str, WriterState>
+    dirty: Map<str, bool>
+    sealed_syncs: Vec<SealedChunkSync>
+    unsynced_seals: Map<str, bool>
+    started_us: i64
+    frame_sync: bool
+    sync_interval_us: i64
+    sync_max_dirty: i64
+    plain_limit: i64
+    chunk_limit: i64
+    file_chunk_min: i64
+    active_tail_bytes: i64
+    archive_queue: Vec<str>
+    archive_queued: Map<str, bool>
+    archive_overflow: bool
+    archive_overflow_total: i64
+    sealed_images: Map<str, SealedRunImage>
+    sealed_image_bytes: i64
+    orphan_failures: Map<str, i64>
+    archive_enc: std.compress.zstd.Encoder
+    disk_policy: Option<DiskPolicy>
+    disk_status: DiskStatus
+    statvfs_override: Option<(u64, u64)>
+    capture_failures: i64
+    dropped_frames: i64
+    dropped_bytes: i64
+    sync_failures: i64
+    fsync_count: i64
+    archived_from_image: i64
+    quarantine_purged_entries: i64
+    quarantine_purged_bytes: i64
+    now_override_us: Option<i64>
+}
+
+pub linear struct LogStore {
+    priv inner: std.sync.Shared<std.sync.Mutex<LogStoreInner>>
+    pub root: str
+}
+
+pub linear struct LogWriter {
+    priv store: LogStore
+    pub run_id: str
+}
+
+// ---------------------------------------------------------------------------
+// Frame codec (24-byte BE header + payload)
+// ---------------------------------------------------------------------------
+
+priv fn vec_from_slice(sl: [u8]) -> Vec<u8> {
+    if sl.len == 0u64 {
+        return []
+    }
+    let b = std.bytes.Bytes.with_capacity(sl.len)
+    b.push_bytes(sl)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn append_frame(mut out: std.bytes.Bytes, f: Frame) {
+    out.push_byte(VERSION)
+    out.push_byte(f.stream)
+    out.push_byte(f.flags)
+    out.push_byte(0u8)
+    out.push_u64_be(f.sequence)
+    out.push_u64_be(f.timestamp_us.to_u64())
+    out.push_u32_be(f.payload.len().to_u32())
+    out.push_bytes(f.payload.view_of())
+}
+
+pub fn encode_frame(f: Frame) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEADER_LEN + f.payload.len())
+    append_frame(mut out, f)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_frames_from_bytes(data: [u8]) -> Vec<Frame> fails { LogStoreError } {
+    let frames: Vec<Frame> = []
+    let pos: u64 = 0u64
+    while pos < data.len {
+        if data.len - pos < HEADER_LEN {
+            fail LogStoreError { message: "truncated log frame header" }
+        }
+        let ver = data[pos]
+        if ver != VERSION {
+            fail LogStoreError { message: "unsupported log frame version $ver" }
+        }
+        let stream = data[pos + 1u64]
+        let flags = data[pos + 2u64]
+        let seq = std.bytes.load_u64_be(data, pos + 4u64)
+        let ts = std.bytes.load_u64_be(data, pos + 12u64).to_i64()
+        let plen = std.bytes.load_u32_be(data, pos + 20u64).to_u64()
+        if plen > MAX_FRAME_PAYLOAD {
+            fail LogStoreError { message: "log frame payload $plen exceeds maximum $MAX_FRAME_PAYLOAD" }
+        }
+        let body_start = pos + HEADER_LEN
+        if data.len - body_start < plen {
+            fail LogStoreError { message: "truncated log frame payload" }
+        }
+        let payload = vec_from_slice(data[body_start..(body_start + plen)])
+        frames.push(Frame {
+            sequence: seq,
+            timestamp_us: ts,
+            stream,
+            flags,
+            payload,
+        })
+        pos = body_start + plen
+    }
+    frames
+}
+
+pub fn salvage_frames_from_bytes(data: [u8]) -> SalvageResult {
+    let res = SalvageResult {}
+    let pos: u64 = 0u64
+    while pos < data.len {
+        if data.len - pos < HEADER_LEN {
+            res.torn_tail = true
+            res.error = "unexpected EOF in frame header"
+            return res
+        }
+        let ver = data[pos]
+        if ver != VERSION {
+            res.corrupt = true
+            res.error = "unsupported log frame version $ver"
+            return res
+        }
+        let stream = data[pos + 1u64]
+        let flags = data[pos + 2u64]
+        let seq = std.bytes.load_u64_be(data, pos + 4u64)
+        let ts = std.bytes.load_u64_be(data, pos + 12u64).to_i64()
+        let plen = std.bytes.load_u32_be(data, pos + 20u64).to_u64()
+        if plen > MAX_FRAME_PAYLOAD {
+            res.corrupt = true
+            res.error = "log frame payload $plen exceeds maximum"
+            return res
+        }
+        let body_start = pos + HEADER_LEN
+        if data.len - body_start < plen {
+            res.torn_tail = true
+            res.error = "unexpected EOF in frame payload"
+            return res
+        }
+        let payload = vec_from_slice(data[body_start..(body_start + plen)])
+        res.frames.push(Frame {
+            sequence: seq,
+            timestamp_us: ts,
+            stream,
+            flags,
+            payload,
+        })
+        pos = body_start + plen
+    }
+    res
+}
+
+pub fn encode_frame_json(f: Frame) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64 + f.payload.len() * 2u64)
+    out.push_str("{\"sequence\":")
+    out.push_u64(f.sequence)
+    out.push_str(",\"timestamp\":")
+    minicrond.model.push_json_str_go(mut out, minicrond.model.format_rfc3339_us(f.timestamp_us))
+    out.push_str(",\"stream\":")
+    out.push_u64(f.stream.to_u64())
+    out.push_str(",\"flags\":")
+    out.push_u64(f.flags.to_u64())
+    out.push_str(",\"payload\":")
+    let b64 = std.enc.base64_str(f.payload.view_of(), std.enc.Base64.Standard)
+    minicrond.model.push_json_str_go(mut out, b64)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn format_raw_line(f: Frame) -> Vec<u8> {
+    let prefix_len: u64 = if f.stream == STREAM_STDERR {
+        6u64
+    } else if f.stream == STREAM_SYSTEM {
+        12u64
+    } else {
+        0u64
+    }
+    let out = std.bytes.Bytes.with_capacity(prefix_len + f.payload.len() + 1u64)
+    if f.stream == STREAM_STDERR {
+        out.push_str("[err] ")
+    } else if f.stream == STREAM_SYSTEM {
+        out.push_str("[minicrond] ")
+    }
+    out.push_bytes(f.payload.view_of())
+    out.push_byte('\n')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Plain zstd raw-block codec (ADR-21)
+// ---------------------------------------------------------------------------
+
+priv fn push_plain_frame_header(mut b: std.bytes.Bytes) {
+    // Magic 0xFD2FB528 LE, FHD=0x00, Window_Descriptor = 7 << 3 (0x38 = 128 KiB)
+    b.push_byte(0x28u8)
+    b.push_byte(0xb5u8)
+    b.push_byte(0x2fu8)
+    b.push_byte(0xfdu8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x38u8)
+}
+
+priv fn is_plain_header(data: [u8]) -> bool {
+    data.len >= 6u64
+        && data[0] == 0x28u8
+        && data[1] == 0xb5u8
+        && data[2] == 0x2fu8
+        && data[3] == 0xfdu8
+        && data[4] == 0x00u8
+        && data[5] == 0x38u8
+}
+
+priv fn put_raw_block_header(mut b: std.bytes.Bytes, at: u64, size: u64, last: bool) {
+    let v: u32 = (size.to_u32() << 3u32) | (if last { 1u32 } else { 0u32 })
+    b.put_u24_le(at, v)
+}
+
+pub fn plain_records(chunk: [u8]) -> Vec<u8> fails { LogStoreError } {
+    if !is_plain_header(chunk) {
+        fail LogStoreError { message: "not a plain log chunk" }
+    }
+    let pos: u64 = 6u64
+    let out = std.bytes.Bytes.with_capacity(chunk.len)
+    while chunk.len - pos >= 3u64 {
+        let v = std.bytes.load_u24_le(chunk, pos)
+        let block_type = (v >> 1u32) & 3u32
+        let size = (v >> 3u32).to_u64()
+        let is_last = (v & 1u32) == 1u32
+        if block_type != 0u32 || chunk.len - (pos + 3u64) < size {
+            fail LogStoreError { message: "malformed plain log chunk" }
+        }
+        if size > 0u64 {
+            out.push_bytes(chunk[(pos + 3u64)..(pos + 3u64 + size)])
+        }
+        pos = pos + 3u64 + size
+        if is_last {
+            if pos != chunk.len {
+                fail LogStoreError { message: "data after end of plain log chunk" }
+            }
+            return std.bytes.Bytes.into_vec(move out)
+        }
+    }
+    fail LogStoreError { message: "plain log chunk without last block" }
+}
+
+priv fn zstd_encode_opts() -> std.compress.zstd.EncodeOptions {
+    std.compress.zstd.EncodeOptions {
+        window_log: 17u64,
+        checksum: false,
+        content_size: .None,
+    }
+}
+
+priv fn zstd_decode_opts() -> std.compress.zstd.DecodeOptions {
+    std.compress.zstd.DecodeOptions {
+        max_out: 67_108_864u64,
+        max_window: 16_777_216u64,
+        reject_large_window: false,
+    }
+}
+
+priv fn encode_frames_zstd(frames: [Frame], mut enc: std.compress.zstd.Encoder) -> Vec<u8> fails { LogStoreError } {
+    let raw = std.bytes.Bytes.new()
+    for i in 0u64..frames.len {
+        append_frame(mut raw, frames[i])
+    }
+    let out: Vec<u8> = []
+    enc.reset()
+    enc.push(raw.view_of(), mut out)
+    enc.finish_reuse(mut out) catch {
+        _ => fail LogStoreError { message: "zstd encode failed" }
+    }
+    out
+}
+
+pub fn salvage_zstd_frames(blob: [u8]) -> SalvageResult {
+    if blob.len == 0u64 {
+        return SalvageResult {}
+    }
+    let dec = std.compress.zstd.Decoder.with_options(zstd_decode_opts())
+    let raw: Vec<u8> = []
+    let zstd_err: Option<std.compress.zstd.Error> = .None
+    let push_res = try { dec.push(blob, mut raw)? }
+    if push_res is .Err(e) {
+        zstd_err = .Some(e)
+    } else {
+        let fin_res = try { dec.finish_reuse(mut raw)? }
+        if fin_res is .Err(e) {
+            zstd_err = .Some(e)
+        }
+    }
+    let res = salvage_frames_from_bytes(raw.view_of())
+    if zstd_err is .Some(ze) {
+        match ze {
+            std.compress.zstd.Error.Truncated => {
+                if !res.corrupt {
+                    res.torn_tail = true
+                    if res.error.is_empty() {
+                        res.error = "truncated zstd stream"
+                    }
+                }
+            },
+            _ => {
+                res.corrupt = true
+                if res.error.is_empty() {
+                    res.error = "corrupt zstd stream"
+                }
+            },
+        }
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Flat buffer layout helpers (ADR-24)
+// ---------------------------------------------------------------------------
+
+priv fn base_path(root: str, run_id: str) -> str {
+    std.path.join(root, run_id)
+}
+
+priv fn index_path(base: str) -> str {
+    "$base.json"
+}
+
+priv fn index_tmp_path(base: str) -> str {
+    "$base.json.tmp"
+}
+
+priv fn chunk_file_path(base: str, number: i64) -> str {
+    let num = minicrond.logdb.format_chunk_number(number)
+    "$base.$num.zst"
+}
+
+priv fn valid_run_id(run_id: str) -> bool {
+    minicrond.model.is_valid_run_id(run_id)
+}
+
+// Returns (run_id, kind_byte: 'i' | 't' | 'c', chunk_num, ok)
+priv fn parse_buffer_entry(name: str) -> (str, u8, i64, bool) {
+    let dot = name.find(".") catch {
+        NotFound { .. } => return ("", 0u8, 0, false),
+    }
+    if dot == 0u64 {
+        return ("", 0u8, 0, false)
+    }
+    let run_id = name[0u64..dot].clone()
+    if !valid_run_id(run_id) {
+        return ("", 0u8, 0, false)
+    }
+    let rest: view str = name[(dot + 1u64)..name.len()]
+    if rest == "json" {
+        return (run_id, 'i', 0, true)
+    }
+    if rest == "json.tmp" {
+        return (run_id, 't', 0, true)
+    }
+    if rest.ends_with(".zst") && rest.len() > 4u64 {
+        let digits: view str = rest[0u64..(rest.len() - 4u64)]
+        let num = std.num.parse_i64(digits.to_owned()) catch {
+            _ => return ("", 0u8, 0, false),
+        }
+        if num > 0 {
+            return (run_id, 'c', num, true)
+        }
+    }
+    ("", 0u8, 0, false)
+}
+
+priv fn sort_chunk_files(mut files: Vec<ChunkFile>) {
+    files.sort_by({ a, b =>
+        if a.number < b.number {
+            Ordering.Less
+        } else if a.number > b.number {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+}
+
+priv fn list_buffers(root: str, with_info: bool) -> Vec<RunFiles> needs { std.sys.Fs } fails { LogStoreError } {
+    let entries = std.sys.Fs.list(root) catch {
+        e => {
+            let msg = e.kind.message()
+            fail LogStoreError { message: "list log root: $msg" }
+        },
+    }
+    let by_id: Map<str, u64> = Map.new()
+    let runs: Vec<RunFiles> = []
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        match e.kind {
+            std.sys.FileKind.File => {},
+            _ => continue,
+        }
+        let (id, kind, number, ok) = parse_buffer_entry(e.name)
+        if !ok {
+            continue
+        }
+        let fp = std.path.join(root, e.name)
+        let sz: i64 = 0
+        let mod_us: i64 = 0
+        if with_info {
+            let st_res = try { std.sys.Fs.stat(fp)? }
+            match st_res {
+                .Ok(st) => {
+                    sz = st.len.to_i64()
+                    mod_us = st.modified.ns / 1000
+                },
+                .Err(_) => continue,
+            }
+        }
+        let idx_pos: u64 = match by_id.get_view(id) {
+            .Some(p) => p,
+            .None => {
+                let p = runs.len()
+                by_id.insert(id.clone(), p)
+                runs.push(RunFiles { id: id.clone() })
+                p
+            },
+        }
+        if kind == 'i' {
+            runs[idx_pos].has_index = true
+        } else if kind == 't' {
+            runs[idx_pos].has_tmp = true
+        } else if kind == 'c' {
+            runs[idx_pos].chunks.push(ChunkFile { number, path: fp })
+            runs[idx_pos].chunk_bytes = runs[idx_pos].chunk_bytes + sz
+        }
+        runs[idx_pos].bytes = runs[idx_pos].bytes + sz
+        if mod_us > runs[idx_pos].mod_us {
+            runs[idx_pos].mod_us = mod_us
+        }
+    }
+    runs.sort_by({ a, b =>
+        if a.id < b.id {
+            Ordering.Less
+        } else if a.id > b.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    for i in 0u64..runs.len() {
+        sort_chunk_files(mut runs[i].chunks)
+    }
+    runs
+}
+
+// ---------------------------------------------------------------------------
+// RunIndex JSON codec (exact Go field compatibility)
+// ---------------------------------------------------------------------------
+
+priv fn encode_index_json(idx: RunIndex) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte('{')
+    let first = true
+    if !idx.job.is_empty() {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"job\":")
+        minicrond.model.push_json_str_go(mut out, idx.job)
+    }
+    if !idx.kind.is_empty() {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"kind\":")
+        minicrond.model.push_json_str_go(mut out, idx.kind)
+    }
+    if !first { out.push_byte(',') }
+    first = false
+    out.push_str("\"version\":")
+    out.push_i64(idx.version)
+    out.push_str(",\"chunks\":[")
+    for i in 0u64..idx.chunks.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let c = idx.chunks[i]
+        out.push_str("{\"number\":")
+        out.push_i64(c.number)
+        out.push_str(",\"first\":")
+        out.push_u64(c.first)
+        out.push_str(",\"last\":")
+        out.push_u64(c.last)
+        out.push_str(",\"bytes\":")
+        out.push_i64(c.bytes)
+        out.push_str(",\"raw\":")
+        out.push_i64(c.raw)
+        if c.archived {
+            out.push_str(",\"archived\":true")
+        }
+        if c.plain {
+            out.push_str(",\"plain\":true")
+        }
+        out.push_byte('}')
+    }
+    out.push_str("],\"final\":")
+    if idx.is_final { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"truncated\":")
+    if idx.truncated { out.push_str("true") } else { out.push_str("false") }
+    if idx.open != 0 {
+        out.push_str(",\"open\":")
+        out.push_i64(idx.open)
+    }
+    if idx.dropped_frames != 0 {
+        out.push_str(",\"dropped_frames\":")
+        out.push_i64(idx.dropped_frames)
+    }
+    if idx.dropped_bytes != 0 {
+        out.push_str(",\"dropped_bytes\":")
+        out.push_i64(idx.dropped_bytes)
+    }
+    if idx.sync_failures != 0 {
+        out.push_str(",\"sync_failures\":")
+        out.push_i64(idx.sync_failures)
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn val_i64(v: std.json.Value) -> i64 fails { LogStoreError } {
+    match v {
+        std.json.Value.Number { value } => {
+            std.num.parse_i64(value.text) catch {
+                _ => fail LogStoreError { message: "expected json int" }
+            }
+        },
+        std.json.Value.Null => 0,
+        _ => fail LogStoreError { message: "expected json int" },
+    }
+}
+
+priv fn val_u64(v: std.json.Value) -> u64 fails { LogStoreError } {
+    match v {
+        std.json.Value.Number { value } => {
+            std.num.parse_u64(value.text) catch {
+                _ => fail LogStoreError { message: "expected json uint" }
+            }
+        },
+        std.json.Value.Null => 0u64,
+        _ => fail LogStoreError { message: "expected json uint" },
+    }
+}
+
+priv fn val_bool(v: std.json.Value) -> bool fails { LogStoreError } {
+    match v {
+        std.json.Value.Bool { value } => value,
+        std.json.Value.Null => false,
+        _ => fail LogStoreError { message: "expected json bool" },
+    }
+}
+
+priv fn val_str(v: std.json.Value) -> str fails { LogStoreError } {
+    match v {
+        std.json.Value.Str { value } => value.clone(),
+        std.json.Value.Null => "",
+        _ => fail LogStoreError { message: "expected json str" },
+    }
+}
+
+priv fn decode_chunk_meta_value(v: std.json.Value) -> ChunkMeta fails { LogStoreError } {
+    let m = ChunkMeta {}
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys.get(i)
+                let fv = values.get(i)
+                match k {
+                    "number" => m.number = val_i64(fv)?,
+                    "first" => m.first = val_u64(fv)?,
+                    "last" => m.last = val_u64(fv)?,
+                    "bytes" => m.bytes = val_i64(fv)?,
+                    "raw" => m.raw = val_i64(fv)?,
+                    "archived" => m.archived = val_bool(fv)?,
+                    "plain" => m.plain = val_bool(fv)?,
+                    _ => {},
+                }
+            }
+        },
+        _ => fail LogStoreError { message: "expected chunk metadata object" },
+    }
+    m
+}
+
+priv fn decode_index_json(raw: str) -> RunIndex fails { LogStoreError } {
+    let val = std.json.decode<std.json.Value>(raw) catch {
+        _ => fail LogStoreError { message: "malformed log index json" }
+    }
+    let idx = RunIndex { version: 0 }
+    match val {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys.get(i)
+                let fv = values.get(i)
+                match k {
+                    "job" => idx.job = val_str(fv)?,
+                    "kind" => idx.kind = val_str(fv)?,
+                    "version" => idx.version = val_i64(fv)?,
+                    "final" => idx.is_final = val_bool(fv)?,
+                    "truncated" => idx.truncated = val_bool(fv)?,
+                    "open" => idx.open = val_i64(fv)?,
+                    "dropped_frames" => idx.dropped_frames = val_i64(fv)?,
+                    "dropped_bytes" => idx.dropped_bytes = val_i64(fv)?,
+                    "sync_failures" => idx.sync_failures = val_i64(fv)?,
+                    "chunks" => {
+                        match fv {
+                            std.json.Value.Null => {},
+                            std.json.Value.List { items } => {
+                                for j in 0u64..items.len() {
+                                    idx.chunks.push(decode_chunk_meta_value(items.get(j))?)
+                                }
+                            },
+                            _ => fail LogStoreError { message: "expected chunks array" },
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => fail LogStoreError { message: "expected index json object" },
+    }
+    idx
+}
+
+priv fn read_index_file(base: str) -> Option<RunIndex> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try { std.sys.Fs.read_text(index_path(base))? }
+    let raw = match raw_opt {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if raw.is_empty() {
+        return .None
+    }
+    let idx = decode_index_json(raw) catch { _ => return .None }
+    if idx.version != VERSION.to_i64() {
+        return .None
+    }
+    .Some(idx)
+}
+
+priv fn read_orphan_index(base: str) -> (RunIndex, Map<i64, ChunkMeta>) needs { std.sys.Fs } fails { LogStoreError } {
+    let sealed: Map<i64, ChunkMeta> = Map.new()
+    let read_res = try { std.sys.Fs.read(index_path(base))? }
+    let raw_bytes: Vec<u8> = match move read_res {
+        .Ok(b) => b,
+        .Err(e) => match e.kind {
+            std.sys.IoKind.NotFound => return (RunIndex {}, sealed),
+            _ => {
+                let msg = e.kind.message()
+                fail LogStoreError { message: "read orphan log index: $msg" }
+            },
+        },
+    }
+    if raw_bytes.is_empty() {
+        return (RunIndex {}, sealed)
+    }
+    let raw_str = std.text.from_utf8(raw_bytes) catch {
+        _ => fail LogStoreError { message: "decode orphan log index utf8" }
+    }
+    let idx = decode_index_json(raw_str)?
+    if idx.version != VERSION.to_i64() {
+        fail LogStoreError { message: "unsupported orphan log index version ${idx.version}" }
+    }
+    for i in 0u64..idx.chunks.len() {
+        let m = idx.chunks[i]
+        if m.number <= 0 || m.first == 0u64 || m.last < m.first || m.bytes < 0 || m.raw < 0 {
+            fail LogStoreError { message: "invalid orphan log chunk ${m.number} metadata" }
+        }
+        if sealed.contains(m.number) {
+            fail LogStoreError { message: "duplicate orphan log chunk ${m.number}" }
+        }
+        sealed.insert(m.number, m)
+    }
+    (idx, sealed)
+}
+
+priv fn file_exists_stat(path: str) -> bool needs { std.sys.Fs } fails { LogStoreError } {
+    match (try { std.sys.Fs.stat(path)? }) {
+        .Ok(_) => true,
+        .Err(e) => match e.kind {
+            std.sys.IoKind.NotFound => false,
+            _ => {
+                let msg = e.kind.message()
+                fail LogStoreError { message: "stat $path: $msg" }
+            },
+        },
+    }
+}
+
+priv fn buffer_chunks_from(base: str, idx_opt: Option<RunIndex>, extra: [ChunkFile]) -> Vec<ChunkFile> needs { std.sys.Fs } fails { LogStoreError } {
+    let known: Map<i64, bool> = Map.new()
+    if idx_opt is .Some(idx) {
+        for i in 0u64..idx.chunks.len() {
+            let n = idx.chunks[i].number
+            if n > 0 {
+                known.insert(n, true)
+            }
+        }
+        if idx.open > 0 {
+            known.insert(idx.open, true)
+        }
+    }
+    let files: Vec<ChunkFile> = []
+    let present: Map<i64, bool> = Map.new()
+    let lo: i64 = 0
+    let hi: i64 = 0
+    for k in known.keys_view() {
+        let n = k
+        let p = chunk_file_path(base, n)
+        if file_exists_stat(p)? {
+            files.push(ChunkFile { number: n, path: p })
+            present.insert(n, true)
+        }
+        if lo == 0 || n < lo {
+            lo = n
+        }
+        if n > hi {
+            hi = n
+        }
+    }
+    if lo == 0 {
+        lo = 1
+        hi = 0
+    } else {
+        let n = lo - 1
+        while n > 0 {
+            let p = chunk_file_path(base, n)
+            if !file_exists_stat(p)? {
+                break
+            }
+            if !present.contains(n) {
+                files.push(ChunkFile { number: n, path: p })
+                present.insert(n, true)
+            }
+            n = n - 1
+        }
+    }
+    let up = hi + 1
+    loop {
+        let p = chunk_file_path(base, up)
+        if !file_exists_stat(p)? {
+            break
+        }
+        if !present.contains(up) {
+            files.push(ChunkFile { number: up, path: p })
+            present.insert(up, true)
+        }
+        up = up + 1
+    }
+    for i in 0u64..extra.len {
+        let f = extra[i]
+        if !present.contains(f.number) {
+            files.push(ChunkFile { number: f.number, path: f.path.clone() })
+            present.insert(f.number, true)
+        }
+    }
+    sort_chunk_files(mut files)
+    files
+}
+
+priv fn buffer_chunks(base: str, extra: [ChunkFile]) -> (Vec<ChunkFile>, Option<RunIndex>) needs { std.sys.Fs } fails { LogStoreError } {
+    let idx = read_index_file(base)
+    let files = buffer_chunks_from(base, idx.clone(), extra)?
+    (files, idx)
+}
+
+priv fn remove_file_checked(path: str) needs { std.sys.Fs } fails { LogStoreError } {
+    match (try { std.sys.Fs.remove(path)? }) {
+        .Ok(_) => {},
+        .Err(e) => match e.kind {
+            std.sys.IoKind.NotFound => {},
+            _ => {
+                let msg = e.kind.message()
+                fail LogStoreError { message: "remove $path: $msg" }
+            },
+        },
+    }
+}
+
+priv fn remove_run_buffer(base: str, extra: [ChunkFile]) needs { std.sys.Fs } fails { LogStoreError } {
+    let (files, _) = buffer_chunks(base, extra)?
+    for i in 0u64..files.len() {
+        remove_file_checked(files[i].path)?
+    }
+    remove_file_checked(index_tmp_path(base))?
+    remove_file_checked(index_path(base))?
+}
+
+// ---------------------------------------------------------------------------
+// File / Fsync low-level helpers
+// ---------------------------------------------------------------------------
+
+priv fn open_new_chunk_fd(path: str) -> i32 needs { std.sys.Fs } fails { LogStoreError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o600u32) catch {
+        e => {
+            let msg = e.kind.message()
+            fail LogStoreError { message: "create chunk $path: $msg" }
+        },
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn write_fd_all(fd: i32, data: [u8]) needs { minicrond.posix.Raw } fails { LogStoreError } {
+    minicrond.posix.write_all_fd(fd, data) catch {
+        e => fail LogStoreError { message: "write log chunk errno=${e.code}" }
+    }
+}
+
+priv fn fsync_raw_fd(mut s: LogStoreInner, fd: i32) needs { minicrond.posix.Raw } fails { LogStoreError } {
+    s.fsync_count = s.fsync_count + 1
+    let rc = minicrond.posix.Raw.fsync_fd(fd)
+    if rc < 0 {
+        let code = -rc
+        fail LogStoreError { message: "fsync fd errno=$code" }
+    }
+}
+
+priv fn fsync_file_path(mut s: LogStoreInner, path: str) -> bool needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    let open_res = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? }
+    let fd = match move open_res {
+        .Ok(f) => f,
+        .Err(e) => match e.kind {
+            std.sys.IoKind.NotFound => return false,
+            _ => {
+                let msg = e.kind.message()
+                fail LogStoreError { message: "open for fsync $path: $msg" }
+            },
+        },
+    }
+    let raw = std.os.into_raw(move fd)
+    let sync_res = try { fsync_raw_fd(mut s, raw)? }
+    let _ = minicrond.posix.Raw.fd_close(raw)
+    match sync_res {
+        .Ok(_) => true,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn fsync_dir_checked(mut s: LogStoreInner, dir: str) needs { minicrond.posix.Raw } fails { LogStoreError } {
+    s.fsync_count = s.fsync_count + 1
+    minicrond.posix.fsync_dir_path(dir) catch {
+        e => {
+            if e.code == minicrond.posix.ENOENT {
+                return
+            }
+            fail LogStoreError { message: "fsync dir $dir errno=${e.code}" }
+        },
+    }
+}
+
+priv fn now_us(s: LogStoreInner) -> i64 needs { minicrond.posix.Raw } {
+    match s.now_override_us {
+        .Some(v) => v,
+        .None => minicrond.posix.Raw.now_unix_us(),
+    }
+}
+
+priv fn write_index_file_sync(mut s: LogStoreInner, mut w: WriterState, do_sync: bool) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    w.idx.job = w.job.clone()
+    w.idx.kind = w.kind.clone()
+    w.idx.version = VERSION.to_i64()
+    w.idx.truncated = w.truncated
+    w.idx.dropped_frames = w.dropped_frames
+    w.idx.dropped_bytes = w.dropped_bytes
+    w.idx.sync_failures = w.sync_failures
+    let json = encode_index_json(w.idx)
+    let tmp = index_tmp_path(w.base)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.Truncate, 0o600u32) catch {
+        e => {
+            let msg = e.kind.message()
+            fail LogStoreError { message: "open index tmp $tmp: $msg" }
+        },
+    }
+    let raw = std.os.into_raw(move fd)
+    let jb = std.bytes.of_str(json)
+    let wr = try { write_fd_all(raw, jb.view_of())? }
+    if wr is .Err(e) {
+        let _ = minicrond.posix.Raw.fd_close(raw)
+        fail e
+    }
+    if do_sync {
+        let sr = try { fsync_raw_fd(mut s, raw)? }
+        if sr is .Err(e) {
+            let _ = minicrond.posix.Raw.fd_close(raw)
+            fail e
+        }
+    }
+    let close_rc = minicrond.posix.Raw.fd_close(raw)
+    if close_rc < 0 {
+        let code = -close_rc
+        fail LogStoreError { message: "close index tmp errno=$code" }
+    }
+    std.sys.Fs.rename(tmp, index_path(w.base)) catch {
+        e => {
+            let msg = e.kind.message()
+            fail LogStoreError { message: "rename index ${w.base}: $msg" }
+        },
+    }
+    if do_sync {
+        fsync_dir_checked(mut s, s.root)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive Writer internals (plain <-> compressed, rotation, degradation)
+// ---------------------------------------------------------------------------
+
+priv fn start_chunk_stream(mut w: WriterState, compressed: bool) {
+    if !compressed {
+        w.enc = .None
+        w.plain = true
+        w.plain_img.clear()
+        push_plain_frame_header(mut w.plain_img)
+        w.plain_out = 0u64
+        w.plain_blk = -1
+        return
+    }
+    w.plain = false
+    w.plain_img.clear()
+    w.plain_out = 0u64
+    w.plain_blk = -1
+    let enc_opt = std.mem.replace(mut w.enc, .None)
+    match move enc_opt {
+        .Some(e) => {
+            e.reset()
+            w.enc = .Some(move e)
+        },
+        .None => {
+            w.enc = .Some(std.compress.zstd.Encoder.with_options(zstd_encode_opts()))
+        },
+    }
+}
+
+priv fn flush_plain_stream(mut w: WriterState, last: bool) needs { minicrond.posix.Raw } fails { LogStoreError } {
+    if w.plain_blk >= 0 {
+        let blk_at = w.plain_blk.to_u64()
+        let payload_len = w.plain_img.len() - blk_at - 3u64
+        put_raw_block_header(mut w.plain_img, blk_at, payload_len, false)
+        w.plain_blk = -1
+    }
+    if last {
+        if w.plain_img.len() == 6u64 {
+            return
+        }
+        // Empty last raw block: last=1, type=0, size=0
+        w.plain_img.push_byte(1u8)
+        w.plain_img.push_byte(0u8)
+        w.plain_img.push_byte(0u8)
+    }
+    if w.plain_out == w.plain_img.len() {
+        return
+    }
+    let slice = w.plain_img.view_range(w.plain_out, w.plain_img.len())
+    write_fd_all(w.fd, slice)?
+    w.chunk_bytes_written = w.chunk_bytes_written + (w.plain_img.len() - w.plain_out).to_i64()
+    w.plain_out = w.plain_img.len()
+}
+
+priv fn defer_seal_locked(mut s: LogStoreInner, move item: SealedChunkSync) {
+    if !item.path.is_empty() {
+        s.unsynced_seals.insert(item.path.clone(), true)
+    }
+    s.sealed_syncs.push(move item)
+}
+
+priv fn finish_writer_chunk(mut s: LogStoreInner, mut w: WriterState) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    if w.fd < 0 {
+        if w.chunk_err.is_empty() && w.chunk > 0 {
+            let idx_res = try { write_index_file_sync(mut s, mut w, true)? }
+            if idx_res is .Err(e) {
+                w.chunk_err = e.message.clone()
+                w.chunk_index_only = true
+                fail e
+            }
+        }
+        if !w.chunk_err.is_empty() {
+            fail LogStoreError { message: w.chunk_err.clone() }
+        }
+        return
+    }
+    let enc_err = ""
+    if w.plain {
+        let fr = try { flush_plain_stream(mut w, true)? }
+        if fr is .Err(e) {
+            enc_err = e.message
+        }
+    } else {
+        let enc_opt = std.mem.replace(mut w.enc, .None)
+        match move enc_opt {
+            .Some(e) => {
+                let tail: Vec<u8> = []
+                let fin_res = try { e.finish_reuse(mut tail)? }
+                w.enc = .Some(move e)
+                match fin_res {
+                    .Ok(_) => {
+                        if !tail.is_empty() {
+                            let wr = try { write_fd_all(w.fd, tail.view_of())? }
+                            if wr is .Err(we) {
+                                enc_err = we.message
+                            } else {
+                                w.chunk_bytes_written = w.chunk_bytes_written + tail.len().to_i64()
+                            }
+                        }
+                    },
+                    .Err(_) => {
+                        enc_err = "zstd encoder finish failed"
+                    },
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let deferred = !w.frame_sync && s.sealed_syncs.len() < MAX_DEFERRED_SEALS
+    let sync_err = ""
+    if !deferred && enc_err.is_empty() {
+        let sr = try { fsync_raw_fd(mut s, w.fd)? }
+        if sr is .Err(e) {
+            sync_err = e.message
+        }
+    }
+
+    let size: i64 = if w.plain {
+        w.plain_out.to_i64()
+    } else {
+        w.chunk_bytes_written
+    }
+
+    let close_rc = minicrond.posix.Raw.fd_close(w.fd)
+    w.fd = -1
+    if !enc_err.is_empty() || !sync_err.is_empty() || close_rc < 0 {
+        let msg = if !enc_err.is_empty() {
+            enc_err
+        } else if !sync_err.is_empty() {
+            sync_err
+        } else {
+            let code = -close_rc
+            "close log chunk errno=$code"
+        }
+        w.chunk_err = "finalize log chunk ${w.chunk}: $msg"
+        w.chunk_index_only = false
+        fail LogStoreError { message: w.chunk_err.clone() }
+    }
+
+    w.last_stored = w.seq
+    w.pend_frames = 0
+    w.pend_raw = 0
+    if w.seq >= w.chunk_first {
+        w.idx.chunks.push(ChunkMeta {
+            number: w.chunk,
+            first: w.chunk_first,
+            last: w.seq,
+            bytes: size,
+            raw: w.chunk_raw,
+            archived: false,
+            plain: w.plain,
+        })
+    }
+
+    let idx_res = try { write_index_file_sync(mut s, mut w, !deferred)? }
+    if deferred {
+        defer_seal_locked(mut s, SealedChunkSync {
+            buf: w.base.clone(),
+            path: chunk_file_path(w.base, w.chunk),
+            index_path: index_path(w.base),
+            dir: "",
+        })
+    }
+    if idx_res is .Err(e) {
+        w.chunk_err = "index log chunk ${w.chunk}: ${e.message}"
+        w.chunk_index_only = true
+        fail LogStoreError { message: w.chunk_err.clone() }
+    }
+}
+
+priv fn rotate_writer_chunk(mut s: LogStoreInner, mut w: WriterState) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    if !w.chunk_err.is_empty() {
+        fail LogStoreError { message: w.chunk_err.clone() }
+    }
+    let next = w.chunk + 1
+    let path = chunk_file_path(w.base, next)
+    let new_fd = open_new_chunk_fd(path)?
+
+    let prev_open = w.idx.open
+    w.idx.open = next
+    if w.fd >= 0 {
+        let fin_res = try { finish_writer_chunk(mut s, mut w)? }
+        if fin_res is .Err(e) {
+            w.idx.open = prev_open
+            let _ = minicrond.posix.Raw.fd_close(new_fd)
+            let _ = try std.sys.Fs.remove(path)
+            w.chunk_err = e.message.clone()
+            fail e
+        }
+    }
+    start_chunk_stream(mut w, w.promoted)
+    w.chunk = next
+    w.fd = new_fd
+    w.chunk_raw = 0
+    w.chunk_bytes_written = 0
+    w.chunk_first = w.seq + 1u64
+    w.unsynced = 0
+}
+
+priv fn discard_writer_frames(mut s: LogStoreInner, mut w: WriterState, frames: i64, size: i64) {
+    w.dropped_frames = w.dropped_frames + frames
+    w.dropped_bytes = w.dropped_bytes + size
+    w.episode_frames = w.episode_frames + frames
+    w.episode_bytes = w.episode_bytes + size
+    w.truncated = true
+    s.dropped_frames = s.dropped_frames + frames
+    s.dropped_bytes = s.dropped_bytes + size
+}
+
+priv fn drop_writer_pending(mut s: LogStoreInner, mut w: WriterState) {
+    if w.pend_frames > 0 {
+        discard_writer_frames(mut s, mut w, w.pend_frames, w.pend_raw)
+        w.chunk_raw = w.chunk_raw - w.pend_raw
+        w.total = w.total - w.pend_raw
+        w.buffered = w.buffered - w.pend_raw
+    }
+    w.pend_frames = 0
+    w.pend_raw = 0
+    if w.plain {
+        let keep = std.num.max(w.plain_out, 6u64)
+        w.plain_img.truncate(keep)
+        w.plain_blk = -1
+    }
+}
+
+priv fn enter_degraded(mut s: LogStoreInner, mut w: WriterState, err_msg: str) needs { minicrond.posix.Raw } {
+    let t = now_us(s)
+    if !w.degraded {
+        w.degraded = true
+        w.retry_delay_us = CAPTURE_RETRY_MIN_US
+        s.capture_failures = s.capture_failures + 1
+    }
+    w.degraded_err = err_msg.clone()
+    w.truncated = true
+    w.retry_at_us = t + w.retry_delay_us
+    let next_delay = w.retry_delay_us * 2
+    w.retry_delay_us = if next_delay > CAPTURE_RETRY_MAX_US { CAPTURE_RETRY_MAX_US } else { next_delay }
+}
+
+priv fn index_abandoned_chunk(mut w: WriterState) needs { std.sys.Fs } {
+    if w.chunk == 0 || w.chunk_raw == 0 || w.last_stored < w.chunk_first {
+        return
+    }
+    if !w.idx.chunks.is_empty() && w.idx.chunks[w.idx.chunks.len() - 1u64].number == w.chunk {
+        return
+    }
+    let sz: i64 = match (try { std.sys.Fs.stat(chunk_file_path(w.base, w.chunk))? }) {
+        .Ok(st) => st.len.to_i64(),
+        .Err(_) => 0,
+    }
+    w.idx.chunks.push(ChunkMeta {
+        number: w.chunk,
+        first: w.chunk_first,
+        last: w.last_stored,
+        bytes: sz,
+        raw: w.chunk_raw,
+        archived: false,
+        plain: w.plain,
+    })
+    w.chunk_raw = 0
+}
+
+priv fn reopen_writer_chunk(mut s: LogStoreInner, mut w: WriterState) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    if !w.chunk_err.is_empty() {
+        if w.chunk_index_only {
+            let idx_res = try { write_index_file_sync(mut s, mut w, true)? }
+            if idx_res is .Err(_) {
+                fail LogStoreError { message: w.chunk_err.clone() }
+            }
+        }
+        w.chunk_err = ""
+        w.chunk_index_only = false
+    }
+    if w.fd >= 0 {
+        let _ = minicrond.posix.Raw.fd_close(w.fd)
+        w.fd = -1
+    }
+    index_abandoned_chunk(mut w)
+    rotate_writer_chunk(mut s, mut w)?
+}
+
+priv fn sync_writer_fd(mut s: LogStoreInner, mut w: WriterState) needs { minicrond.posix.Raw } fails { LogStoreError } {
+    if w.closed || w.fd < 0 || w.unsynced == 0 {
+        return
+    }
+    w.unsynced = 0
+    w.syncs = w.syncs + 1
+    let sr = try { fsync_raw_fd(mut s, w.fd)? }
+    if sr is .Err(e) {
+        w.sync_failures = w.sync_failures + 1
+        w.truncated = true
+        s.sync_failures = s.sync_failures + 1
+        fail e
+    }
+}
+
+priv fn flush_writer_to_os(mut s: LogStoreInner, mut w: WriterState, frame_size: i64) -> bool needs { minicrond.posix.Raw } fails { LogStoreError } {
+    let err_opt: Option<LogStoreError> = .None
+    if w.plain {
+        let fr = try { flush_plain_stream(mut w, false)? }
+        if fr is .Err(e) {
+            err_opt = .Some(e)
+        }
+    } else {
+        let enc_opt = std.mem.replace(mut w.enc, .None)
+        match move enc_opt {
+            .Some(e) => {
+                let out: Vec<u8> = []
+                e.flush(mut out)
+                w.enc = .Some(move e)
+                if !out.is_empty() {
+                    let wr = try { write_fd_all(w.fd, out.view_of())? }
+                    if wr is .Err(we) {
+                        err_opt = .Some(we)
+                    } else {
+                        w.chunk_bytes_written = w.chunk_bytes_written + out.len().to_i64()
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if err_opt is .Some(e) {
+        drop_writer_pending(mut s, mut w)
+        if frame_size > 0 {
+            w.chunk_raw = w.chunk_raw - frame_size
+            w.total = w.total - frame_size
+            w.buffered = w.buffered - frame_size
+        }
+        fail e
+    }
+    w.last_stored = w.seq
+    let before = w.unsynced
+    w.unsynced = w.unsynced + w.pend_raw + frame_size
+    w.pend_frames = 0
+    w.pend_raw = 0
+    if w.frame_sync {
+        return true
+    }
+    if before == 0 {
+        s.dirty.insert(w.run_id.clone(), true)
+    }
+    w.unsynced >= s.sync_max_dirty
+}
+
+priv fn write_writer_frame(
+    mut s: LogStoreInner,
+    mut w: WriterState,
+    stream: u8,
+    payload_in: [u8],
+    flags_in: u8,
+    flush_now: bool,
+) -> bool needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    if w.closed {
+        fail LogStoreError { message: "log writer closed" }
+    }
+    if !w.chunk_err.is_empty() {
+        fail LogStoreError { message: w.chunk_err.clone() }
+    }
+    if w.fd < 0 || (!w.plain && w.enc.is_none()) {
+        fail LogStoreError { message: "log writer has no open chunk" }
+    }
+    let flags = flags_in
+    if (flags & FLAG_TRUNCATED) != 0u8 {
+        w.truncated = true
+    }
+    let p_len = payload_in.len
+    if w.max_line > 0 && p_len > w.max_line.to_u64() {
+        p_len = w.max_line.to_u64()
+        flags = flags | FLAG_TRUNCATED
+        w.truncated = true
+    }
+    let payload = vec_from_slice(payload_in[0u64..p_len])
+    let frame_size: i64 = (HEADER_LEN + p_len).to_i64()
+
+    if w.max_bytes > 0 && w.buffered + frame_size > w.max_bytes {
+        if w.drop_new || frame_size > w.max_bytes {
+            w.truncated = true
+            if (flush_now || w.frame_sync) && w.pend_frames > 0 {
+                return flush_writer_to_os(mut s, mut w, 0)?
+            }
+            return false
+        }
+        // drop_old: make current chunk evictable first
+        if w.chunk_raw > 0 {
+            let rr = try { rotate_writer_chunk(mut s, mut w)? }
+            if rr is .Err(e) {
+                drop_writer_pending(mut s, mut w)
+                fail e
+            }
+        }
+        w.truncated = true
+        let evicted: u64 = 0u64
+        while evicted < w.idx.chunks.len() && w.buffered + frame_size > w.max_bytes {
+            let oldest = w.idx.chunks[evicted]
+            let rem_res = try { remove_file_checked(chunk_file_path(w.base, oldest.number))? }
+            if rem_res is .Err(e) {
+                if evicted > 0u64 {
+                    let kept: Vec<ChunkMeta> = []
+                    for k in evicted..w.idx.chunks.len() {
+                        kept.push(w.idx.chunks[k].clone())
+                    }
+                    w.idx.chunks = kept
+                }
+                fail e
+            }
+            w.total = w.total - oldest.raw
+            w.buffered = w.buffered - oldest.raw
+            evicted = evicted + 1u64
+        }
+        if evicted > 0u64 {
+            let kept: Vec<ChunkMeta> = []
+            for k in evicted..w.idx.chunks.len() {
+                kept.push(w.idx.chunks[k].clone())
+            }
+            w.idx.chunks = kept
+        }
+    }
+
+    // Adaptive capture promotion past plain_limit
+    if w.plain && w.chunk_raw + frame_size > s.plain_limit {
+        w.promoted = true
+        if w.chunk_raw > 0 {
+            let rr = try { rotate_writer_chunk(mut s, mut w)? }
+            if rr is .Err(e) {
+                drop_writer_pending(mut s, mut w)
+                fail e
+            }
+        } else {
+            start_chunk_stream(mut w, true)
+        }
+    }
+
+    // Rotate compressed chunk past chunk_limit
+    if w.chunk_raw + frame_size > s.chunk_limit && w.chunk_raw > 0 {
+        let rr = try { rotate_writer_chunk(mut s, mut w)? }
+        if rr is .Err(e) {
+            drop_writer_pending(mut s, mut w)
+            fail e
+        }
+    }
+
+    w.seq = w.seq + 1u64
+    let f = Frame {
+        sequence: w.seq,
+        timestamp_us: now_us(s),
+        stream,
+        flags,
+        payload,
+    }
+
+    if w.plain {
+        // Ensure a single raw block stays <= ZSTD_BLOCK_MAX (128 KiB)
+        if w.plain_blk >= 0 {
+            let cur_blk_size = w.plain_img.len() - w.plain_blk.to_u64() - 3u64
+            if cur_blk_size + frame_size.to_u64() > ZSTD_BLOCK_MAX {
+                put_raw_block_header(mut w.plain_img, w.plain_blk.to_u64(), cur_blk_size, false)
+                w.plain_blk = -1
+            }
+        }
+        if w.plain_blk < 0 {
+            w.plain_blk = w.plain_img.len().to_i64()
+            w.plain_img.push_byte(0u8)
+            w.plain_img.push_byte(0u8)
+            w.plain_img.push_byte(0u8)
+        }
+        append_frame(mut w.plain_img, f)
+    } else {
+        let encoded = encode_frame(f)
+        let enc_opt = std.mem.replace(mut w.enc, .None)
+        match move enc_opt {
+            .Some(e) => {
+                let out: Vec<u8> = []
+                e.push(encoded.view_of(), mut out)
+                w.enc = .Some(move e)
+                if !out.is_empty() {
+                    let wr = try { write_fd_all(w.fd, out.view_of())? }
+                    if wr is .Err(we) {
+                        drop_writer_pending(mut s, mut w)
+                        fail we
+                    }
+                    w.chunk_bytes_written = w.chunk_bytes_written + out.len().to_i64()
+                }
+            },
+            .None => fail LogStoreError { message: "missing zstd encoder" },
+        }
+    }
+
+    w.chunk_raw = w.chunk_raw + frame_size
+    w.total = w.total + frame_size
+    w.buffered = w.buffered + frame_size
+    if !flush_now && !w.frame_sync {
+        w.pend_frames = w.pend_frames + 1
+        w.pend_raw = w.pend_raw + frame_size
+        return false
+    }
+    flush_writer_to_os(mut s, mut w, frame_size)?
+}
+
+priv fn recover_writer_locked(mut s: LogStoreInner, mut w: WriterState) -> bool needs { std.sys.Fs, minicrond.posix.Raw } {
+    let t = now_us(s)
+    let rr = try { reopen_writer_chunk(mut s, mut w)? }
+    if rr is .Err(e) {
+        w.degraded_err = e.message
+        w.retry_at_us = t + w.retry_delay_us
+        let next_delay = w.retry_delay_us * 2
+        w.retry_delay_us = if next_delay > CAPTURE_RETRY_MAX_US { CAPTURE_RETRY_MAX_US } else { next_delay }
+        return false
+    }
+    let summary = "log capture recovered: ${w.episode_frames} lines (${w.episode_bytes} bytes) of output were not stored: ${w.degraded_err}"
+    let sb = std.bytes.of_str(summary)
+    let wr = try { write_writer_frame(mut s, mut w, STREAM_SYSTEM, sb.view_of(), FLAG_TRUNCATED, true)? }
+    if wr is .Err(e) {
+        enter_degraded(mut s, mut w, e.message)
+        return false
+    }
+    w.degraded = false
+    w.degraded_err = ""
+    w.episode_frames = 0
+    w.episode_bytes = 0
+    true
+}
+
+priv fn capture_writer_line(
+    mut s: LogStoreInner,
+    mut w: WriterState,
+    stream: u8,
+    payload: [u8],
+    flags_in: u8,
+    flush_now: bool,
+) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    if w.closed {
+        fail LogStoreError { message: "log writer closed" }
+    }
+    let flags = flags_in
+    if !std.bytes.is_valid_utf8(payload) {
+        flags = flags | FLAG_INVALID_UTF8
+    }
+    if w.degraded {
+        let t = now_us(s)
+        if t < w.retry_at_us || !recover_writer_locked(mut s, mut w) {
+            discard_writer_frames(mut s, mut w, 1, (HEADER_LEN + payload.len).to_i64())
+            return
+        }
+    }
+    let res = try { write_writer_frame(mut s, mut w, stream, payload, flags, flush_now)? }
+    match res {
+        .Ok(need_sync) => {
+            if need_sync {
+                let _ = try { sync_writer_fd(mut s, mut w)? }
+            }
+        },
+        .Err(e) => {
+            enter_degraded(mut s, mut w, e.message)
+            discard_writer_frames(mut s, mut w, 1, (HEADER_LEN + payload.len).to_i64())
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Archive engine (ADR-20 / ADR-21 / ADR-22)
+// ---------------------------------------------------------------------------
+
+priv fn archive_blob(mut s: LogStoreInner, m: ChunkMeta, move blob: Vec<u8>) -> Vec<u8> {
+    if !m.plain {
+        return blob
+    }
+    let records = plain_records(blob.view_of()) catch { _ => return blob }
+    if records.is_empty() {
+        return blob
+    }
+    let out: Vec<u8> = []
+    s.archive_enc.reset()
+    s.archive_enc.push(records.view_of(), mut out)
+    let fin = try { s.archive_enc.finish_reuse(mut out)? }
+    match fin {
+        .Ok(_) => {
+            if out.len() < blob.len() {
+                out
+            } else {
+                blob
+            }
+        },
+        .Err(_) => blob,
+    }
+}
+
+priv fn drop_deferred_seals(mut s: LogStoreInner, removed_bases: Map<str, bool>) {
+    if removed_bases.len() == 0u64 {
+        return
+    }
+    let old = std.mem.replace(mut s.sealed_syncs, [])
+    let kept: Vec<SealedChunkSync> = []
+    for i in 0u64..old.len() {
+        let item = old[i]
+        if !item.buf.is_empty() && removed_bases.contains(item.buf) {
+            if !item.path.is_empty() {
+                let _ = s.unsynced_seals.remove(item.path)
+            }
+            continue
+        }
+        kept.push(item.clone())
+    }
+    s.sealed_syncs = kept
+}
+
+priv fn classify_and_sync_moves(mut s: LogStoreInner, mut moves: Vec<MovedChunk>) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    for i in 0u64..moves.len() {
+        let src = moves[i].src.clone()
+        if s.unsynced_seals.contains(src) {
+            moves[i].queued = true
+            continue
+        }
+        let st = std.sys.Fs.stat(src) catch {
+            e => {
+                let msg = e.kind.message()
+                fail LogStoreError { message: "stat move chunk $src: $msg" }
+            },
+        }
+        let mod_us = st.modified.ns / 1000
+        if mod_us < s.started_us {
+            moves[i].foreign = true
+            let _ = fsync_file_path(mut s, src)?
+        }
+    }
+}
+
+priv fn place_committed_files(
+    mut s: LogStoreInner,
+    run_id: str,
+    job: str,
+    kind: str,
+    at_us: i64,
+    chunks: [minicrond.logdb.Chunk],
+    moves: [MovedChunk],
+) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    if moves.len == 0u64 {
+        return
+    }
+    let run_dir = match s.db {
+        .Some(db) => db.run_files_dir(run_id),
+        .None => return,
+    }
+    let rename_failed = false
+    let err_msg = ""
+    let has_foreign = false
+    let mk = try { std.sys.Fs.make_dir_all(run_dir)? }
+    if mk is .Err(e) {
+        rename_failed = true
+        err_msg = e.kind.message()
+    } else {
+        let _ = try minicrond.posix.chmod_path(run_dir, 0o700u32)
+        for i in 0u64..moves.len {
+            let m = moves[i]
+            let dst = match s.db {
+                .Some(db) => db.chunk_path(run_id, m.number),
+                .None => "",
+            }
+            let rn = try { std.sys.Fs.rename(m.src, dst)? }
+            if rn is .Err(e) {
+                rename_failed = true
+                err_msg = e.kind.message()
+                break
+            }
+            if m.queued {
+                let _ = s.unsynced_seals.remove(m.src)
+                defer_seal_locked(mut s, move SealedChunkSync { path: dst })
+            }
+            if m.foreign {
+                has_foreign = true
+            }
+        }
+    }
+
+    if !rename_failed {
+        if !has_foreign {
+            defer_seal_locked(mut s, move SealedChunkSync { dir: run_dir })
+            return
+        }
+        let sd = try { fsync_dir_checked(mut s, run_dir)? }
+        if sd is .Ok(_) {
+            return
+        }
+        rename_failed = true
+        err_msg = "fsync archive dir failed"
+    }
+
+    // Fallback: store unmoved chunks as blobs in logdb
+    let src_map: Map<i64, str> = Map.new()
+    for i in 0u64..moves.len {
+        src_map.insert(moves[i].number, moves[i].src.clone())
+    }
+    let fallback_blobs: Vec<minicrond.logdb.Chunk> = []
+    for i in 0u64..chunks.len {
+        let c = chunks[i]
+        match src_map.get_view(c.number) {
+            .Some(sp) => {
+                let rd = try { std.sys.Fs.read(sp.to_owned())? }
+                match move rd {
+                    .Ok(data) => {
+                        fallback_blobs.push(minicrond.logdb.Chunk {
+                            number: c.number,
+                            first_seq: c.first_seq,
+                            last_seq: c.last_seq,
+                            raw_bytes: c.raw_bytes,
+                            archived_us: at_us,
+                            blob: data,
+                            file_bytes: 0,
+                        })
+                    },
+                    .Err(e) => match e.kind {
+                        std.sys.IoKind.NotFound => {},
+                        _ => fail LogStoreError { message: "fallback read chunk failed ($err_msg)" },
+                    },
+                }
+            },
+            .None => {},
+        }
+    }
+    if !fallback_blobs.is_empty() {
+        match s.db {
+            .Some(db) => {
+                db.put_chunks(run_id, job, kind, at_us, at_us, fallback_blobs.view_of()) catch {
+                    e => fail LogStoreError { message: "fallback put_chunks: ${e.message}", is_db_error: true }
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn preserve_corrupt_chunk(root: str, src_path: str, blob: [u8]) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    let qdir = std.path.join(root, QUARANTINE_DIR)
+    std.sys.Fs.make_dir_all(qdir) catch {
+        e => {
+            let msg = e.kind.message()
+            fail LogStoreError { message: "mkdir quarantine: $msg" }
+        },
+    }
+    let _ = try minicrond.posix.chmod_path(qdir, 0o700u32)
+    let leaf = match std.bytes.rfind_byte(std.bytes.of_str(src_path).view_of(), '/') {
+        .Some(idx) => src_path[(idx + 1u64)..src_path.len()].clone(),
+        .None => src_path.clone(),
+    }
+    let dst = std.path.join(qdir, "$leaf.corrupt")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dst), std.sys.OpenHow.Truncate, 0o600u32) catch {
+        e => {
+            let msg = e.kind.message()
+            fail LogStoreError { message: "open quarantine file: $msg" }
+        },
+    }
+    let raw = std.os.into_raw(move fd)
+    let wr = try { write_fd_all(raw, blob)? }
+    if wr is .Ok(_) {
+        let _ = minicrond.posix.Raw.fsync_fd(raw)
+    }
+    let _ = minicrond.posix.Raw.fd_close(raw)
+    if wr is .Err(e) {
+        fail e
+    }
+}
+
+priv fn quarantine_whole_buffer(root: str, run_id: str) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    let listed = list_buffers(root, false)?
+    let found_idx: Option<u64> = .None
+    for i in 0u64..listed.len() {
+        if listed[i].id == run_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let base = base_path(root, run_id)
+    let paths: Vec<str> = []
+    if found_idx is .Some(idx) {
+        let rf = listed[idx]
+        for j in 0u64..rf.chunks.len() {
+            paths.push(rf.chunks[j].path.clone())
+        }
+        if rf.has_tmp {
+            paths.push(index_tmp_path(base))
+        }
+        if rf.has_index {
+            paths.push(index_path(base))
+        }
+    }
+    if paths.is_empty() {
+        fail LogStoreError { message: "no buffer files for run $run_id" }
+    }
+    let target = std.path.join(std.path.join(root, QUARANTINE_DIR), run_id)
+    std.sys.Fs.make_dir_all(target) catch {
+        e => {
+            let msg = e.kind.message()
+            fail LogStoreError { message: "mkdir quarantine run dir: $msg" }
+        },
+    }
+    let _ = try minicrond.posix.chmod_path(target, 0o700u32)
+    for i in 0u64..paths.len() {
+        let p = paths[i]
+        let leaf = match std.bytes.rfind_byte(std.bytes.of_str(p).view_of(), '/') {
+            .Some(pos) => p[(pos + 1u64)..p.len()].clone(),
+            .None => p.clone(),
+        }
+        let dst = std.path.join(target, leaf)
+        let _ = try std.sys.Fs.rename(p, dst)
+    }
+}
+
+priv fn write_stub_index(base: str, idx: RunIndex, open: i64) needs { std.sys.Fs } fails { LogStoreError } {
+    let stub = RunIndex {
+        job: idx.job.clone(),
+        kind: idx.kind.clone(),
+        version: VERSION.to_i64(),
+        chunks: [],
+        is_final: idx.is_final,
+        truncated: idx.truncated,
+        open,
+        dropped_frames: idx.dropped_frames,
+        dropped_bytes: idx.dropped_bytes,
+        sync_failures: idx.sync_failures,
+    }
+    let json = encode_index_json(stub)
+    let tmp = index_tmp_path(base)
+    std.sys.Fs.write(tmp, std.bytes.of_str(json)) catch {
+        e => {
+            let msg = e.kind.message()
+            fail LogStoreError { message: "write stub index: $msg" }
+        },
+    }
+    std.sys.Fs.rename(tmp, index_path(base)) catch {
+        e => {
+            let msg = e.kind.message()
+            fail LogStoreError { message: "rename stub index: $msg" }
+        },
+    }
+}
+
+priv fn flush_orphan_batch(
+    mut s: LogStoreInner,
+    run_id: str,
+    base: str,
+    idx: RunIndex,
+    is_stub: bool,
+    resume_at: i64,
+    mut pending: Vec<minicrond.logdb.Chunk>,
+    mut paths: Vec<str>,
+    mut moves: Vec<MovedChunk>,
+    mut batch_size: i64,
+) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    if pending.is_empty() {
+        return
+    }
+    classify_and_sync_moves(mut s, mut moves)?
+    let at_us = now_us(s)
+    match s.db {
+        .Some(db) => {
+            db.put_chunks(run_id, idx.job, idx.kind, at_us, at_us, pending.view_of()) catch {
+                e => fail LogStoreError { message: "archive put_chunks: ${e.message}", is_db_error: true }
+            }
+        },
+        .None => return,
+    }
+    place_committed_files(mut s, run_id, idx.job, idx.kind, at_us, pending.view_of(), moves.view_of())?
+    for pi in 0u64..paths.len() {
+        remove_file_checked(paths[pi])?
+    }
+    if is_stub && resume_at > 0 {
+        write_stub_index(base, idx, resume_at)?
+    }
+    pending.clear()
+    paths.clear()
+    moves.clear()
+    batch_size = 0
+}
+
+priv fn archive_orphan_locked(
+    mut s: LogStoreInner,
+    run_id: str,
+    extra: [ChunkFile],
+) -> bool needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    if s.db.is_none() || s.writers.contains(run_id) {
+        return false
+    }
+    let base = base_path(s.root, run_id)
+    let (idx, sealed) = read_orphan_index(base)?
+    let files = buffer_chunks_from(base, .Some(idx.clone()), extra)?
+    let empty_paths: Vec<str> = []
+    let is_stub = sealed.len() == 0u64 && idx.open == 0
+    let pending: Vec<minicrond.logdb.Chunk> = []
+    let paths: Vec<str> = []
+    let moves: Vec<MovedChunk> = []
+    let batch_size: i64 = 0
+    let corrupt_err = ""
+    let chunk_quarantined = false
+
+    for i in 0u64..files.len() {
+        let f = files[i]
+        let st = std.sys.Fs.stat(f.path) catch {
+            e => {
+                let msg = e.kind.message()
+                fail LogStoreError { message: "stat orphan chunk ${f.path}: $msg" }
+            },
+        }
+        let fsize = st.len.to_i64()
+
+        match sealed.get_view(f.number) {
+            .Some(mv) => {
+                let m = ChunkMeta {
+                    number: mv.number,
+                    first: mv.first,
+                    last: mv.last,
+                    bytes: mv.bytes,
+                    raw: mv.raw,
+                    archived: mv.archived,
+                    plain: mv.plain,
+                }
+                if !m.plain && fsize >= s.file_chunk_min {
+                    if pending.len() >= DEFAULT_ARCHIVE_BATCH_CHUNKS {
+                        flush_orphan_batch(mut s, run_id, base, idx, is_stub, f.number, mut pending, mut paths, mut moves, mut batch_size)?
+                    }
+                    pending.push(minicrond.logdb.Chunk {
+                        number: f.number,
+                        first_seq: m.first,
+                        last_seq: m.last,
+                        raw_bytes: m.raw,
+                        archived_us: 0,
+                        blob: [],
+                        file_bytes: fsize,
+                    })
+                    paths.push(f.path.clone())
+                    moves.push(MovedChunk { number: f.number, src: f.path.clone() })
+                    continue
+                }
+                if pending.len() >= DEFAULT_ARCHIVE_BATCH_CHUNKS || (!pending.is_empty() && batch_size + fsize > DEFAULT_ARCHIVE_BATCH_BYTES) {
+                    flush_orphan_batch(mut s, run_id, base, idx, is_stub, f.number, mut pending, mut paths, mut moves, mut batch_size)?
+                }
+                let raw_blob = std.sys.Fs.read(f.path) catch {
+                    e => {
+                        let msg = e.kind.message()
+                        fail LogStoreError { message: "read orphan chunk ${f.path}: $msg" }
+                    },
+                }
+                let blob = archive_blob(mut s, m, move raw_blob)
+                let blen = blob.len().to_i64()
+                if !pending.is_empty() && batch_size + blen > DEFAULT_ARCHIVE_BATCH_BYTES {
+                    flush_orphan_batch(mut s, run_id, base, idx, is_stub, f.number, mut pending, mut paths, mut moves, mut batch_size)?
+                }
+                pending.push(minicrond.logdb.Chunk {
+                    number: f.number,
+                    first_seq: m.first,
+                    last_seq: m.last,
+                    raw_bytes: m.raw,
+                    archived_us: 0,
+                    blob,
+                    file_bytes: 0,
+                })
+                paths.push(f.path.clone())
+                batch_size = batch_size + blen
+            },
+            .None => {
+                if pending.len() >= DEFAULT_ARCHIVE_BATCH_CHUNKS || (!pending.is_empty() && batch_size + fsize > DEFAULT_ARCHIVE_BATCH_BYTES) {
+                    flush_orphan_batch(mut s, run_id, base, idx, is_stub, f.number, mut pending, mut paths, mut moves, mut batch_size)?
+                }
+                let raw_blob = std.sys.Fs.read(f.path) catch {
+                    e => {
+                        let msg = e.kind.message()
+                        fail LogStoreError { message: "read unindexed chunk ${f.path}: $msg" }
+                    },
+                }
+                let salv = salvage_zstd_frames(raw_blob.view_of())
+                if salv.frames.is_empty() {
+                    if salv.corrupt || salv.torn_tail {
+                        let pq = try { preserve_corrupt_chunk(s.root, f.path, raw_blob.view_of())? }
+                        if pq is .Err(e) {
+                            corrupt_err = "quarantine chunk ${f.number} failed: ${e.message}"
+                            continue
+                        }
+                        let rm = try { remove_file_checked(f.path)? }
+                        if rm is .Err(e) {
+                            corrupt_err = "remove quarantined chunk ${f.number} failed: ${e.message}"
+                            continue
+                        }
+                        chunk_quarantined = true
+                    }
+                    empty_paths.push(f.path.clone())
+                    continue
+                }
+                if salv.corrupt {
+                    let pq = try { preserve_corrupt_chunk(s.root, f.path, raw_blob.view_of())? }
+                    if pq is .Err(e) {
+                        corrupt_err = "preserve partly corrupt chunk ${f.number} failed: ${e.message}"
+                        continue
+                    }
+                }
+                let raw_total: i64 = 0
+                for fi in 0u64..salv.frames.len() {
+                    raw_total = raw_total + (HEADER_LEN + salv.frames[fi].payload.len()).to_i64()
+                }
+                let reenc = encode_frames_zstd(salv.frames.view_of(), mut s.archive_enc)?
+                let blen = reenc.len().to_i64()
+                if !pending.is_empty() && batch_size + blen > DEFAULT_ARCHIVE_BATCH_BYTES {
+                    flush_orphan_batch(mut s, run_id, base, idx, is_stub, f.number, mut pending, mut paths, mut moves, mut batch_size)?
+                }
+                pending.push(minicrond.logdb.Chunk {
+                    number: f.number,
+                    first_seq: salv.frames[0u64].sequence,
+                    last_seq: salv.frames[salv.frames.len() - 1u64].sequence,
+                    raw_bytes: raw_total,
+                    archived_us: 0,
+                    blob: reenc,
+                    file_bytes: 0,
+                })
+                paths.push(f.path.clone())
+                batch_size = batch_size + blen
+            },
+        }
+    }
+
+    flush_orphan_batch(mut s, run_id, base, idx, is_stub, 0, mut pending, mut paths, mut moves, mut batch_size)?
+    if !corrupt_err.is_empty() {
+        fail LogStoreError { message: "orphan log buffer kept: $corrupt_err" }
+    }
+    for i in 0u64..empty_paths.len() {
+        remove_file_checked(empty_paths[i])?
+    }
+    remove_file_checked(index_tmp_path(base))?
+    remove_file_checked(index_path(base))?
+    let removed_map: Map<str, bool> = Map.new()
+    removed_map.insert(base, true)
+    drop_deferred_seals(mut s, removed_map)
+    chunk_quarantined
+}
+
+priv fn record_orphan_failure(mut s: LogStoreInner, run_id: str, err: LogStoreError) needs { std.sys.Fs, minicrond.posix.Raw } {
+    if err.is_db_error {
+        let _ = s.orphan_failures.remove(run_id)
+        return
+    }
+    let prev: i64 = match s.orphan_failures.get_view(run_id) {
+        .Some(v) => v,
+        .None => 0,
+    }
+    let next = prev + 1
+    if next >= ORPHAN_QUARANTINE_AFTER {
+        let _ = s.orphan_failures.remove(run_id)
+        let _ = try { quarantine_whole_buffer(s.root, run_id)? }
+    } else {
+        s.orphan_failures.insert(run_id.clone(), next)
+    }
+}
+
+priv fn load_short_run(mut s: LogStoreInner, run_id: str, base: str, at_us: i64) -> Option<(minicrond.logdb.RunBatch, i64)> needs { std.sys.Fs } {
+    let idx_res = try { read_orphan_index(base)? }
+    let (idx, sealed) = match idx_res {
+        .Ok(pair) => pair,
+        .Err(_) => return .None,
+    }
+    if sealed.len() == 0u64 {
+        return .None
+    }
+    let files_res = try { buffer_chunks_from(base, .Some(idx.clone()), [])? }
+    let files = match files_res {
+        .Ok(fl) => fl,
+        .Err(_) => return .None,
+    }
+    if files.len() != sealed.len() {
+        return .None
+    }
+    let chunks: Vec<minicrond.logdb.Chunk> = Vec.with_capacity(files.len())
+    let total_size: i64 = 0
+    for i in 0u64..files.len() {
+        let f = files[i]
+        let mv = match sealed.get_view(f.number) {
+            .Some(v) => ChunkMeta {
+                number: v.number,
+                first: v.first,
+                last: v.last,
+                bytes: v.bytes,
+                raw: v.raw,
+                archived: v.archived,
+                plain: v.plain,
+            },
+            .None => return .None,
+        }
+        if mv.bytes >= s.file_chunk_min {
+            return .None
+        }
+        let raw_blob = match (try { std.sys.Fs.read(f.path)? }) {
+            .Ok(b) => b,
+            .Err(_) => return .None,
+        }
+        if raw_blob.len().to_i64() >= s.file_chunk_min {
+            return .None
+        }
+        let blob = archive_blob(mut s, mv, move raw_blob)
+        total_size = total_size + blob.len().to_i64()
+        chunks.push(minicrond.logdb.Chunk {
+            number: f.number,
+            first_seq: mv.first,
+            last_seq: mv.last,
+            raw_bytes: mv.raw,
+            archived_us: at_us,
+            blob,
+            file_bytes: 0,
+        })
+    }
+    .Some((
+        minicrond.logdb.RunBatch {
+            run_id: run_id.clone(),
+            job: idx.job,
+            kind: idx.kind,
+            created_us: at_us,
+            updated_us: at_us,
+            chunks,
+        },
+        total_size,
+    ))
+}
+
+priv fn archive_pending_locked(mut s: LogStoreInner) -> i64 needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    if s.db.is_none() {
+        return 0
+    }
+    let total_archived: i64 = 0
+    while !s.archive_queue.is_empty() {
+        let take_n = std.num.min(s.archive_queue.len(), DEFAULT_ARCHIVE_RUN_BATCH)
+        let batch_ids: Vec<str> = Vec.with_capacity(take_n)
+        for i in 0u64..take_n {
+            let id = s.archive_queue[i].clone()
+            let _ = s.archive_queued.remove(id)
+            batch_ids.push(id)
+        }
+        let rem: Vec<str> = Vec.with_capacity(s.archive_queue.len() - take_n)
+        for i in take_n..s.archive_queue.len() {
+            rem.push(s.archive_queue[i].clone())
+        }
+        s.archive_queue = rem
+
+        let short_batches: Vec<minicrond.logdb.RunBatch> = []
+        let short_bases: Vec<str> = []
+        let fallback_ids: Vec<str> = []
+        let batch_bytes: i64 = 0
+        let batch_chunks: u64 = 0u64
+        let at_us = now_us(s)
+
+        for i in 0u64..batch_ids.len() {
+            let id = batch_ids[i]
+            let img_opt = s.sealed_images.remove(id)
+            if img_opt is .Some(img) {
+                s.sealed_image_bytes = s.sealed_image_bytes - img.image.len().to_i64()
+                if s.writers.contains(id) {
+                    continue
+                }
+                let base = base_path(s.root, id)
+                let cpath = chunk_file_path(base, img.meta.number)
+                let exists = file_exists_stat(cpath) catch { _ => false }
+                if exists {
+                    let blob = archive_blob(mut s, img.meta, move img.image)
+                    let blen = blob.len().to_i64()
+                    if short_batches.is_empty() || (batch_bytes + blen <= DEFAULT_ARCHIVE_BATCH_BYTES && batch_chunks + 1u64 <= DEFAULT_ARCHIVE_BATCH_CHUNKS) {
+                        s.archived_from_image = s.archived_from_image + 1
+                        short_batches.push(minicrond.logdb.RunBatch {
+                            run_id: id.clone(),
+                            job: img.job,
+                            kind: img.kind,
+                            created_us: at_us,
+                            updated_us: at_us,
+                            chunks: [minicrond.logdb.Chunk {
+                                number: img.meta.number,
+                                first_seq: img.meta.first,
+                                last_seq: img.meta.last,
+                                raw_bytes: img.meta.raw,
+                                archived_us: at_us,
+                                blob,
+                                file_bytes: 0,
+                            }],
+                        })
+                        short_bases.push(base)
+                        batch_bytes = batch_bytes + blen
+                        batch_chunks = batch_chunks + 1u64
+                        continue
+                    }
+                }
+                fallback_ids.push(id.clone())
+                continue
+            }
+
+            if s.writers.contains(id) {
+                continue
+            }
+            let base = base_path(s.root, id)
+            match load_short_run(mut s, id, base, at_us) {
+                .Some((rb, sz)) => {
+                    if short_batches.is_empty() || (batch_bytes + sz <= DEFAULT_ARCHIVE_BATCH_BYTES && batch_chunks + rb.chunks.len() <= DEFAULT_ARCHIVE_BATCH_CHUNKS) {
+                        batch_bytes = batch_bytes + sz
+                        batch_chunks = batch_chunks + rb.chunks.len()
+                        short_batches.push(move rb)
+                        short_bases.push(base)
+                    } else {
+                        fallback_ids.push(id.clone())
+                    }
+                },
+                .None => {
+                    fallback_ids.push(id.clone())
+                },
+            }
+        }
+
+        if !short_batches.is_empty() {
+            let put_res: Result<(), minicrond.logdb.LogDbError> = match s.db {
+                .Some(db) => try { db.put_runs(short_batches.view_of())? },
+                .None => .Ok(()),
+            }
+            match put_res {
+                .Ok(_) => {
+                    let removed_bases: Map<str, bool> = Map.new()
+                    for bi in 0u64..short_batches.len() {
+                        let rb = short_batches[bi]
+                        let bpath = short_bases[bi]
+                        let ok = true
+                        for ci in 0u64..rb.chunks.len() {
+                            if (try { remove_file_checked(chunk_file_path(bpath, rb.chunks[ci].number))? }) is .Err(_) {
+                                ok = false
+                            }
+                        }
+                        if (try { remove_file_checked(index_path(bpath))? }) is .Err(_) {
+                            ok = false
+                        }
+                        if ok {
+                            removed_bases.insert(bpath.clone(), true)
+                            let _ = s.orphan_failures.remove(rb.run_id)
+                            total_archived = total_archived + 1
+                        }
+                    }
+                    drop_deferred_seals(mut s, removed_bases)
+                },
+                .Err(e) => {
+                    fail LogStoreError { message: "put_runs failed: ${e.message}", is_db_error: true }
+                },
+            }
+        }
+
+        for i in 0u64..fallback_ids.len() {
+            let id = fallback_ids[i]
+            let r = try { archive_orphan_locked(mut s, id, [])? }
+            match r {
+                .Ok(_) => {
+                    let _ = s.orphan_failures.remove(id)
+                    total_archived = total_archived + 1
+                },
+                .Err(e) => {
+                    record_orphan_failure(mut s, id, e)
+                },
+            }
+        }
+    }
+
+    if s.archive_overflow {
+        s.archive_overflow = false
+        let _ = try { archive_orphans_locked(mut s)? }
+    }
+    total_archived
+}
+
+priv fn archive_orphans_locked(mut s: LogStoreInner) -> i64 needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    if s.db.is_none() {
+        return 0
+    }
+    let runs = list_buffers(s.root, false)?
+    let archived: i64 = 0
+    let first_err: Option<LogStoreError> = .None
+    for i in 0u64..runs.len() {
+        let rf = runs[i]
+        if s.writers.contains(rf.id) {
+            continue
+        }
+        let r = try { archive_orphan_locked(mut s, rf.id, rf.chunks.view_of())? }
+        match r {
+            .Ok(_) => {
+                let _ = s.orphan_failures.remove(rf.id)
+                archived = archived + 1
+            },
+            .Err(e) => {
+                record_orphan_failure(mut s, rf.id, e.clone())
+                if first_err.is_none() {
+                    first_err = .Some(e)
+                }
+            },
+        }
+    }
+    if first_err is .Some(e) {
+        fail e
+    }
+    archived
+}
+
+priv fn flush_active_locked(mut s: LogStoreInner) -> i64 needs { std.sys.Fs, minicrond.posix.Raw } {
+    if s.db.is_none() {
+        return 0
+    }
+    let ids: Vec<str> = []
+    for k in s.writers.keys_view() {
+        ids.push(k.clone())
+    }
+    let total_chunks: i64 = 0
+    for i in 0u64..ids.len() {
+        let id = ids[i].clone()
+        let w = match s.writers.remove(id) {
+            .Some(ws) => ws,
+            .None => continue,
+        }
+        if w.closed {
+            s.writers.insert(id, w)
+            continue
+        }
+        // Checkpoint demotes back to plain and releases the encoder (ADR-21)
+        w.promoted = false
+        let seal_res: Result<(), LogStoreError> = if w.chunk_raw > 0 {
+            try { rotate_writer_chunk(mut s, mut w)? }
+        } else {
+            if w.fd >= 0 && !w.plain {
+                start_chunk_stream(mut w, false)
+            }
+            .Ok(())
+        }
+        if seal_res is .Err(_) {
+            s.writers.insert(id, w)
+            continue
+        }
+        let through = w.chunk - 1
+        if through <= 0 || w.idx.chunks.is_empty() {
+            s.writers.insert(id, w)
+            continue
+        }
+        // Archive sealed chunks up to `through` in bounded batches
+        loop {
+            let pending: Vec<minicrond.logdb.Chunk> = []
+            let moves: Vec<MovedChunk> = []
+            let bsize: i64 = 0
+            let at_us = now_us(s)
+            for ci in 0u64..w.idx.chunks.len() {
+                let m = w.idx.chunks[ci]
+                if m.number > through || pending.len() >= DEFAULT_ARCHIVE_BATCH_CHUNKS {
+                    break
+                }
+                let p = chunk_file_path(w.base, m.number)
+                if !m.plain && m.bytes >= s.file_chunk_min {
+                    pending.push(minicrond.logdb.Chunk {
+                        number: m.number,
+                        first_seq: m.first,
+                        last_seq: m.last,
+                        raw_bytes: m.raw,
+                        archived_us: at_us,
+                        blob: [],
+                        file_bytes: m.bytes,
+                    })
+                    moves.push(MovedChunk { number: m.number, src: p })
+                    continue
+                }
+                if !pending.is_empty() && bsize + m.bytes > DEFAULT_ARCHIVE_BATCH_BYTES {
+                    break
+                }
+                let raw_blob = match (try { std.sys.Fs.read(p)? }) {
+                    .Ok(b) => b,
+                    .Err(_) => break,
+                }
+                let blob = archive_blob(mut s, m, move raw_blob)
+                bsize = bsize + blob.len().to_i64()
+                pending.push(minicrond.logdb.Chunk {
+                    number: m.number,
+                    first_seq: m.first,
+                    last_seq: m.last,
+                    raw_bytes: m.raw,
+                    archived_us: at_us,
+                    blob,
+                    file_bytes: 0,
+                })
+            }
+            if pending.is_empty() {
+                break
+            }
+            let sync_r = try { classify_and_sync_moves(mut s, mut moves)? }
+            if sync_r is .Err(_) {
+                break
+            }
+            let put_r: Result<(), minicrond.logdb.LogDbError> = match s.db {
+                .Some(db) => try { db.put_chunks(w.run_id, w.job, w.kind, at_us, at_us, pending.view_of())? },
+                .None => .Ok(()),
+            }
+            if put_r is .Err(_) {
+                break
+            }
+            let place_r = try { place_committed_files(mut s, w.run_id, w.job, w.kind, at_us, pending.view_of(), moves.view_of())? }
+            if place_r is .Err(_) {
+                break
+            }
+            let removed: u64 = 0u64
+            for pi in 0u64..pending.len() {
+                if (try { remove_file_checked(chunk_file_path(w.base, pending[pi].number))? }) is .Err(_) {
+                    break
+                }
+                w.buffered = w.buffered - pending[pi].raw_bytes
+                removed = removed + 1u64
+                total_chunks = total_chunks + 1
+            }
+            if removed > 0u64 {
+                let kept: Vec<ChunkMeta> = []
+                for k in removed..w.idx.chunks.len() {
+                    kept.push(w.idx.chunks[k].clone())
+                }
+                w.idx.chunks = kept
+                let _ = try { write_index_file_sync(mut s, mut w, true)? }
+            }
+            if w.idx.chunks.is_empty() || w.idx.chunks[0u64].number > through || removed == 0u64 {
+                break
+            }
+        }
+        s.writers.insert(id, w)
+    }
+    total_chunks
+}
+
+priv fn flush_group_sync_locked(mut s: LogStoreInner) needs { std.sys.Fs, minicrond.posix.Raw } {
+    // 1. Archive-on-group-sync (ADR-22): ask archiver first so committed & removed
+    // buffers are dropped from sealed_syncs and NEVER fsynced.
+    let _ = try { archive_pending_locked(mut s)? }
+
+    // 2. Fsync remaining dirty active writers
+    let dirty_ids: Vec<str> = []
+    for k in s.dirty.keys_view() {
+        dirty_ids.push(k.clone())
+    }
+    s.dirty = Map.new()
+    for i in 0u64..dirty_ids.len() {
+        let id = dirty_ids[i].clone()
+        if s.writers.remove(id) is .Some(w) {
+            let _ = try { sync_writer_fd(mut s, mut w)? }
+            s.writers.insert(id, w)
+        }
+    }
+
+    // 3. Fsync remaining deferred sealed chunks & indexes, then dirs once
+    let sealed = std.mem.replace(mut s.sealed_syncs, [])
+    if sealed.is_empty() {
+        return
+    }
+    let files: Vec<str> = []
+    let seen_files: Map<str, bool> = Map.new()
+    let dirs: Map<str, bool> = Map.new()
+    for i in 0u64..sealed.len() {
+        let c = sealed[i]
+        if !c.dir.is_empty() {
+            dirs.insert(c.dir.clone(), true)
+        }
+        if !c.path.is_empty() && !seen_files.contains(c.path) {
+            seen_files.insert(c.path.clone(), true)
+            files.push(c.path.clone())
+        }
+        if !c.index_path.is_empty() && !seen_files.contains(c.index_path) {
+            seen_files.insert(c.index_path.clone(), true)
+            files.push(c.index_path.clone())
+        }
+    }
+    for i in 0u64..files.len() {
+        let fp = files[i]
+        let synced = match (try { fsync_file_path(mut s, fp)? }) {
+            .Ok(ok) => ok,
+            .Err(_) => {
+                s.sync_failures = s.sync_failures + 1
+                false
+            },
+        }
+        let _ = s.unsynced_seals.remove(fp)
+        if synced {
+            if (try { std.path.parent(fp)? }) is .Ok(par) {
+                dirs.insert(par, true)
+            }
+        }
+    }
+    for d in dirs.keys_view() {
+        let dr = try { fsync_dir_checked(mut s, d)? }
+        if dr is .Err(_) {
+            s.sync_failures = s.sync_failures + 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quarantine & Disk Budget (ADR-10)
+// ---------------------------------------------------------------------------
+
+priv fn dir_regular_bytes(dir: str) -> i64 needs { std.sys.Fs } {
+    let entries = match (try { std.sys.Fs.list(dir)? }) {
+        .Ok(e) => e,
+        .Err(_) => return 0,
+    }
+    let total: i64 = 0
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        match e.kind {
+            std.sys.FileKind.File => {
+                if (try { std.sys.Fs.stat(std.path.join(dir, e.name))? }) is .Ok(st) {
+                    total = total + st.len.to_i64()
+                }
+            },
+            _ => {},
+        }
+    }
+    total
+}
+
+priv fn list_quarantine_entries(qdir: str) -> Vec<QuarantineEntry> needs { std.sys.Fs } {
+    let entries = match (try { std.sys.Fs.list(qdir)? }) {
+        .Ok(e) => e,
+        .Err(_) => return [],
+    }
+    let out: Vec<QuarantineEntry> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let p = std.path.join(qdir, e.name)
+        let st = match (try { std.sys.Fs.stat(p)? }) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        let sz: i64 = match e.kind {
+            std.sys.FileKind.Dir => dir_regular_bytes(p),
+            std.sys.FileKind.File => st.len.to_i64(),
+            _ => 0,
+        }
+        out.push(QuarantineEntry {
+            name: e.name.clone(),
+            path: p,
+            size: sz,
+            mod_us: st.modified.ns / 1000,
+        })
+    }
+    out.sort_by({ a, b =>
+        if a.mod_us < b.mod_us {
+            Ordering.Less
+        } else if a.mod_us > b.mod_us {
+            Ordering.Greater
+        } else if a.name < b.name {
+            Ordering.Less
+        } else if a.name > b.name {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    out
+}
+
+priv fn measure_disk_usage_locked(s: LogStoreInner) -> DiskUsage needs { std.sys.Fs, minicrond.posix.Raw } {
+    let u = DiskUsage { measured_at_us: now_us(s) }
+    if s.db is .Some(db) {
+        let (db_sz, wal_sz): (i64, i64) = db.file_bytes() catch { _ => (0, 0) }
+        u.archive_bytes = db_sz + wal_sz + db.chunk_file_bytes()
+        u.archive_wal_bytes = wal_sz
+    }
+    let qlist = list_quarantine_entries(std.path.join(s.root, QUARANTINE_DIR))
+    for i in 0u64..qlist.len() {
+        let q = qlist[i]
+        u.quarantine_bytes = u.quarantine_bytes + q.size
+        u.quarantine_entries = u.quarantine_entries + 1
+        if u.quarantine_oldest_us == 0 || q.mod_us < u.quarantine_oldest_us {
+            u.quarantine_oldest_us = q.mod_us
+        }
+    }
+    let runs = list_buffers(s.root, true) catch { _ => [] }
+    for i in 0u64..runs.len() {
+        let r = runs[i]
+        if s.writers.contains(r.id) {
+            u.hot_bytes = u.hot_bytes + r.bytes
+            u.hot_runs = u.hot_runs + 1
+        } else {
+            u.sealed_bytes = u.sealed_bytes + r.bytes
+            u.sealed_runs = u.sealed_runs + 1
+        }
+    }
+    u
+}
+
+priv fn clamp_u64_to_i64(v: u64) -> i64 {
+    let cap: u64 = 4_611_686_018_427_387_904u64
+    if v > cap { cap.to_i64() } else { v.to_i64() }
+}
+
+priv fn probe_fs(s: LogStoreInner, p: DiskPolicy, mut st: DiskStatus) needs { minicrond.posix.Raw } {
+    st.checked_at_us = now_us(s)
+    st.budget_bytes = p.budget_bytes
+    let dir = if p.dir.is_empty() { s.root.clone() } else { p.dir.clone() }
+    let (avail, total, err_str) = match s.statvfs_override {
+        .Some((av, tot)) => (av, tot, ""),
+        .None => match (try { minicrond.posix.statvfs_path(dir)? }) {
+            .Ok(info) => (info.avail_bytes, info.total_bytes, ""),
+            .Err(e) => (0u64, 0u64, "statvfs errno=${e.code}"),
+        },
+    }
+    if !err_str.is_empty() {
+        st.statfs_error = err_str
+        st.free_bytes = 0u64
+        st.total_bytes = 0u64
+        st.min_free_bytes = p.min_free_bytes
+        return
+    }
+    st.statfs_error = ""
+    st.free_bytes = avail
+    st.total_bytes = total
+    st.min_free_bytes = p.min_free_bytes
+    let limit = clamp_u64_to_i64(total) / FREE_MAX_SHARE
+    if st.min_free_bytes > limit {
+        st.min_free_bytes = limit
+    }
+}
+
+priv fn evaluate_pressure(p: DiskPolicy, st: DiskStatus) -> (bool, i64) {
+    let trigger = false
+    let want: i64 = 0
+    if st.min_free_bytes > 0 && st.statfs_error.is_empty() && clamp_u64_to_i64(st.free_bytes) < st.min_free_bytes {
+        trigger = true
+        let target = st.min_free_bytes + st.min_free_bytes / FREE_LOW_DIVISOR
+        let need = target - clamp_u64_to_i64(st.free_bytes)
+        if need > want {
+            want = need
+        }
+    }
+    if p.budget_bytes > 0 {
+        let used = st.usage.log_bytes()
+        let high = (p.budget_bytes / 100) * BUDGET_HIGH_PERCENT
+        if used > high {
+            trigger = true
+            let low = (p.budget_bytes / 100) * BUDGET_LOW_PERCENT
+            let need = used - low
+            if need > want {
+                want = need
+            }
+        }
+    }
+    (trigger, want)
+}
+
+priv fn build_protected_runs(s: LogStoreInner) -> Map<str, i64> needs { std.sys.Fs } {
+    let protected: Map<str, i64> = Map.new()
+    for k in s.writers.keys_view() {
+        let id = k.clone()
+        let keep_from: i64 = match s.db {
+            .Some(db) => {
+                match (try { db.tail_start(id, s.active_tail_bytes)? }) {
+                    .Ok(.Some(num)) => num,
+                    .Ok(.None) => 0,
+                    .Err(_) => 0,
+                }
+            },
+            .None => 0,
+        }
+        protected.insert(id, keep_from)
+    }
+    protected
+}
+
+priv fn prune_sealed_buffers(mut s: LogStoreInner, want: i64) -> (i64, i64) needs { std.sys.Fs } {
+    let listed = list_buffers(s.root, true) catch { _ => return (0, 0) }
+    let candidates: Vec<RunFiles> = []
+    for i in 0u64..listed.len() {
+        let r = listed[i]
+        if !s.writers.contains(r.id) {
+            candidates.push(r.clone())
+        }
+    }
+    candidates.sort_by({ a, b =>
+        if a.mod_us < b.mod_us {
+            Ordering.Less
+        } else if a.mod_us > b.mod_us {
+            Ordering.Greater
+        } else if a.id < b.id {
+            Ordering.Less
+        } else if a.id > b.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    let runs_deleted: i64 = 0
+    let bytes_freed: i64 = 0
+    let removed_bases: Map<str, bool> = Map.new()
+    for i in 0u64..candidates.len() {
+        if bytes_freed >= want {
+            break
+        }
+        let c = candidates[i]
+        let base = base_path(s.root, c.id)
+        if (try { remove_run_buffer(base, c.chunks.view_of())? }) is .Ok(_) {
+            runs_deleted = runs_deleted + 1
+            bytes_freed = bytes_freed + c.bytes
+            removed_bases.insert(base, true)
+            if s.sealed_images.remove(c.id) is .Some(img) {
+                s.sealed_image_bytes = s.sealed_image_bytes - img.image.len().to_i64()
+            }
+        }
+    }
+    drop_deferred_seals(mut s, removed_bases)
+    (runs_deleted, bytes_freed)
+}
+
+priv fn check_disk_budget_locked(mut s: LogStoreInner) -> DiskStatus needs { std.sys.Fs, minicrond.posix.Raw } {
+    let p = match s.disk_policy {
+        .Some(pol) => pol.clone(),
+        .None => return s.disk_status.clone(),
+    }
+    let st = s.disk_status.clone()
+    st.enabled = true
+    st.pressure = false
+    st.insufficient = false
+    st.passes = st.passes + 1
+    probe_fs(s, p, mut st)
+
+    let headroom_low = st.min_free_bytes > 0 && st.statfs_error.is_empty() && clamp_u64_to_i64(st.free_bytes) < st.min_free_bytes
+    if !headroom_low && p.budget_bytes <= 0 {
+        s.disk_status = st.clone()
+        return st
+    }
+
+    st.usage = measure_disk_usage_locked(s)
+    let (trigger, want) = evaluate_pressure(p, st)
+    if !trigger {
+        s.disk_status = st.clone()
+        return st
+    }
+    st.pressure = true
+    st.pressure_passes = st.pressure_passes + 1
+
+    // Stage 1: prune oldest archived chunks (protecting active writers' tail)
+    if s.db is .Some(db) {
+        let protected = build_protected_runs(s)
+        if (try { db.prune_oldest_detailed(want, protected)? }) is .Ok(pr) {
+            if pr.chunks > 0 {
+                let _ = try { db.compact()? }
+                st.pruned_runs = st.pruned_runs + pr.runs
+                st.pruned_chunks = st.pruned_chunks + pr.chunks
+                st.pruned_bytes = st.pruned_bytes + pr.bytes
+                st.last_pruned_at_us = now_us(s)
+            }
+        }
+    }
+
+    probe_fs(s, p, mut st)
+    st.usage = measure_disk_usage_locked(s)
+    let (trigger2, want2) = evaluate_pressure(p, st)
+
+    // Stage 2: delete oldest sealed buffers of completed runs (never quarantine or hot writers)
+    if trigger2 {
+        let (rdel, bdel) = prune_sealed_buffers(mut s, want2)
+        if rdel > 0 {
+            st.sealed_runs_deleted = st.sealed_runs_deleted + rdel
+            st.sealed_bytes_deleted = st.sealed_bytes_deleted + bdel
+            st.last_pruned_at_us = now_us(s)
+        }
+        probe_fs(s, p, mut st)
+        st.usage = measure_disk_usage_locked(s)
+        let (trigger3, _) = evaluate_pressure(p, st)
+        st.insufficient = trigger3
+    } else {
+        st.insufficient = false
+    }
+    if st.insufficient {
+        st.insufficient_passes = st.insufficient_passes + 1
+    }
+    s.disk_status = st.clone()
+    st
+}
+
+// ---------------------------------------------------------------------------
+// Merged Reader (archive DB + external file chunks + sealed & live buffers)
+// ---------------------------------------------------------------------------
+
+priv fn consume_zstd_chunk_bytes(
+    blob: [u8],
+    limit: u64,
+    max_bytes: u64,
+    mut last_seq: u64,
+    mut resp_bytes: u64,
+    mut out: Vec<Frame>,
+) -> bool {
+    if blob.len == 0u64 {
+        return true
+    }
+    let dec = std.compress.zstd.Decoder.with_options(zstd_decode_opts())
+    let raw: Vec<u8> = []
+    let _ = try { dec.push(blob, mut raw)? }
+    let _ = try { dec.finish_reuse(mut raw)? }
+    let data = raw.view_of()
+    let pos: u64 = 0u64
+    while pos < data.len {
+        if data.len - pos < HEADER_LEN {
+            return true
+        }
+        let ver = data[pos]
+        if ver != VERSION {
+            return true
+        }
+        let stream = data[pos + 1u64]
+        let flags = data[pos + 2u64]
+        let seq = std.bytes.load_u64_be(data, pos + 4u64)
+        let ts = std.bytes.load_u64_be(data, pos + 12u64).to_i64()
+        let plen = std.bytes.load_u32_be(data, pos + 20u64).to_u64()
+        if plen > MAX_FRAME_PAYLOAD {
+            return true
+        }
+        let body_start = pos + HEADER_LEN
+        if data.len - body_start < plen {
+            return true
+        }
+        pos = body_start + plen
+        if seq <= last_seq {
+            continue
+        }
+        let fbytes = HEADER_LEN + plen
+        // Always admit at least 1 frame even if > max_bytes
+        if !out.is_empty() && resp_bytes + fbytes > max_bytes {
+            return false
+        }
+        let payload = vec_from_slice(data[body_start..(body_start + plen)])
+        out.push(Frame {
+            sequence: seq,
+            timestamp_us: ts,
+            stream,
+            flags,
+            payload,
+        })
+        resp_bytes = resp_bytes + fbytes
+        last_seq = seq
+        if out.len() >= limit || resp_bytes >= max_bytes {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_page_locked(
+    s: LogStoreInner,
+    run_id: str,
+    after_seq: u64,
+    limit_in: i64,
+    max_bytes_in: i64,
+) -> Vec<Frame> needs { std.sys.Fs } fails { LogStoreError } {
+    if !valid_run_id(run_id) {
+        fail LogStoreError { message: "invalid log run id $run_id" }
+    }
+    let lim = if limit_in < 1 {
+        1u64
+    } else if limit_in > 5000 {
+        5000u64
+    } else {
+        limit_in.to_u64()
+    }
+    let max_b: u64 = if max_bytes_in <= 0 {
+        16_777_216u64
+    } else {
+        max_bytes_in.to_u64()
+    }
+    let out: Vec<Frame> = []
+    let last_seq = after_seq
+    let resp_bytes: u64 = 0u64
+    let base = base_path(s.root, run_id)
+
+    // 1. Archived chunks from logdb (one chunk seek at a time)
+    if s.db is .Some(db) {
+        let cursor = after_seq
+        loop {
+            let chunk_opt = db.next_chunk_after(run_id, cursor) catch {
+                e => fail LogStoreError { message: "read archived chunk: ${e.message}", is_db_error: true }
+            }
+            let c = match move chunk_opt {
+                .Some(ch) => ch,
+                .None => break,
+            }
+            let keep_going = true
+            if c.file_bytes > 0 {
+                // Commit-before-rename: try log-archive path first, fall back to buffer path
+                let ap = db.chunk_path(run_id, c.number)
+                let bytes_opt: Option<Vec<u8>> = match (try { std.sys.Fs.read(ap)? }) {
+                    .Ok(b) => .Some(b),
+                    .Err(e) => match e.kind {
+                        std.sys.IoKind.NotFound => match (try { std.sys.Fs.read(chunk_file_path(base, c.number))? }) {
+                            .Ok(b2) => .Some(b2),
+                            .Err(e2) => match e2.kind {
+                                std.sys.IoKind.NotFound => .None,
+                                _ => {
+                                    let msg = e2.kind.message()
+                                    fail LogStoreError { message: "read fallback file chunk: $msg" }
+                                },
+                            },
+                        },
+                        _ => {
+                            let msg = e.kind.message()
+                            fail LogStoreError { message: "read archive file chunk: $msg" }
+                        },
+                    },
+                }
+                if bytes_opt is .Some(b) {
+                    keep_going = consume_zstd_chunk_bytes(b.view_of(), lim, max_b, mut last_seq, mut resp_bytes, mut out)
+                }
+            } else {
+                keep_going = consume_zstd_chunk_bytes(c.blob.view_of(), lim, max_b, mut last_seq, mut resp_bytes, mut out)
+            }
+            if !keep_going {
+                return out
+            }
+            if c.last_seq > cursor {
+                cursor = c.last_seq
+            } else {
+                break
+            }
+        }
+    }
+
+    // 2. Buffer files (sealed + active written-through chunk)
+    let (entries, idx_opt) = buffer_chunks(base, [])?
+    let sealed_last: Map<i64, u64> = Map.new()
+    if after_seq > 0u64 && entries.len() > 1u64 {
+        if idx_opt is .Some(idx) {
+            for i in 0u64..idx.chunks.len() {
+                let cm = idx.chunks[i]
+                if cm.number > 0 && cm.first > 0u64 && cm.last >= cm.first {
+                    sealed_last.insert(cm.number, cm.last)
+                }
+            }
+        }
+    }
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        if sealed_last.get_view(entry.number) is .Some(sl) {
+            if sl <= after_seq {
+                continue
+            }
+        }
+        let data = match (try { std.sys.Fs.read(entry.path)? }) {
+            .Ok(b) => b,
+            .Err(e) => match e.kind {
+                std.sys.IoKind.NotFound => continue,
+                _ => {
+                    let msg = e.kind.message()
+                    fail LogStoreError { message: "read buffer chunk ${entry.path}: $msg" }
+                },
+            },
+        }
+        let keep_going = consume_zstd_chunk_bytes(data.view_of(), lim, max_b, mut last_seq, mut resp_bytes, mut out)
+        if !keep_going {
+            return out
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Public LogStore & LogWriter API
+// ---------------------------------------------------------------------------
+
+pub fn LogStore.open(data_dir: str, move db: Option<minicrond.logdb.LogDb>) -> LogStore needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    let logs_dir = std.path.join(data_dir, LOGS_DIR_NAME)
+    let mk_res = try { std.sys.Fs.make_dir_all(logs_dir)? }
+    if mk_res is .Err(e) {
+        match move db {
+            .Some(d) => d.close(),
+            .None => {},
+        }
+        let msg = e.kind.message()
+        fail LogStoreError { message: "create logs dir $logs_dir: $msg" }
+    }
+    let _ = try minicrond.posix.chmod_path(logs_dir, 0o700u32)
+
+    let inner = LogStoreInner {
+        root: logs_dir.clone(),
+        db: move db,
+        writers: Map.new(),
+        dirty: Map.new(),
+        sealed_syncs: [],
+        unsynced_seals: Map.new(),
+        started_us: minicrond.posix.Raw.now_unix_us(),
+        frame_sync: false,
+        sync_interval_us: DEFAULT_SYNC_INTERVAL_US,
+        sync_max_dirty: DEFAULT_SYNC_MAX_DIRTY,
+        plain_limit: DEFAULT_PLAIN_LIMIT,
+        chunk_limit: DEFAULT_CHUNK_LIMIT,
+        file_chunk_min: DEFAULT_FILE_CHUNK_MIN,
+        active_tail_bytes: DEFAULT_ACTIVE_TAIL_BYTES,
+        archive_queue: [],
+        archive_queued: Map.new(),
+        archive_overflow: false,
+        archive_overflow_total: 0,
+        sealed_images: Map.new(),
+        sealed_image_bytes: 0,
+        orphan_failures: Map.new(),
+        archive_enc: std.compress.zstd.Encoder.with_options(zstd_encode_opts()),
+        disk_policy: .None,
+        disk_status: DiskStatus {},
+        statvfs_override: .None,
+        capture_failures: 0,
+        dropped_frames: 0,
+        dropped_bytes: 0,
+        sync_failures: 0,
+        fsync_count: 0,
+        archived_from_image: 0,
+        quarantine_purged_entries: 0,
+        quarantine_purged_bytes: 0,
+        now_override_us: .None,
+    }
+    LogStore {
+        inner: std.sync.Shared.new_mutex(move inner),
+        root: logs_dir,
+    }
+}
+
+pub fn LogStore.open_with_db(data_dir: str, sync_mode: str = "full") -> LogStore needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    let db = minicrond.logdb.LogDb.open(data_dir, sync_mode) catch {
+        e => fail LogStoreError { message: e.message, is_db_error: true }
+    }
+    let db_opt: Option<minicrond.logdb.LogDb> = .Some(move db)
+    LogStore.open(data_dir, move db_opt)?
+}
+
+pub fn LogStore.share(store: LogStore) -> LogStore {
+    LogStore {
+        inner: store.inner.share(),
+        root: store.root.clone(),
+    }
+}
+
+pub fn LogStore.close(move store: LogStore) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let LogStore { inner: store_inner, .. } = move store
+    std.sync.Shared.release_mutex_with(move store_inner, { move inner =>
+        // Close any open writers and flush group sync + pending archive on final release
+        let ids: Vec<str> = []
+        for k in inner.writers.keys_view() {
+            ids.push(k.clone())
+        }
+        for i in 0u64..ids.len() {
+            let id = ids[i]
+            if inner.writers.remove(id) is .Some(w) {
+                if !w.closed {
+                    w.closed = true
+                    w.idx.is_final = true
+                    w.idx.open = 0
+                    let _ = try { finish_writer_chunk(mut inner, mut w)? }
+                }
+                if w.fd >= 0 {
+                    let _ = minicrond.posix.Raw.fd_close(w.fd)
+                }
+            }
+        }
+        flush_group_sync_locked(mut inner)
+        let LogStoreInner { db, .. } = move inner
+        match move db {
+            .Some(d) => d.close(),
+            .None => {},
+        }
+    })
+}
+
+pub fn LogStore.set_frame_sync(store: LogStore, enabled: bool) {
+    store.inner.with_mutex({ s =>
+        s.frame_sync = enabled
+    })
+}
+
+pub fn LogStore.set_group_sync(store: LogStore, interval_us: i64, max_dirty: i64) {
+    store.inner.with_mutex({ s =>
+        s.sync_interval_us = if interval_us > 0 { interval_us } else { DEFAULT_SYNC_INTERVAL_US }
+        s.sync_max_dirty = if max_dirty > 0 { max_dirty } else { DEFAULT_SYNC_MAX_DIRTY }
+    })
+}
+
+pub fn LogStore.set_limits(store: LogStore, plain_limit: i64, chunk_limit: i64, file_chunk_min: i64, active_tail_bytes: i64) {
+    store.inner.with_mutex({ s =>
+        if plain_limit > 0 { s.plain_limit = plain_limit }
+        if chunk_limit > 0 { s.chunk_limit = chunk_limit }
+        if file_chunk_min > 0 { s.file_chunk_min = file_chunk_min }
+        if active_tail_bytes > 0 { s.active_tail_bytes = active_tail_bytes }
+    })
+}
+
+pub fn LogStore.set_disk_policy(store: LogStore, policy: Option<DiskPolicy>) {
+    store.inner.with_mutex({ s =>
+        s.disk_policy = policy.clone()
+    })
+}
+
+pub fn LogStore.set_statvfs_override(store: LogStore, ov: Option<(u64, u64)>) {
+    store.inner.with_mutex({ s =>
+        s.statvfs_override = ov
+    })
+}
+
+pub fn LogStore.set_now_override(store: LogStore, now_opt: Option<i64>) {
+    store.inner.with_mutex({ s =>
+        s.now_override_us = now_opt
+    })
+}
+
+pub fn LogStore.open_writer(
+    store: LogStore,
+    run_id: str,
+    job: str,
+    kind: str,
+    log_max_mib: i64 = DEFAULT_LOG_MAX_MIB,
+    log_on_full: str = "drop_old",
+    max_line_bytes: i64 = 0,
+) -> LogWriter needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    let max_bytes = if log_max_mib > 0 {
+        log_max_mib * 1_048_576
+    } else {
+        DEFAULT_LOG_MAX_MIB * 1_048_576
+    }
+    let opts = WriterOptions {
+        max_bytes,
+        max_line_bytes,
+        drop_new: log_on_full == "drop_new",
+    }
+    store.open_writer_with_options(run_id, job, kind, opts)?
+}
+
+pub fn LogStore.open_writer_with_options(
+    store: LogStore,
+    run_id: str,
+    job: str,
+    kind: str,
+    opts: WriterOptions,
+) -> LogWriter needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    if !valid_run_id(run_id) {
+        fail LogStoreError { message: "invalid log run id $run_id" }
+    }
+    store.inner.with_mutex({ s =>
+        let w = WriterState {
+            run_id: run_id.clone(),
+            job: job.clone(),
+            kind: kind.clone(),
+            base: base_path(s.root, run_id),
+            max_bytes: opts.max_bytes,
+            max_line: opts.max_line_bytes,
+            drop_new: opts.drop_new,
+            frame_sync: s.frame_sync,
+        }
+        rotate_writer_chunk(mut s, mut w)?
+        s.writers.insert(run_id.clone(), w)
+    })
+    LogWriter { store: store.share(), run_id: run_id.clone() }
+}
+
+pub fn LogStore.open_degraded_writer(
+    store: LogStore,
+    run_id: str,
+    job: str,
+    kind: str,
+    opts: WriterOptions,
+    cause: str,
+) -> LogWriter needs { minicrond.posix.Raw } {
+    store.inner.with_mutex({ s =>
+        let w = WriterState {
+            run_id: run_id.clone(),
+            job: job.clone(),
+            kind: kind.clone(),
+            base: base_path(s.root, run_id),
+            max_bytes: opts.max_bytes,
+            max_line: opts.max_line_bytes,
+            drop_new: opts.drop_new,
+            frame_sync: s.frame_sync,
+        }
+        enter_degraded(mut s, mut w, cause)
+        s.writers.insert(run_id.clone(), w)
+    })
+    LogWriter { store: store.share(), run_id: run_id.clone() }
+}
+
+pub fn LogStore.write_line(
+    store: LogStore,
+    run_id: str,
+    stream: u8,
+    payload: [u8],
+    flags: u8 = 0u8,
+) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    store.inner.with_mutex({ s =>
+        let w = match s.writers.remove(run_id) {
+            .Some(ws) => ws,
+            .None => fail LogStoreError { message: "log writer not active: $run_id" },
+        }
+        let r = try { capture_writer_line(mut s, mut w, stream, payload, flags, true)? }
+        s.writers.insert(run_id.clone(), w)
+        if r is .Err(e) {
+            fail e
+        }
+    })
+}
+
+pub fn LogStore.write_lines_batch(
+    store: LogStore,
+    run_id: str,
+    stream: u8,
+    lines: [Vec<u8>],
+    flags: [u8],
+) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    if lines.len == 0u64 {
+        return
+    }
+    store.inner.with_mutex({ s =>
+        let w = match s.writers.remove(run_id) {
+            .Some(ws) => ws,
+            .None => fail LogStoreError { message: "log writer not active: $run_id" },
+        }
+        let batched: i64 = 0
+        let batch_cap = std.num.min(16_384, s.sync_max_dirty)
+        let err_out: Option<LogStoreError> = .None
+        for i in 0u64..lines.len {
+            let line = lines[i]
+            let fl: u8 = if i < flags.len { flags[i] } else { 0u8 }
+            batched = batched + (HEADER_LEN + line.len()).to_i64()
+            let is_last = i + 1u64 == lines.len
+            let do_flush = is_last || batched >= batch_cap
+            if do_flush {
+                batched = 0
+            }
+            let r = try { capture_writer_line(mut s, mut w, stream, line.view_of(), fl, do_flush)? }
+            if r is .Err(e) {
+                err_out = .Some(e)
+                break
+            }
+        }
+        s.writers.insert(run_id.clone(), w)
+        if err_out is .Some(e) {
+            fail e
+        }
+    })
+}
+
+pub fn LogStore.write_system(
+    store: LogStore,
+    run_id: str,
+    msg: str,
+    flags: u8 = 0u8,
+) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    let mb = std.bytes.of_str(msg)
+    store.inner.with_mutex({ s =>
+        let w = match s.writers.remove(run_id) {
+            .Some(ws) => ws,
+            .None => fail LogStoreError { message: "log writer not active: $run_id" },
+        }
+        let r = try { write_writer_frame(mut s, mut w, STREAM_SYSTEM, mb.view_of(), flags, true)? }
+        match r {
+            .Ok(need_sync) => {
+                let sync_r: Result<(), LogStoreError> = if need_sync {
+                    try { sync_writer_fd(mut s, mut w)? }
+                } else {
+                    .Ok(())
+                }
+                let fsync_strict = w.frame_sync
+                s.writers.insert(run_id.clone(), w)
+                if sync_r is .Err(se) && fsync_strict {
+                    fail se
+                }
+            },
+            .Err(e) => {
+                s.writers.insert(run_id.clone(), w)
+                fail e
+            },
+        }
+    })
+}
+
+pub fn LogStore.flush_to_os(store: LogStore, run_id: str) needs { minicrond.posix.Raw } fails { LogStoreError } {
+    store.inner.with_mutex({ s =>
+        let w = match s.writers.remove(run_id) {
+            .Some(ws) => ws,
+            .None => return,
+        }
+        let r: Result<bool, LogStoreError> = if w.pend_frames > 0 && !w.closed {
+            try { flush_writer_to_os(mut s, mut w, 0)? }
+        } else {
+            .Ok(false)
+        }
+        match r {
+            .Ok(need_sync) => {
+                if need_sync {
+                    let _ = try { sync_writer_fd(mut s, mut w)? }
+                }
+                s.writers.insert(run_id.clone(), w)
+            },
+            .Err(e) => {
+                enter_degraded(mut s, mut w, e.message)
+                s.writers.insert(run_id.clone(), w)
+            },
+        }
+    })
+}
+
+pub fn LogStore.writer_sequence(store: LogStore, run_id: str) -> u64 {
+    store.inner.with_mutex({ s =>
+        match s.writers.get_view(run_id) {
+            .Some(w) => w.seq,
+            .None => 0u64,
+        }
+    })
+}
+
+pub fn LogStore.writer_stats(store: LogStore, run_id: str) -> (i64, bool) {
+    store.inner.with_mutex({ s =>
+        match s.writers.get_view(run_id) {
+            .Some(w) => (w.total, w.truncated),
+            .None => (0, false),
+        }
+    })
+}
+
+pub fn LogStore.writer_is_plain(store: LogStore, run_id: str) -> bool {
+    store.inner.with_mutex({ s =>
+        match s.writers.get_view(run_id) {
+            .Some(w) => w.plain && w.enc.is_none(),
+            .None => false,
+        }
+    })
+}
+
+pub fn LogStore.writer_capture_status(store: LogStore, run_id: str) -> CaptureStatus {
+    store.inner.with_mutex({ s =>
+        match s.writers.get_view(run_id) {
+            .Some(w) => CaptureStatus {
+                degraded: w.degraded,
+                dropped_frames: w.dropped_frames,
+                dropped_bytes: w.dropped_bytes,
+                sync_failures: w.sync_failures,
+                error: w.degraded_err.clone(),
+            },
+            .None => CaptureStatus {},
+        }
+    })
+}
+
+pub fn LogStore.seal_run(store: LogStore, run_id: str) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    store.inner.with_mutex({ s =>
+        let w = match s.writers.remove(run_id) {
+            .Some(ws) => ws,
+            .None => return,
+        }
+        if w.degraded {
+            let _ = recover_writer_locked(mut s, mut w)
+        }
+        w.closed = true
+        w.idx.is_final = true
+        w.idx.open = 0
+        let fin_res = try { finish_writer_chunk(mut s, mut w)? }
+        let _ = s.dirty.remove(run_id)
+        if fin_res is .Err(e) {
+            fail e
+        }
+        // Enqueue for background / group-sync archival with optional in-memory plain handoff (<= 8 MiB)
+        if s.db.is_some() {
+            let queued = true
+            if !s.archive_queued.contains(run_id) {
+                if s.archive_queue.len() >= MAX_ARCHIVE_QUEUE {
+                    s.archive_overflow = true
+                    s.archive_overflow_total = s.archive_overflow_total + 1
+                    queued = false
+                } else {
+                    s.archive_queued.insert(run_id.clone(), true)
+                    s.archive_queue.push(run_id.clone())
+                }
+            }
+            if queued && !w.degraded && w.dropped_frames == 0 && w.idx.chunks.len() == 1u64 {
+                let m = w.idx.chunks[0u64]
+                if m.plain && m.number == w.chunk && w.plain_out == w.plain_img.len() {
+                    let img_len = w.plain_img.len().to_i64()
+                    if !s.sealed_images.contains(run_id) && s.sealed_image_bytes + img_len <= DEFAULT_MAX_SEALED_IMAGES {
+                        let img_vec = std.bytes.Bytes.into_vec(move w.plain_img)
+                        s.sealed_image_bytes = s.sealed_image_bytes + img_len
+                        s.sealed_images.insert(run_id.clone(), SealedRunImage {
+                            job: w.job,
+                            kind: w.kind,
+                            meta: m,
+                            image: img_vec,
+                        })
+                    }
+                }
+            }
+        }
+    })
+}
+
+pub fn LogStore.close_run(store: LogStore, run_id: str) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    store.seal_run(run_id)?
+    let _ = store.archive_pending()?
+}
+
+pub fn LogStore.flush_active(store: LogStore) -> i64 needs { std.sys.Fs, minicrond.posix.Raw } {
+    store.inner.with_mutex({ s =>
+        flush_active_locked(mut s)
+    })
+}
+
+pub fn LogStore.flush_group_sync(store: LogStore) needs { std.sys.Fs, minicrond.posix.Raw } {
+    store.inner.with_mutex({ s =>
+        flush_group_sync_locked(mut s)
+    })
+}
+
+pub fn LogStore.archive_pending(store: LogStore) -> i64 needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    store.inner.with_mutex({ s =>
+        archive_pending_locked(mut s)?
+    })
+}
+
+pub fn LogStore.archive_orphans(store: LogStore) -> i64 needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    store.inner.with_mutex({ s =>
+        archive_orphans_locked(mut s)?
+    })
+}
+
+pub fn LogStore.sweep_archive_files(store: LogStore) -> i64 needs { std.sys.Fs } fails { LogStoreError } {
+    store.inner.with_mutex({ s =>
+        let files_dir = match s.db {
+            .Some(db) => db.files_dir_path(),
+            .None => return 0,
+        }
+        let entries = match (try { std.sys.Fs.list(files_dir)? }) {
+            .Ok(e) => e,
+            .Err(e) => match e.kind {
+                std.sys.IoKind.NotFound => return 0,
+                _ => {
+                    let msg = e.kind.message()
+                    fail LogStoreError { message: "list archive files dir: $msg" }
+                },
+            },
+        }
+        let removed: i64 = 0
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            match e.kind {
+                std.sys.FileKind.Dir => {},
+                _ => continue,
+            }
+            let run_id = e.name
+            if s.writers.contains(run_id) {
+                continue
+            }
+            let keep_nums = match s.db {
+                .Some(db) => db.file_chunks(run_id) catch { _ => continue },
+                .None => continue,
+            }
+            let keep: Map<i64, bool> = Map.new()
+            for ki in 0u64..keep_nums.len() {
+                keep.insert(keep_nums[ki], true)
+            }
+            let rdir = std.path.join(files_dir, run_id)
+            let files = match (try { std.sys.Fs.list(rdir)? }) {
+                .Ok(fl) => fl,
+                .Err(_) => continue,
+            }
+            for fi in 0u64..files.len() {
+                let fe = files[fi]
+                if !fe.name.ends_with(".zst") || fe.name.len() <= 4u64 {
+                    continue
+                }
+                let digits = fe.name[0u64..(fe.name.len() - 4u64)]
+                let num = std.num.parse_i64(digits) catch { _ => continue }
+                if num > 0 && !keep.contains(num) {
+                    if (try { std.sys.Fs.remove(std.path.join(rdir, fe.name))? }) is .Ok(_) {
+                        removed = removed + 1
+                    }
+                }
+            }
+            let _ = try std.sys.Fs.remove(rdir)
+        }
+        removed
+    })
+}
+
+pub fn LogStore.purge_quarantine(store: LogStore, keep_for_days: i64, max_size_mib: i64) -> QuarantineResult needs { std.sys.Fs, minicrond.posix.Raw } {
+    let keep_us = if keep_for_days > 0 { keep_for_days * 86_400_000_000 } else { 0 }
+    let max_b = if max_size_mib > 0 { max_size_mib * 1_048_576 } else { 0 }
+    store.inner.with_mutex({ s =>
+        let t = now_us(s)
+        purge_quarantine_locked(mut s, keep_us, max_b, t)
+    })
+}
+
+pub fn LogStore.purge_quarantine_at(store: LogStore, keep_for_us: i64, max_bytes: i64, at_us: i64) -> QuarantineResult needs { std.sys.Fs } {
+    store.inner.with_mutex({ s =>
+        purge_quarantine_locked(mut s, keep_for_us, max_bytes, at_us)
+    })
+}
+
+priv fn purge_quarantine_locked(mut s: LogStoreInner, keep_for_us: i64, max_bytes: i64, at_us: i64) -> QuarantineResult needs { std.sys.Fs } {
+    let res = QuarantineResult {}
+    if keep_for_us <= 0 && max_bytes <= 0 {
+        return res
+    }
+    let list = list_quarantine_entries(std.path.join(s.root, QUARANTINE_DIR))
+    let total: i64 = 0
+    for i in 0u64..list.len() {
+        total = total + list[i].size
+    }
+    let remaining: Vec<QuarantineEntry> = []
+    for i in 0u64..list.len() {
+        let q = list[i]
+        if keep_for_us > 0 && at_us - q.mod_us > keep_for_us {
+            if (try { std.sys.Fs.remove_tree(q.path)? }) is .Ok(_) {
+                res.entries = res.entries + 1
+                res.by_age = res.by_age + 1
+                res.bytes = res.bytes + q.size
+                total = total - q.size
+                continue
+            }
+        }
+        remaining.push(q.clone())
+    }
+    for i in 0u64..remaining.len() {
+        if max_bytes <= 0 || total <= max_bytes {
+            break
+        }
+        let q = remaining[i]
+        if (try { std.sys.Fs.remove_tree(q.path)? }) is .Ok(_) {
+            res.entries = res.entries + 1
+            res.by_bytes = res.by_bytes + 1
+            res.bytes = res.bytes + q.size
+            total = total - q.size
+        }
+    }
+    if res.entries > 0 {
+        s.quarantine_purged_entries = s.quarantine_purged_entries + res.entries
+        s.quarantine_purged_bytes = s.quarantine_purged_bytes + res.bytes
+    }
+    res
+}
+
+pub fn LogStore.read_page(
+    store: LogStore,
+    run_id: str,
+    after_seq: u64 = 0u64,
+    limit: i64 = 1000,
+    max_bytes: i64 = 16_777_216,
+) -> Vec<Frame> needs { std.sys.Fs } fails { LogStoreError } {
+    store.inner.with_mutex({ s =>
+        read_page_locked(s, run_id, after_seq, limit, max_bytes)?
+    })
+}
+
+pub fn LogStore.delete_run(store: LogStore, run_id: str) needs { std.sys.Fs } fails { LogStoreError } {
+    if !valid_run_id(run_id) {
+        fail LogStoreError { message: "invalid log run id $run_id" }
+    }
+    store.inner.with_mutex({ s =>
+        if s.writers.contains(run_id) {
+            fail LogStoreError { message: "cannot delete logs of an active writer" }
+        }
+        if s.db is .Some(db) {
+            db.delete_run(run_id) catch {
+                e => fail LogStoreError { message: e.message, is_db_error: true }
+            }
+        }
+        let base = base_path(s.root, run_id)
+        remove_run_buffer(base, [])?
+        if s.sealed_images.remove(run_id) is .Some(img) {
+            s.sealed_image_bytes = s.sealed_image_bytes - img.image.len().to_i64()
+        }
+        let removed_map: Map<str, bool> = Map.new()
+        removed_map.insert(base, true)
+        drop_deferred_seals(mut s, removed_map)
+    })
+}
+
+pub fn LogStore.check_disk_budget(store: LogStore) -> DiskStatus needs { std.sys.Fs, minicrond.posix.Raw } {
+    store.inner.with_mutex({ s =>
+        check_disk_budget_locked(mut s)
+    })
+}
+
+pub fn LogStore.measure_disk_usage(store: LogStore) -> DiskUsage needs { std.sys.Fs, minicrond.posix.Raw } {
+    store.inner.with_mutex({ s =>
+        measure_disk_usage_locked(s)
+    })
+}
+
+pub fn LogStore.archive_stats(store: LogStore) -> ArchiveStats needs { std.sys.Fs } {
+    store.inner.with_mutex({ s =>
+        let st = ArchiveStats {
+            queued: s.archive_queue.len().to_i64(),
+            overflow: s.archive_overflow,
+            overflow_total: s.archive_overflow_total,
+            archived_from_image: s.archived_from_image,
+        }
+        let runs = list_buffers(s.root, true) catch { _ => return st }
+        for i in 0u64..runs.len() {
+            let r = runs[i]
+            if s.writers.contains(r.id) {
+                continue
+            }
+            if st.sealed_runs >= 10000 {
+                st.truncated = true
+                break
+            }
+            st.sealed_runs = st.sealed_runs + 1
+            st.sealed_bytes = st.sealed_bytes + r.chunk_bytes
+        }
+        st
+    })
+}
+
+pub fn LogStore.storage_stats(store: LogStore) -> StorageStats needs { std.sys.Fs, minicrond.posix.Raw } {
+    store.inner.with_mutex({ s =>
+        let disk = s.disk_status.clone()
+        disk.usage = measure_disk_usage_locked(s)
+        let degraded: i64 = 0
+        for w in s.writers.values_view() {
+            if w.degraded {
+                degraded = degraded + 1
+            }
+        }
+        StorageStats {
+            disk,
+            active_writers: s.writers.len().to_i64(),
+            degraded_writers: degraded,
+            capture_failures: s.capture_failures,
+            dropped_frames: s.dropped_frames,
+            dropped_bytes: s.dropped_bytes,
+            sync_failures: s.sync_failures,
+            fsync_count: s.fsync_count,
+            archived_from_image: s.archived_from_image,
+            quarantine_purged_entries: s.quarantine_purged_entries,
+            quarantine_purged_bytes: s.quarantine_purged_bytes,
+        }
+    })
+}
+
+pub fn LogStore.logdb_stats(store: LogStore) -> Option<minicrond.logdb.LogDbStats> needs { std.sys.Fs } {
+    store.inner.with_mutex({ s =>
+        match s.db {
+            .Some(db) => (try { db.stats()? }).ok(),
+            .None => .None,
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// LogWriter convenience wrapper methods
+// ---------------------------------------------------------------------------
+
+pub fn LogWriter.write_line(w: LogWriter, stream: u8, payload: [u8], flags: u8 = 0u8) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    w.store.write_line(w.run_id, stream, payload, flags)?
+}
+
+pub fn LogWriter.write_lines_batch(w: LogWriter, stream: u8, lines: [Vec<u8>], flags: [u8]) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    w.store.write_lines_batch(w.run_id, stream, lines, flags)?
+}
+
+pub fn LogWriter.write_system(w: LogWriter, msg: str, flags: u8 = 0u8) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    w.store.write_system(w.run_id, msg, flags)?
+}
+
+pub fn LogWriter.flush_to_os(w: LogWriter) needs { minicrond.posix.Raw } fails { LogStoreError } {
+    w.store.flush_to_os(w.run_id)?
+}
+
+pub fn LogWriter.sequence(w: LogWriter) -> u64 {
+    w.store.writer_sequence(w.run_id)
+}
+
+pub fn LogWriter.stats(w: LogWriter) -> (i64, bool) {
+    w.store.writer_stats(w.run_id)
+}
+
+pub fn LogWriter.capture_status(w: LogWriter) -> CaptureStatus {
+    w.store.writer_capture_status(w.run_id)
+}
+
+pub fn LogWriter.seal(move w: LogWriter) needs { std.sys.Fs, minicrond.posix.Raw } fails { LogStoreError } {
+    let LogWriter { store, run_id } = move w
+    let res = try { store.seal_run(run_id)? }
+    store.close()
+    if res is .Err(e) {
+        fail e
+    }
+}
+
+pub fn LogWriter.release(move w: LogWriter) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let LogWriter { store, .. } = move w
+    store.close()
+}

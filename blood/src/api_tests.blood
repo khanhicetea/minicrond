@@ -1,0 +1,993 @@
+namespace minicrond.api
+
+priv linear struct TestHarness {
+    dir: std.r#test.TempDir
+    store: minicrond.store.Store
+    logs: minicrond.logstore.LogStore
+    exec: minicrond.executor.Executor
+    sched: minicrond.scheduler.Scheduler
+    super: minicrond.supervisor.Supervisor
+    alerts: minicrond.alerts.Dispatcher
+    server: Server
+}
+
+priv fn make_harness(
+    prefix: str,
+    tcp_enabled: bool = true,
+    base_path: str = "",
+    timezone: str = "UTC",
+    bind: str = "127.0.0.1:0",
+) -> TestHarness needs { std.sys.Env, std.sys.Fs, std.sys.Random, minicrond.posix.Raw } fails { std.sys.IoError, minicrond.store.StoreError, minicrond.logstore.LogStoreError } {
+    let dir = std.r#test.TempDir.with_prefix(prefix)?
+    errdefer { let _ = try std.r#test.TempDir.close(move dir) }
+    let data_dir = dir.path()
+    let store = minicrond.store.Store.open(data_dir, "normal", false)?
+    errdefer minicrond.store.Store.release(move store)
+    let logs = minicrond.logstore.LogStore.open_with_db(data_dir, "normal")?
+    let exec = minicrond.executor.Executor.new(store, logs, minicrond.executor.ExecutorOptions {
+        max_concurrent_runs: 4,
+    })
+    let sched = minicrond.scheduler.Scheduler.new(store, exec, timezone)
+    let super = minicrond.supervisor.Supervisor.new(store, exec)
+    let alerts = minicrond.alerts.Dispatcher.new(store)
+    let sock_path = std.path.join(data_dir, "minicrond.sock")
+    let cfg = ServerConfig {
+        version: "0.7.1-blood-test",
+        data_dir,
+        bind: bind.clone(),
+        socket_path: sock_path,
+        tcp_enabled,
+        unix_enabled: true,
+        base_path: base_path.clone(),
+        allow_iframe: false,
+        timezone: timezone.clone(),
+    }
+    let server = Server.new(store, logs, exec, sched, super, alerts, cfg)
+    TestHarness {
+        dir: move dir,
+        store: move store,
+        logs: move logs,
+        exec: move exec,
+        sched: move sched,
+        super: move super,
+        alerts: move alerts,
+        server: move server,
+    }
+}
+
+priv fn close_harness(move h: TestHarness) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let TestHarness { dir, store, logs, exec, sched, super, alerts, server } = move h
+    server.close_listeners()
+    Server.release(move server)
+    minicrond.alerts.Dispatcher.release(move alerts)
+    minicrond.supervisor.Supervisor.release(move super)
+    minicrond.scheduler.Scheduler.release(move sched)
+    minicrond.executor.Executor.release(move exec)
+    minicrond.logstore.LogStore.close(move logs)
+    minicrond.store.Store.release(move store)
+    let _ = try std.r#test.TempDir.close(move dir)
+}
+
+priv fn make_req(
+    method: str,
+    target: str,
+    body_str: str = "",
+    is_local: bool = true,
+    token: str = "",
+    extra_headers: [(str, str)] = [],
+) -> minicrond.http_wire.HttpRequest {
+    let path = target.clone()
+    let query = ""
+    if (try target.find("?")) is .Ok(q) {
+        let pv: view str = target[0u64..q]
+        let qv: view str = target[(q + 1u64)..target.len()]
+        path = pv.to_owned()
+        query = qv.to_owned()
+    }
+    let headers: Map<str, str> = Map.new()
+    if !token.is_empty() {
+        headers.insert("authorization", "Bearer $token")
+    }
+    for h in extra_headers {
+        headers.insert(minicrond.http_wire.to_ascii_lower(h.0), h.1.clone())
+    }
+    minicrond.http_wire.HttpRequest {
+        method: method.clone(),
+        raw_target: target.clone(),
+        path,
+        query,
+        headers,
+        body: std.bytes.of_str(body_str),
+        is_local,
+        keep_alive: false,
+    }
+}
+
+priv fn resp_body_str(resp: minicrond.http_wire.HttpResponse) -> str {
+    std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+}
+
+priv fn resp_header(resp: minicrond.http_wire.HttpResponse, name: str) -> Option<str> {
+    let want = minicrond.http_wire.to_ascii_lower(name)
+    for h in resp.headers {
+        if minicrond.http_wire.to_ascii_lower(h.0) == want {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn json_field_str(raw: str, key: str) -> Option<str> {
+    let val = (try std.json.decode<std.json.Value>(raw)).ok()
+    let .Some(std.json.Value.Object { keys, values }) = val else { return .None }
+    for i in 0u64..keys.len() {
+        if keys.get(i) == key {
+            return (try minicrond.model.json_str(values.get(i))).ok()
+        }
+    }
+    .None
+}
+
+priv fn json_error_code(raw: str) -> str {
+    let val = (try std.json.decode<std.json.Value>(raw)).ok()
+    let .Some(std.json.Value.Object { keys, values }) = val else { return "" }
+    for i in 0u64..keys.len() {
+        if keys.get(i) == "error" {
+            if values.get(i) is std.json.Value.Object { keys: ek, values: ev } {
+                for j in 0u64..ek.len() {
+                    if ek.get(j) == "code" {
+                        return (try minicrond.model.json_str(ev.get(j))).ok() ?? ""
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn send_exec(ch: std.sync.Channel<minicrond.executor.Executor>, move e: minicrond.executor.Executor) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let res = ch.try_send(move e)
+    match move res {
+        .Ok(_) => {},
+        .Err(err) => match move err {
+            .Full { item } => item.release(),
+            .Closed { item } => item.release(),
+        },
+    }
+}
+
+priv fn send_srv(ch: std.sync.Channel<Server>, move s: Server) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let res = ch.try_send(move s)
+    match move res {
+        .Ok(_) => {},
+        .Err(err) => match move err {
+            .Full { item } => Server.release(move item),
+            .Closed { item } => Server.release(move item),
+        },
+    }
+}
+
+priv fn send_lw(ch: std.sync.Channel<minicrond.logstore.LogWriter>, move w: minicrond.logstore.LogWriter) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let res = ch.try_send(move w)
+    match move res {
+        .Ok(_) => {},
+        .Err(err) => match move err {
+            .Full { item } => item.release(),
+            .Closed { item } => item.release(),
+        },
+    }
+}
+
+priv fn send_store(ch: std.sync.Channel<minicrond.store.Store>, move s: minicrond.store.Store) needs { std.sys.Fs } {
+    let res = ch.try_send(move s)
+    match move res {
+        .Ok(_) => {},
+        .Err(err) => match move err {
+            .Full { item } => item.release(),
+            .Closed { item } => item.release(),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Healthz, Readyz, Shutdown
+// ---------------------------------------------------------------------------
+
+test "api_healthz_readyz_and_shutdown" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let h = make_harness("mc-api-health-")?
+        defer close_harness(move h)
+
+        let r1 = h.server.handle_request(make_req("GET", "/healthz", "", false))
+        assert(r1.status == 200u16)
+        assert(resp_body_str(r1) == "ok\n")
+
+        let r2 = h.server.handle_request(make_req("GET", "/readyz", "", false))
+        assert(r2.status == 503u16)
+        assert(json_error_code(resp_body_str(r2)) == "not_ready")
+
+        h.server.set_ready(true)
+        let r3 = h.server.handle_request(make_req("GET", "/readyz", "", false))
+        assert(r3.status == 200u16)
+        assert(resp_body_str(r3) == "ready\n")
+
+        h.server.begin_shutdown()
+        let r4 = h.server.handle_request(make_req("GET", "/readyz", "", false))
+        assert(r4.status == 503u16)
+
+        let r5 = h.server.handle_request(make_req("GET", "/api/v1/daemon", "", true))
+        assert(r5.status == 503u16)
+        assert(json_error_code(resp_body_str(r5)) == "not_ready")
+
+        let r6 = h.server.handle_request(make_req("GET", "/openapi.json", "", true))
+        assert(r6.status == 503u16)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Bearer Auth, Initial Token & Rotation
+// ---------------------------------------------------------------------------
+
+test "api_bearer_auth_init_and_rotate" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let h = make_harness("mc-api-auth-", true)?
+        defer close_harness(move h)
+
+        h.server.initialize_token()?
+        let token_path = std.path.join(h.dir.path(), "initial-token")
+        let st = minicrond.posix.lstat_path(token_path)?
+        assert((st.mode & 0o777u32) == 0o600u32)
+        let initial_token = (std.sys.Fs.read_text(token_path)?).trim()
+        assert(initial_token.len() > 20u64)
+
+        // Unauthenticated TCP fails 401 + WWW-Authenticate
+        let r_unauth = h.server.handle_request(make_req("GET", "/api/v1/daemon", "", false))
+        assert(r_unauth.status == 401u16)
+        assert(json_error_code(resp_body_str(r_unauth)) == "unauthorized")
+        assert(resp_header(r_unauth, "WWW-Authenticate") == .Some("Bearer"))
+
+        // Authenticated TCP succeeds
+        let r_auth = h.server.handle_request(make_req("GET", "/api/v1/daemon", "", false, initial_token))
+        assert(r_auth.status == 200u16)
+        let dbody = resp_body_str(r_auth)
+        assert(dbody.contains("\"token_fingerprint\":"))
+
+        // Rotate over TCP -> 403 local_only
+        let r_rot_tcp = h.server.handle_request(make_req("POST", "/api/v1/token/rotate", "", false, initial_token))
+        assert(r_rot_tcp.status == 403u16)
+        assert(json_error_code(resp_body_str(r_rot_tcp)) == "local_only")
+
+        // Rotate over Unix socket -> 200 + new token
+        let r_rot_local = h.server.handle_request(make_req("POST", "/api/v1/token/rotate", "", true))
+        assert(r_rot_local.status == 200u16)
+        let rot_body = resp_body_str(r_rot_local)
+        let new_token = json_field_str(rot_body, "token") ?? ""
+        assert(!new_token.is_empty() && new_token != initial_token)
+
+        // Old token rejected, new token works
+        let r_old = h.server.handle_request(make_req("GET", "/api/v1/daemon", "", false, initial_token))
+        assert(r_old.status == 401u16)
+        let r_new = h.server.handle_request(make_req("GET", "/api/v1/daemon", "", false, new_token))
+        assert(r_new.status == 200u16)
+    }
+}
+
+test "api_unix_only_disables_tokens" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let h = make_harness("mc-api-unixonly-", false)?
+        defer close_harness(move h)
+
+        h.server.initialize_token()?
+        let token_path = std.path.join(h.dir.path(), "initial-token")
+        assert(!(std.sys.Fs.exists(token_path) ?? true))
+
+        let r_rot = h.server.handle_request(make_req("POST", "/api/v1/token/rotate", "", true))
+        assert(r_rot.status == 404u16)
+        assert(json_error_code(resp_body_str(r_rot)) == "not_available")
+
+        let r_d = h.server.handle_request(make_req("GET", "/api/v1/daemon", "", true))
+        assert(r_d.status == 200u16)
+        let body = resp_body_str(r_d)
+        assert(body.contains("\"tcp_enabled\":false"))
+        assert(!body.contains("token_fingerprint"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Jobs CRUD, Preconditions, Config Read-Only, Enable/Disable
+// ---------------------------------------------------------------------------
+
+test "api_jobs_crud_preconditions_and_readonly" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let h = make_harness("mc-api-jobs-")?
+        defer close_harness(move h)
+
+        // Create job via POST with If-None-Match: *
+        let job_json = "{\"name\":\"hello\",\"command\":\"echo hi\",\"schedule\":\"*/5 * * * *\"}"
+        let r_create = h.server.handle_request(make_req("POST", "/api/v1/jobs", job_json, true, "", [("If-None-Match", "*")]))
+        assert(r_create.status == 200u16)
+        assert(resp_body_str(r_create).contains("\"revision\":1"))
+
+        // Duplicate create with If-None-Match: * -> 412 revision_conflict
+        let r_dup = h.server.handle_request(make_req("POST", "/api/v1/jobs", job_json, true, "", [("If-None-Match", "*")]))
+        assert(r_dup.status == 412u16)
+        assert(json_error_code(resp_body_str(r_dup)) == "revision_conflict")
+
+        // Combined If-Match + If-None-Match -> 400 invalid_precondition
+        let r_comb = h.server.handle_request(make_req("PUT", "/api/v1/jobs/hello", job_json, true, "", [("If-None-Match", "*"), ("If-Match", "1")]))
+        assert(r_comb.status == 400u16)
+        assert(json_error_code(resp_body_str(r_comb)) == "invalid_precondition")
+
+        // GET /api/v1/jobs/hello returns ETag: 1 and next_fire_at
+        let r_get = h.server.handle_request(make_req("GET", "/api/v1/jobs/hello"))
+        assert(r_get.status == 200u16)
+        assert(resp_header(r_get, "ETag") == .Some("1"))
+        let get_body = resp_body_str(r_get)
+        assert(get_body.contains("\"definition\":"))
+        assert(get_body.contains("\"next_fire_at\":"))
+
+        // PUT with wrong If-Match -> 412
+        let r_wrong_rev = h.server.handle_request(make_req("PUT", "/api/v1/jobs/hello", "{\"command\":\"echo v2\"}", true, "", [("If-Match", "99")]))
+        assert(r_wrong_rev.status == 412u16)
+
+        // PUT with matching quoted If-Match -> 200 revision 2
+        let r_upd = h.server.handle_request(make_req("PUT", "/api/v1/jobs/hello", "{\"command\":\"echo v2\"}", true, "", [("If-Match", "\"1\"")]))
+        assert(r_upd.status == 200u16)
+        assert(resp_body_str(r_upd).contains("\"revision\":2"))
+
+        // Disable & Enable
+        let r_dis = h.server.handle_request(make_req("POST", "/api/v1/jobs/hello/disable"))
+        assert(r_dis.status == 200u16)
+        assert(resp_body_str(r_dis) == "{\"enabled\":false}")
+        let r_en = h.server.handle_request(make_req("POST", "/api/v1/jobs/hello/enable"))
+        assert(r_en.status == 200u16)
+        assert(resp_body_str(r_en) == "{\"enabled\":true}")
+
+        // Sync a config-owned job and verify read-only protections
+        let cfg_job = minicrond.model.Definition {
+            name: "cfg-job",
+            kind: minicrond.model.KIND_JOB,
+            source: "config",
+            command: "echo cfg",
+            schedule: "0 * * * *",
+            shell: "/bin/sh",
+            catch_up: "none",
+            on_overlap: "skip",
+            retry_delay: 5,
+            env_base: "clean",
+            grace: 10,
+            stop_signal: "SIGTERM",
+            restart: "always",
+            restart_delay: 5,
+            healthy_after: 30,
+            max_restart_attempts: 5,
+            log_on_full: "drop_old",
+            success_codes: [0],
+            timezone: "UTC",
+        }
+        h.store.sync_config_definitions([cfg_job])?
+
+        let r_ro_put = h.server.handle_request(make_req("PUT", "/api/v1/jobs/cfg-job", "{\"command\":\"echo hack\"}"))
+        assert(r_ro_put.status == 403u16)
+        assert(json_error_code(resp_body_str(r_ro_put)) == "read_only")
+
+        let r_ro_del = h.server.handle_request(make_req("DELETE", "/api/v1/jobs/cfg-job"))
+        assert(r_ro_del.status == 403u16)
+
+        let r_ro_en = h.server.handle_request(make_req("POST", "/api/v1/jobs/cfg-job/disable"))
+        assert(r_ro_en.status == 403u16)
+
+        let r_ro_trig = h.server.handle_request(make_req("POST", "/api/v1/jobs/cfg-job/trigger"))
+        assert(r_ro_trig.status == 403u16)
+
+        // List jobs includes both
+        let r_list = h.server.handle_request(make_req("GET", "/api/v1/jobs"))
+        assert(r_list.status == 200u16)
+        let list_body = resp_body_str(r_list)
+        assert(list_body.contains("\"hello\"") && list_body.contains("\"cfg-job\""))
+
+        // Delete DB-owned job
+        let r_del = h.server.handle_request(make_req("DELETE", "/api/v1/jobs/hello"))
+        assert(r_del.status == 200u16)
+        assert(resp_body_str(r_del) == "{\"deleted\":true}")
+
+        let r_gone = h.server.handle_request(make_req("GET", "/api/v1/jobs/hello"))
+        assert(r_gone.status == 404u16)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Trigger (async + ?wait=true + idempotency + runs + logs)
+// ---------------------------------------------------------------------------
+
+test "api_trigger_wait_idempotency_runs_and_logs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let h = make_harness("mc-api-trig-")?
+        defer close_harness(move h)
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let r_put = h.server.handle_request(make_req("POST", "/api/v1/jobs", "{\"name\":\"echoer\",\"command\":\"echo hello-stdout; echo hello-stderr >&2\"}"))
+        assert(r_put.status == 200u16)
+        let r_put2 = h.server.handle_request(make_req("POST", "/api/v1/jobs", "{\"name\":\"other\",\"command\":\"echo other\"}"))
+        assert(r_put2.status == 200u16)
+
+        let ch_r: std.sync.Channel<minicrond.executor.Executor> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.close_drain(move ch_r, { move x => x.release() })
+        let ch_b: std.sync.Channel<minicrond.executor.Executor> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.close_drain(move ch_b, { move x => x.release() })
+        send_exec(ch_r, h.exec.share())
+        send_exec(ch_b, h.exec.share())
+
+        scope {
+            let t_reactor = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                if ch_r.try_recv() is .Ok(e_r) {
+                    e_r.run_reactor_loop(s_r)
+                    e_r.release()
+                }
+            }
+            let t_bg = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                if ch_b.try_recv() is .Ok(e_b) {
+                    e_b.run_background_loop(s_b)
+                    e_b.release()
+                }
+            }
+
+            // Trigger with ?wait=true and Idempotency-Key
+            let r_trig = h.server.handle_request(make_req("POST", "/api/v1/jobs/echoer/trigger?wait=true&timeout=15", "", true, "", [("Idempotency-Key", "k-123")]))
+            assert(r_trig.status == 200u16)
+            let trig_body = resp_body_str(r_trig)
+            let run_id = json_field_str(trig_body, "run_id") ?? ""
+            assert(minicrond.model.is_canonical_uuid(run_id))
+            assert(json_field_str(trig_body, "status") == .Some("succeeded"))
+
+            // Replay same Idempotency-Key returns same run_id with 200
+            let r_rep = h.server.handle_request(make_req("POST", "/api/v1/jobs/echoer/trigger", "", true, "", [("Idempotency-Key", "k-123")]))
+            assert(r_rep.status == 200u16)
+            assert(json_field_str(resp_body_str(r_rep), "run_id") == .Some(run_id.clone()))
+
+            // Reuse same Idempotency-Key for a different job -> 409 idempotency_conflict
+            let r_conf = h.server.handle_request(make_req("POST", "/api/v1/jobs/other/trigger", "", true, "", [("Idempotency-Key", "k-123")]))
+            assert(r_conf.status == 409u16)
+            assert(json_error_code(resp_body_str(r_conf)) == "idempotency_conflict")
+
+            // Async trigger -> 202
+            let r_async = h.server.handle_request(make_req("POST", "/api/v1/jobs/other/trigger"))
+            assert(r_async.status == 202u16)
+
+            // Runs list & filter validation
+            let r_bad_f = h.server.handle_request(make_req("GET", "/api/v1/runs?filter=bogus"))
+            assert(r_bad_f.status == 400u16)
+            assert(json_error_code(resp_body_str(r_bad_f)) == "invalid_filter")
+
+            let r_runs = h.server.handle_request(make_req("GET", "/api/v1/runs?job=echoer&limit=10&filter=manual"))
+            assert(r_runs.status == 200u16)
+            assert(resp_body_str(r_runs).contains(run_id))
+
+            let r_get_run = h.server.handle_request(make_req("GET", "/api/v1/runs/$run_id"))
+            assert(r_get_run.status == 200u16)
+            assert(resp_body_str(r_get_run).contains("\"succeeded\""))
+
+            // Run alerts endpoint (empty list for existing run, 404 for unknown)
+            let r_ra = h.server.handle_request(make_req("GET", "/api/v1/runs/$run_id/alerts"))
+            assert(r_ra.status == 200u16)
+            assert(resp_body_str(r_ra) == "{\"items\":[]}")
+            let r_ra_404 = h.server.handle_request(make_req("GET", "/api/v1/runs/00000000-0000-4000-8000-000000000000/alerts"))
+            assert(r_ra_404.status == 404u16)
+
+            // Stop finished run -> 404
+            let r_stop = h.server.handle_request(make_req("POST", "/api/v1/runs/$run_id/stop"))
+            assert(r_stop.status == 404u16)
+
+            // Log JSON: invalid UUID -> 400, valid -> frames
+            let r_bad_id = h.server.handle_request(make_req("GET", "/api/v1/runs/not-a-uuid/log"))
+            assert(r_bad_id.status == 400u16)
+            assert(json_error_code(resp_body_str(r_bad_id)) == "invalid_run_id")
+
+            let r_log = h.server.handle_request(make_req("GET", "/api/v1/runs/$run_id/log?after=0&limit=100"))
+            assert(r_log.status == 200u16)
+            assert(resp_body_str(r_log).contains("\"sequence\":1"))
+
+            // Raw log buffered
+            let r_raw = h.server.handle_request(make_req("GET", "/api/v1/runs/$run_id/log/raw"))
+            assert(r_raw.status == 200u16)
+            let raw_text = resp_body_str(r_raw)
+            assert(raw_text.contains("hello-stdout\n"))
+            assert(raw_text.contains("[err] hello-stderr\n"))
+            assert(resp_header(r_raw, "Content-Disposition") == .Some("attachment; filename=\"$run_id.log\""))
+
+            // Run metrics & Monitor
+            let r_met = h.server.handle_request(make_req("GET", "/api/v1/metrics/runs?range=1h&buckets=12"))
+            assert(r_met.status == 200u16)
+            assert(resp_body_str(r_met).contains("\"buckets\":["))
+
+            let r_mon = h.server.handle_request(make_req("GET", "/api/v1/monitor"))
+            assert(r_mon.status == 200u16)
+            assert(resp_body_str(r_mon).contains("\"daemon_pid\":"))
+
+            // Shut down loops cleanly
+            h.exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            t_reactor.join_ok()
+            t_bg.join_ok()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Workers Lifecycle & States
+// ---------------------------------------------------------------------------
+
+test "api_workers_lifecycle_and_states" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let h = make_harness("mc-api-workers-")?
+        defer close_harness(move h)
+
+        let w_json = "{\"name\":\"bg-worker\",\"kind\":\"worker\",\"command\":\"sleep 30\",\"autostart\":false}"
+        let r_put = h.server.handle_request(make_req("POST", "/api/v1/jobs", w_json))
+        assert(r_put.status == 200u16)
+
+        // Trigger on worker -> 409 trigger_rejected
+        let r_trig = h.server.handle_request(make_req("POST", "/api/v1/jobs/bg-worker/trigger"))
+        assert(r_trig.status == 409u16)
+        assert(json_error_code(resp_body_str(r_trig)) == "trigger_rejected")
+
+        let r_states = h.server.handle_request(make_req("GET", "/api/v1/workers/states"))
+        assert(r_states.status == 200u16)
+        assert(resp_body_str(r_states).contains("\"bg-worker\""))
+
+        let r_start = h.server.handle_request(make_req("POST", "/api/v1/workers/bg-worker/start"))
+        assert(r_start.status == 202u16)
+        assert(resp_body_str(r_start) == "{\"starting\":true}")
+
+        let r_stop = h.server.handle_request(make_req("POST", "/api/v1/workers/bg-worker/stop"))
+        assert(r_stop.status == 202u16)
+        assert(resp_body_str(r_stop) == "{\"held\":true}")
+
+        let r_restart = h.server.handle_request(make_req("POST", "/api/v1/workers/bg-worker/restart"))
+        assert(r_restart.status == 202u16)
+        assert(resp_body_str(r_restart) == "{\"restarting\":true}")
+
+        // Missing worker -> 404
+        let r_missing = h.server.handle_request(make_req("POST", "/api/v1/workers/no-such/start"))
+        assert(r_missing.status == 404u16)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Alert Channels CRUD & Test Delivery
+// ---------------------------------------------------------------------------
+
+test "api_alert_channels_crud_and_test" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let h = make_harness("mc-api-alerts-")?
+        defer close_harness(move h)
+
+        h.alerts.enable_mock_sender()
+
+        // Create channel
+        let ch_json = "{\"type\":\"telegram\",\"bot_token\":\"123456:ABCdef_789\",\"chat_id\":\"-10099\",\"batch_window\":15}"
+        let r_put = h.server.handle_request(make_req("PUT", "/api/v1/alert-channels/ops", ch_json))
+        assert(r_put.status == 200u16)
+        let put_body = resp_body_str(r_put)
+        assert(put_body.contains("\"has_bot_token\":true"))
+        assert(!put_body.contains("123456:ABCdef_789"))
+
+        // Edit channel omitting bot_token retains saved credential
+        let edit_json = "{\"type\":\"telegram\",\"chat_id\":\"-10088\",\"batch_window\":20}"
+        let r_edit = h.server.handle_request(make_req("PUT", "/api/v1/alert-channels/ops", edit_json))
+        assert(r_edit.status == 200u16)
+        assert(resp_body_str(r_edit).contains("-10088"))
+
+        // List channels returns redacted
+        let r_list = h.server.handle_request(make_req("GET", "/api/v1/alert-channels"))
+        assert(r_list.status == 200u16)
+        let list_body = resp_body_str(r_list)
+        assert(list_body.contains("\"ops\"") && !list_body.contains("123456:ABCdef_789"))
+
+        // Test channel succeeds via mock sender
+        let r_test = h.server.handle_request(make_req("POST", "/api/v1/alert-channels/ops/test"))
+        assert(r_test.status == 200u16)
+        assert(resp_body_str(r_test) == "{\"sent\":true}")
+
+        // Test channel failure -> 502 delivery_failed
+        h.alerts.push_mock_reply(minicrond.alerts.MockReply { fail_error: .Some("upstream error") })
+        let r_test_fail = h.server.handle_request(make_req("POST", "/api/v1/alert-channels/ops/test"))
+        assert(r_test_fail.status == 502u16)
+        assert(json_error_code(resp_body_str(r_test_fail)) == "delivery_failed")
+
+        // Attach channel to job, then try deleting without remove_from_definitions -> 409
+        let r_job = h.server.handle_request(make_req("POST", "/api/v1/jobs", "{\"name\":\"alerted\",\"command\":\"echo 1\",\"alerts\":[\"ops\"]}"))
+        assert(r_job.status == 200u16)
+
+        let r_del_ref = h.server.handle_request(make_req("DELETE", "/api/v1/alert-channels/ops"))
+        assert(r_del_ref.status == 409u16)
+        assert(json_error_code(resp_body_str(r_del_ref)) == "channel_referenced")
+
+        // Delete with remove_from_definitions=true -> 200
+        let r_del_ok = h.server.handle_request(make_req("DELETE", "/api/v1/alert-channels/ops?remove_from_definitions=true"))
+        assert(r_del_ok.status == 200u16)
+        assert(resp_body_str(r_del_ok) == "{\"deleted\":true}")
+
+        // Alert metrics
+        let r_am = h.server.handle_request(make_req("GET", "/api/v1/metrics/alerts"))
+        assert(r_am.status == 200u16)
+        assert(resp_body_str(r_am).contains("\"queue_depth\":0"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Export, Import Preview & Import Apply
+// ---------------------------------------------------------------------------
+
+test "api_export_and_import_flow" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let h = make_harness("mc-api-imp-")?
+        defer close_harness(move h)
+
+        let r1 = h.server.handle_request(make_req("POST", "/api/v1/jobs", "{\"name\":\"j1\",\"command\":\"echo one\"}"))
+        assert(r1.status == 200u16)
+
+        // Export TOML
+        let r_toml = h.server.handle_request(make_req("GET", "/api/v1/export?format=toml"))
+        assert(r_toml.status == 200u16)
+        assert(r_toml.content_type == "application/toml")
+        assert(resp_header(r_toml, "Content-Disposition") == .Some("attachment; filename=\"minicrond-export.toml\""))
+        assert(resp_body_str(r_toml).contains("name = \"j1\""))
+
+        // Export JSON
+        let r_json = h.server.handle_request(make_req("GET", "/api/v1/export?format=json"))
+        assert(r_json.status == 200u16)
+        assert(resp_body_str(r_json).contains("\"definitions\":["))
+
+        // Import preview
+        let bundle = "[[job]]\nname = \"imp-job\"\ncommand = \"echo imported\"\n"
+        let b_out = std.bytes.Bytes.new()
+        b_out.push_str("{\"content\":")
+        minicrond.model.push_json_str_go(mut b_out, bundle)
+        b_out.push_byte('}')
+        let r_prev = h.server.handle_request(make_req("POST", "/api/v1/import/preview", b_out.to_str() ?? "{}"))
+        assert(r_prev.status == 200u16)
+        let prev_body = resp_body_str(r_prev)
+        let hash = json_field_str(prev_body, "content_hash") ?? ""
+        assert(hash.len() == 64u64)
+
+        // Apply with mismatched hash -> 409
+        let bad_out = std.bytes.Bytes.new()
+        bad_out.push_str("{\"content\":")
+        minicrond.model.push_json_str_go(mut bad_out, bundle)
+        bad_out.push_str(",\"hash\":\"deadbeef\"}")
+        let r_bad = h.server.handle_request(make_req("POST", "/api/v1/import/apply", bad_out.to_str() ?? "{}"))
+        assert(r_bad.status == 409u16)
+        assert(json_error_code(resp_body_str(r_bad)) == "content_hash_mismatch")
+
+        // Apply with matching hash -> 200
+        let ok_out = std.bytes.Bytes.new()
+        ok_out.push_str("{\"content\":")
+        minicrond.model.push_json_str_go(mut ok_out, bundle)
+        ok_out.push_str(",\"hash\":")
+        minicrond.model.push_json_str_go(mut ok_out, hash)
+        ok_out.push_byte('}')
+        let r_ok = h.server.handle_request(make_req("POST", "/api/v1/import/apply", ok_out.to_str() ?? "{}"))
+        assert(r_ok.status == 200u16)
+        assert(resp_body_str(r_ok).contains("\"applied\":1"))
+
+        let r_check = h.server.handle_request(make_req("GET", "/api/v1/jobs/imp-job"))
+        assert(r_check.status == 200u16)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Daemon Reload Synchronization
+// ---------------------------------------------------------------------------
+
+test "api_daemon_reload_handshake" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let h = make_harness("mc-api-reload-", true, "", "UTC")?
+        defer close_harness(move h)
+
+        let ch_srv: std.sync.Channel<Server> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.close_drain(move ch_srv, { move x => Server.release(move x) })
+        send_srv(ch_srv, h.server.share())
+
+        scope {
+            let t_daemon = fork {
+                if ch_srv.try_recv() is .Ok(srv_bg) {
+                    // Wait for reload request 1 -> succeed with new timezone
+                    let waited: i64 = 0
+                    while !srv_bg.take_pending_reload() && waited < 5000 {
+                        minicrond.posix.Raw.sleep_ms(10)
+                        waited += 10
+                    }
+                    srv_bg.complete_reload(.None, "Asia/Ho_Chi_Minh", minicrond.model.Definition {})
+
+                    // Wait for reload request 2 -> fail with validation error
+                    waited = 0
+                    while !srv_bg.take_pending_reload() && waited < 5000 {
+                        minicrond.posix.Raw.sleep_ms(10)
+                        waited += 10
+                    }
+                    srv_bg.complete_reload(.Some("bad config line 3"), "UTC", minicrond.model.Definition {})
+                    Server.release(move srv_bg)
+                }
+            }
+
+            let r1 = h.server.handle_request(make_req("POST", "/api/v1/daemon/reload"))
+            assert(r1.status == 200u16)
+            assert(resp_body_str(r1) == "{\"reloaded\":true}")
+
+            let rd = h.server.handle_request(make_req("GET", "/api/v1/daemon"))
+            assert(rd.status == 200u16)
+            assert(json_field_str(resp_body_str(rd), "timezone") == .Some("Asia/Ho_Chi_Minh"))
+
+            let r2 = h.server.handle_request(make_req("POST", "/api/v1/daemon/reload"))
+            assert(r2.status == 422u16)
+            assert(json_error_code(resp_body_str(r2)) == "validation_failed")
+            t_daemon.join_ok()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. OpenAPI, Embedded Assets, SPA Fallback & Base Path
+// ---------------------------------------------------------------------------
+
+test "api_openapi_assets_and_base_path" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let h = make_harness("mc-api-ui-", true, "/tools/minicrond")?
+        defer close_harness(move h)
+
+        // Bare base path -> 301 redirect with trailing slash
+        let r_redir = h.server.handle_request(make_req("GET", "/tools/minicrond?tab=jobs", "", false))
+        assert(r_redir.status == 301u16)
+        assert(resp_header(r_redir, "Location") == .Some("/tools/minicrond/?tab=jobs"))
+
+        // Outside base path -> 404
+        let r_out = h.server.handle_request(make_req("GET", "/healthz", "", false))
+        assert(r_out.status == 404u16)
+
+        // Under base path: /healthz public
+        let r_hz = h.server.handle_request(make_req("GET", "/tools/minicrond/healthz", "", false))
+        assert(r_hz.status == 200u16)
+        assert(resp_body_str(r_hz) == "ok\n")
+
+        // SPA root rewrites <base href>
+        let r_ui = h.server.handle_request(make_req("GET", "/tools/minicrond/", "", false))
+        assert(r_ui.status == 200u16)
+        assert(resp_body_str(r_ui).contains("<base href=\"/tools/minicrond/\" />"))
+
+        // Embedded asset + gzip + ETag 304
+        let r_js = h.server.handle_request(make_req("GET", "/tools/minicrond/assets/app-CSnE2LGD.js", "", false, "", [("Accept-Encoding", "gzip")]))
+        assert(r_js.status == 200u16)
+        assert(resp_header(r_js, "Content-Encoding") == .Some("gzip"))
+        let etag = resp_header(r_js, "ETag") ?? ""
+        assert(!etag.is_empty())
+
+        let r_304 = h.server.handle_request(make_req("GET", "/tools/minicrond/assets/app-CSnE2LGD.js", "", false, "", [("Accept-Encoding", "gzip"), ("If-None-Match", etag)]))
+        assert(r_304.status == 304u16)
+
+        // OpenAPI (local)
+        let r_oa = h.server.handle_request(make_req("GET", "/tools/minicrond/openapi.json", "", true))
+        assert(r_oa.status == 200u16)
+        assert(resp_body_str(r_oa).contains("\"openapi\""))
+
+        // Unknown /api/* -> JSON 404
+        let r_unk = h.server.handle_request(make_req("GET", "/tools/minicrond/api/v1/does-not-exist", "", true))
+        assert(r_unk.status == 404u16)
+        assert(json_error_code(resp_body_str(r_unk)) == "not_found")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Full Live Socket Stack: Unix Socket + Chunked Raw Log + Live SSE Stream
+// ---------------------------------------------------------------------------
+
+test "api_unix_socket_live_sse_and_raw_download" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let h = make_harness("mc-api-sse-", false)?
+        defer close_harness(move h)
+
+        h.server.set_sse_poll_interval_ms(40)
+        h.server.start_listeners()?
+        h.server.set_ready(true)
+        assert(h.server.unix_fd() >= 0)
+
+        // Create a job + running run in store + open active log writer
+        let def_saved = h.store.put_definition(
+            minicrond.model.Definition {
+                name: "stream-job",
+                kind: minicrond.model.KIND_JOB,
+                command: "echo stream",
+                shell: "/bin/sh",
+                catch_up: "none",
+                on_overlap: "skip",
+                retry_delay: 5,
+                env_base: "clean",
+                grace: 10,
+                stop_signal: "SIGTERM",
+                restart: "always",
+                restart_delay: 5,
+                healthy_after: 30,
+                max_restart_attempts: 5,
+                log_on_full: "drop_old",
+                success_codes: [0],
+                timezone: "UTC",
+            },
+            0,
+            true,
+            "test",
+        )?
+
+        let run_id = minicrond.model.new_uuid_v4()?
+        let now_us = minicrond.posix.Raw.now_unix_us()
+        h.store.create_run(minicrond.model.Run {
+            id: run_id.clone(),
+            definition_id: def_saved.id,
+            job: "stream-job",
+            kind: minicrond.model.KIND_JOB,
+            revision: def_saved.revision,
+            definition_hash: "abc",
+            status: minicrond.model.STATUS_RUNNING,
+            trigger: minicrond.model.TRIGGER_MANUAL,
+            attempt: 1,
+            queued_us: now_us,
+            started_us: .Some(now_us),
+        })?
+
+        let lw = h.logs.open_writer(run_id, "stream-job", minicrond.model.KIND_JOB)?
+        let w1_ok = (try lw.write_line(minicrond.logstore.STREAM_STDOUT, std.bytes.of_str("line-one").view_of())).is_ok()
+        let f1_ok = (try lw.flush_to_os()).is_ok()
+        let ch_lw: std.sync.Channel<minicrond.logstore.LogWriter> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.close_drain(move ch_lw, { move x => x.release() })
+        send_lw(ch_lw, move lw)
+        assert(w1_ok && f1_ok)
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let sock_path = std.path.join(h.dir.path(), "minicrond.sock")
+        let ch_acc: std.sync.Channel<Server> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.close_drain(move ch_acc, { move x => Server.release(move x) })
+        let ch_wrk: std.sync.Channel<Server> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.close_drain(move ch_wrk, { move x => Server.release(move x) })
+        let ch_sse: std.sync.Channel<Server> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.close_drain(move ch_sse, { move x => Server.release(move x) })
+        let ch_st: std.sync.Channel<minicrond.store.Store> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.close_drain(move ch_st, { move x => x.release() })
+        send_srv(ch_acc, h.server.share())
+        send_srv(ch_wrk, h.server.share())
+        send_srv(ch_sse, h.server.share())
+        send_store(ch_st, h.store.share())
+        let rid_fin = run_id.clone()
+
+        scope {
+            let t_acc = fork {
+                let st_acc = stop.share()
+                defer std.sync.Shared.release_atomic(move st_acc)
+                if ch_acc.try_recv() is .Ok(s_acc) {
+                    s_acc.run_accept_loop(st_acc)
+                    Server.release(move s_acc)
+                }
+            }
+            let t_wrk = fork {
+                let st_wrk = stop.share()
+                defer std.sync.Shared.release_atomic(move st_wrk)
+                if ch_wrk.try_recv() is .Ok(s_wrk) {
+                    s_wrk.run_worker_loop(st_wrk)
+                    Server.release(move s_wrk)
+                }
+            }
+            let t_sse = fork {
+                let st_sse = stop.share()
+                defer std.sync.Shared.release_atomic(move st_sse)
+                if ch_sse.try_recv() is .Ok(s_sse) {
+                    s_sse.run_sse_loop(st_sse)
+                    Server.release(move s_sse)
+                }
+            }
+            let t_writer = fork {
+                minicrond.posix.Raw.sleep_ms(120)
+                if ch_lw.try_recv() is .Ok(lw_bg) {
+                    let _ = try lw_bg.write_line(minicrond.logstore.STREAM_STDERR, std.bytes.of_str("line-two").view_of())
+                    let _ = try lw_bg.flush_to_os()
+                    minicrond.posix.Raw.sleep_ms(80)
+                    let _ = try lw_bg.seal()
+                }
+                if ch_st.try_recv() is .Ok(store_fin) {
+                    let _ = try store_fin.finish_run(rid_fin, minicrond.model.STATUS_SUCCEEDED, "", .Some(0), "", minicrond.posix.Raw.now_unix_us(), 16, false, .None, true)
+                    minicrond.store.Store.release(move store_fin)
+                }
+            }
+
+            // 1. Live SSE stream over Unix socket!
+            let sse_res = try minicrond.http_wire.http_client_request(
+                sock_path,
+                "",
+                "",
+                "",
+                "GET",
+                "/api/v1/runs/$run_id/log/stream",
+                [],
+                "",
+                5000i32,
+            )
+
+            // 2. SSE resume with ?after=1 skips seq 1 and delivers seq 2 + done
+            let sse_res2 = try minicrond.http_wire.http_client_request(
+                sock_path,
+                "",
+                "",
+                "",
+                "GET",
+                "/api/v1/runs/$run_id/log/stream?after=1",
+                [],
+                "",
+                5000i32,
+            )
+
+            // 3. Chunked raw download over Unix socket!
+            let raw_res = try minicrond.http_wire.http_client_request(
+                sock_path,
+                "",
+                "",
+                "",
+                "GET",
+                "/api/v1/runs/$run_id/log/raw",
+                [],
+                "",
+                5000i32,
+            )
+
+            // 4. Healthz over Unix socket!
+            let hz_res = try minicrond.http_wire.http_client_request(
+                sock_path,
+                "",
+                "",
+                "",
+                "GET",
+                "/healthz",
+                [],
+                "",
+                5000i32,
+            )
+
+            t_writer.join_ok()
+            h.server.begin_shutdown()
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            t_acc.join_ok()
+            t_wrk.join_ok()
+            t_sse.join_ok()
+
+            let sse_resp = sse_res?
+            assert(sse_resp.status == 200u16)
+            assert(sse_resp.header("content-type") == .Some("text/event-stream"))
+            let sse_text = std.text.from_utf8_slice(sse_resp.body.view_of()) ?? ""
+            assert(sse_text.contains("event: line"))
+            assert(sse_text.contains("event: backlog_done"))
+            assert(sse_text.contains("id: 1"))
+            assert(sse_text.contains("id: 2"))
+            assert(sse_text.contains("event: done"))
+
+            let sse_resume = sse_res2?
+            assert(sse_resume.status == 200u16)
+            let res_text = std.text.from_utf8_slice(sse_resume.body.view_of()) ?? ""
+            assert(!res_text.contains("id: 1\n"))
+            assert(res_text.contains("id: 2\n"))
+            assert(res_text.contains("event: done"))
+
+            let raw_resp = raw_res?
+            assert(raw_resp.status == 200u16)
+            let raw_text = std.text.from_utf8_slice(raw_resp.body.view_of()) ?? ""
+            assert(raw_text == "line-one\n[err] line-two\n")
+
+            let hz_resp = hz_res?
+            assert(hz_resp.status == 200u16)
+            assert((std.text.from_utf8_slice(hz_resp.body.view_of()) ?? "") == "ok\n")
+        }
+    }
+}

@@ -1,0 +1,995 @@
+namespace minicrond.alerts
+
+priv fn test_def(name: str, alerts: Vec<str> = ["ops"]) -> minicrond.model.Definition {
+    minicrond.model.Definition {
+        name: name.clone(),
+        kind: minicrond.model.KIND_JOB,
+        command: "echo hi",
+        shell: "/bin/sh",
+        enabled: .Some(true),
+        alerts: alerts.clone(),
+    }
+}
+
+priv fn test_channel_cfg(
+    name: str,
+    token: str = "123456:ABC_def-123",
+    chat_id: str = "-100123",
+    window: i64 = 3600,
+    notify_on: Vec<str> = [],
+) -> minicrond.model.AlertChannel {
+    minicrond.model.AlertChannel {
+        name: name.clone(),
+        channel_type: "telegram",
+        bot_token: token.clone(),
+        chat_id: chat_id.clone(),
+        disable_notification: false,
+        batch_window: window,
+        notify_on: notify_on.clone(),
+    }
+}
+
+priv fn test_run(id: str, def: minicrond.model.Definition, status: str) -> minicrond.model.Run {
+    minicrond.model.Run {
+        id: id.clone(),
+        definition_id: def.id,
+        job: def.name.clone(),
+        kind: def.kind.clone(),
+        revision: def.revision,
+        definition_hash: "hash-${def.name}",
+        status: status.clone(),
+        trigger: minicrond.model.TRIGGER_MANUAL,
+        attempt: 1,
+        boot_id: "boot-1",
+        queued_us: 1_000_000,
+    }
+}
+
+// ---------- 1. Formatting & Splitting Tests ----------
+
+test "alerts format duration ms exact go compatibility" {
+    assert format_duration_ms(0) == "0s"
+    assert format_duration_ms(499) == "0s"
+    assert format_duration_ms(500) == "1ms"
+    assert format_duration_ms(123_400) == "123ms"
+    assert format_duration_ms(999_499) == "999ms"
+    assert format_duration_ms(999_500) == "1s"
+    assert format_duration_ms(1_000_000) == "1s"
+    assert format_duration_ms(1_500_000) == "1.5s"
+    assert format_duration_ms(1_050_000) == "1.05s"
+    assert format_duration_ms(1_005_000) == "1.005s"
+    assert format_duration_ms(60_000_000) == "1m0s"
+    assert format_duration_ms(61_500_000) == "1m1.5s"
+    assert format_duration_ms(3_600_000_000) == "1h0m0s"
+    assert format_duration_ms(3_661_200_000) == "1h1m1.2s"
+    assert format_duration_ms(-1_500_000) == "-1.5s"
+    assert format_duration_ms(-250_000) == "-250ms"
+}
+
+test "alerts format single and batched messages" {
+    let basic = minicrond.model.Run {
+        id: "run-1",
+        job: "backup",
+        status: "failed",
+    }
+    assert format_telegram(basic) == "minicrond alert\nDefinition: backup\nStatus: failed\nRun: run-1"
+    assert format_alert(Alert { run: basic.clone(), runs: [] }) == format_telegram(basic)
+
+    let full = minicrond.model.Run {
+        id: "run-2",
+        job: "backup",
+        status: "failed",
+        end_reason: "exit_code",
+        exit_code: .Some(7),
+        started_us: .Some(1_000_000_000),
+        ended_us: .Some(1_001_500_000),
+    }
+    let want_full = "minicrond alert\nDefinition: backup\nStatus: failed\nRun: run-2\nReason: exit_code\nExit code: 7\nDuration: 1.5s"
+    assert format_telegram(full) == want_full
+
+    let batch_text = format_alert(Alert {
+        runs: [
+            minicrond.model.Run { id: "one", job: "backup", status: "failed" },
+            minicrond.model.Run { id: "two", job: "worker", status: "timeout" },
+        ],
+    })
+    let want_batch = "minicrond alerts\nDefinition: backup\nStatus: failed\nRun: one\n\nDefinition: worker\nStatus: timeout\nRun: two"
+    assert batch_text == want_batch
+    assert !batch_text.contains("minicrond alert\n")
+}
+
+test "alerts batch splitting stays within 3500 bytes" {
+    let runs: Vec<minicrond.model.Run> = []
+    for i in 0i64..120i64 {
+        runs.push(minicrond.model.Run {
+            id: "run-id-padding-0000000000000000-$i",
+            job: "backup-job-with-reasonable-name",
+            status: "failed",
+            end_reason: "exit_code_nonzero_failure",
+            exit_code: .Some(1),
+        })
+    }
+    let groups = split_batch_runs(runs.view_of(), MAX_BATCH_BYTES)
+    assert groups.len() > 1u64
+    let total: u64 = 0u64
+    for g in groups {
+        assert !g.is_empty()
+        let text = format_alert(Alert { runs: g.clone() })
+        assert text.len() <= MAX_BATCH_BYTES
+        total = total + g.len()
+    }
+    assert total == 120u64
+
+    // Single oversized run is still emitted (never dropped or infinite loop)
+    let huge_reason = ""
+    for _ in 0..4000 {
+        huge_reason.push("x")
+    }
+    let big = [minicrond.model.Run { id: "big-1", job: "big", status: "failed", end_reason: huge_reason }]
+    let big_groups = split_batch_runs(big, MAX_BATCH_BYTES)
+    assert big_groups.len() == 1u64
+    assert big_groups[0].len() == 1u64
+}
+
+test "alerts form encoding matches go url values" {
+    let full = minicrond.model.Run {
+        id: "run-1",
+        job: "backup",
+        status: "failed",
+        end_reason: "exit_code",
+        exit_code: .Some(7),
+        started_us: .Some(1_000_000_000),
+        ended_us: .Some(1_001_500_000),
+    }
+    let body = encode_telegram_form("-100123", format_telegram(full), true)
+    assert body.contains("chat_id=-100123")
+    assert body.contains("disable_notification=true")
+    assert body.contains("Definition%3A+backup")
+    assert body.contains("Exit+code%3A+7")
+    assert body.contains("Duration%3A+1.5s")
+}
+
+// ---------- 2. Telegram Provider & Credential Redaction Tests ----------
+
+test "alerts telegram send via http client stub verifies request and redacts errors" {
+    let ch = minicrond.model.AlertChannel {
+        name: "ops",
+        channel_type: "telegram",
+        bot_token: "999999:SUPER_SECRET_TOKEN_XYZ",
+        chat_id: "-100123",
+        disable_notification: true,
+        batch_window: 10,
+        notify_on: ["failed"],
+    }
+    let run = minicrond.model.Run {
+        id: "run-1",
+        job: "backup",
+        status: "failed",
+        end_reason: "exit_code",
+        exit_code: .Some(7),
+        started_us: .Some(1_000_000_000),
+        ended_us: .Some(1_001_500_000),
+    }
+    let alert = Alert { run: run.clone(), runs: [] }
+
+    // Case A: 200 OK with {"ok": true}
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/bot999999:SUPER_SECRET_TOKEN_XYZ/sendMessage", 200u16, "{\"ok\":true,\"result\":{\"message_id\":1}}")
+        send_telegram_with_client(ch, alert, "https://api.telegram.org")?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].method == http.Method.Post
+        assert reqs[0].url == "https://api.telegram.org/bot999999:SUPER_SECRET_TOKEN_XYZ/sendMessage"
+        assert reqs[0].headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+        let body_text = match reqs[0].body {
+            http.ClientBody.Bytes { data } => std.text.from_utf8(data.clone()) ?? "",
+            _ => "",
+        }
+        assert body_text.contains("chat_id=-100123")
+        assert body_text.contains("disable_notification=true")
+        assert body_text.contains("Definition%3A+backup")
+        assert body_text.contains("Exit+code%3A+7")
+        assert body_text.contains("Duration%3A+1.5s")
+    }
+
+    // Case B: 200 OK with empty body -> accepted
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/bot999999:SUPER_SECRET_TOKEN_XYZ/sendMessage", 200u16, "")
+        send_telegram_with_client(ch, alert, "https://api.telegram.org")?
+    }
+
+    // Case C: 200 OK with {"ok": false} -> rejected, no token leaked
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/bot999999:SUPER_SECRET_TOKEN_XYZ/sendMessage", 200u16, "{\"ok\":false,\"description\":\"chat not found\"}")
+        let res = try send_telegram_with_client(ch, alert, "https://api.telegram.org")
+        match res {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.kind == AlertErrorKind.DeliveryFailed
+                assert e.message == "Telegram API rejected the alert"
+                assert !e.message.contains("SUPER_SECRET_TOKEN_XYZ")
+            },
+        }
+    }
+
+    // Case D: 401 Unauthorized -> "Telegram API returned 401", no token leaked
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/bot999999:SUPER_SECRET_TOKEN_XYZ/sendMessage", 401u16, "{\"ok\":false}")
+        let res = try send_telegram_with_client(ch, alert, "https://api.telegram.org")
+        match res {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.kind == AlertErrorKind.DeliveryFailed
+                assert e.message == "Telegram API returned 401"
+                assert !e.message.contains("SUPER_SECRET_TOKEN_XYZ")
+            },
+        }
+    }
+
+    // Case E: Transport error -> "Telegram request failed", no URL/token leaked
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_error(
+            http.Method.Post,
+            http.StubMatch.Any,
+            http.RequestError.Connect { detail: "dial https://api.telegram.org/bot999999:SUPER_SECRET_TOKEN_XYZ failed" },
+        )
+        let res = try send_telegram_with_client(ch, alert, "https://api.telegram.org")
+        match res {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.kind == AlertErrorKind.DeliveryFailed
+                assert e.message == "Telegram request failed"
+                assert !e.message.contains("SUPER_SECRET_TOKEN_XYZ")
+                assert !e.message.contains("api.telegram.org")
+            },
+        }
+    }
+}
+
+test "alerts telegram live transport error hides bot token" {
+    provide { std.sys.Host } {
+        let ch = test_channel_cfg("ops", "123456:SECRET_LIVE_TOKEN_987", "123")
+        // Port 1 on loopback refuses connection immediately
+        let res = try send_telegram(ch, Alert { run: minicrond.model.Run { id: "r1", job: "j", status: "failed" } }, "http://127.0.0.1:1")
+        match res {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.kind == AlertErrorKind.DeliveryFailed
+                assert e.message == "Telegram request failed"
+                assert !e.message.contains("SECRET_LIVE_TOKEN_987")
+            },
+        }
+    }
+}
+
+test "alerts prepare channels rejects references without leaking token" {
+    let ok_ch = test_channel_cfg("ops", "123:stored_token", "-123", 0, [])
+    let prepped = prepare_channels([ok_ch])?
+    assert prepped.len() == 1u64
+    assert prepped[0].batch_window == 10
+    assert prepped[0].notify_on == minicrond.model.default_notify_on()
+
+    for bad_tok in ["env:PRIVATE_TOKEN", "file:/tmp/PRIVATE_TOKEN"] {
+        let bad = test_channel_cfg("ops", bad_tok, "-123", 10, [])
+        let res = try prepare_channels([bad])
+        match res {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.kind == AlertErrorKind.Validation
+                assert !e.message.contains(bad_tok)
+                assert !e.message.contains("PRIVATE_TOKEN")
+            },
+        }
+    }
+}
+
+// ---------- 3. Dispatcher Batching, Reload, Close & Window Tests ----------
+
+test "alerts batch flushes on close and records db delivery" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-alerts-close")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = minicrond.store.Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        let ch = test_channel_cfg("ops", "123:test", "123", 3600, [])
+        s.put_alert_channel(ch, "admin")?
+        let def = s.put_definition(test_def("backup", ["ops"]), 0, true, "admin")?
+        let r1 = test_run("run-one", def, "failed")
+        let r2 = test_run("run-two", def, "timeout")
+        s.create_run(r1)?
+        s.create_run(r2)?
+
+        let d = Dispatcher.new(s)
+        defer d.release()
+        d.enable_mock_sender()
+        d.apply_channels([ch])
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let d_handoff = std.sync.Shared.new_mutex(Option<Dispatcher>.Some(d.share()))
+        defer std.sync.Shared.release_mutex_with(move d_handoff, { move opt =>
+            match move opt {
+                .Some(left) => left.release(),
+                .None => {},
+            }
+        })
+
+        scope {
+            let t = fork {
+                let h = d_handoff.share()
+                defer std.sync.Shared.release_mutex_with(move h, { move opt =>
+                    match move opt {
+                        .Some(left) => left.release(),
+                        .None => {},
+                    }
+                })
+                let stop_loop = stop.share()
+                defer std.sync.Shared.release_atomic(move stop_loop)
+                let d_opt = std.sync.Shared.with_mutex(h, { mut slot =>
+                    std.mem.replace(mut slot, Option<Dispatcher>.None)
+                })
+                match move d_opt {
+                    .Some(d_loop) => {
+                        defer d_loop.release()
+                        d_loop.run_loop(stop_loop)
+                    },
+                    .None => {},
+                }
+            }
+
+            d.notify(r1, def)
+            d.notify(r2, def)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            d.close()
+            t.join_ok()
+        }
+
+        let sent = d.mock_sent()
+        assert sent.len() == 1u64
+        assert sent[0].alert.runs.len() == 2u64
+        assert sent[0].alert.runs[0].id == "run-one"
+        assert sent[0].alert.runs[1].id == "run-two"
+        assert d.queue_depth() == 0
+
+        let a1 = s.run_alerts("run-one")?
+        assert a1.len() == 1u64
+        assert a1[0].channel == "ops"
+        assert a1[0].status == "sent"
+        assert a1[0].attempts == 1
+
+        let a2 = s.run_alerts("run-two")?
+        assert a2.len() == 1u64
+        assert a2[0].status == "sent"
+    }
+}
+
+test "alerts batch window flushes automatically without close" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-alerts-win")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = minicrond.store.Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        let ch = test_channel_cfg("ops", "123:test", "123", 1, [])
+        let d = Dispatcher.new(s)
+        defer d.release()
+        d.enable_mock_sender()
+        d.set_batch_window_override_ms(.Some(120))
+        d.apply_channels([ch])
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let d_handoff = std.sync.Shared.new_mutex(Option<Dispatcher>.Some(d.share()))
+        defer std.sync.Shared.release_mutex_with(move d_handoff, { move opt =>
+            match move opt {
+                .Some(left) => left.release(),
+                .None => {},
+            }
+        })
+
+        scope {
+            let t = fork {
+                let h = d_handoff.share()
+                defer std.sync.Shared.release_mutex_with(move h, { move opt =>
+                    match move opt {
+                        .Some(left) => left.release(),
+                        .None => {},
+                    }
+                })
+                let stop_loop = stop.share()
+                defer std.sync.Shared.release_atomic(move stop_loop)
+                let d_opt = std.sync.Shared.with_mutex(h, { mut slot =>
+                    std.mem.replace(mut slot, Option<Dispatcher>.None)
+                })
+                match move d_opt {
+                    .Some(d_loop) => {
+                        defer d_loop.release()
+                        d_loop.run_loop(stop_loop)
+                    },
+                    .None => {},
+                }
+            }
+
+            let def = test_def("backup", ["ops"])
+            d.notify(minicrond.model.Run { id: "one", job: "backup", status: "failed" }, def)
+
+            // Wait up to 2s for automatic flush while loop is still open
+            let flushed = false
+            for _ in 0..40 {
+                if d.mock_sent().len() >= 1u64 {
+                    flushed = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+            }
+            assert flushed
+            assert d.mock_sent().len() == 1u64
+            assert d.mock_sent()[0].alert.runs.len() == 1u64
+            assert d.mock_sent()[0].alert.runs[0].id == "one"
+
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            d.close()
+            t.join_ok()
+        }
+    }
+}
+
+test "alerts reload flushes previous channel snapshot separately and delete keeps queued" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-alerts-reload")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = minicrond.store.Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        let ch_old = test_channel_cfg("ops", "111:OLD_TOKEN", "111", 3600, [])
+        let ch_new = test_channel_cfg("ops", "222:NEW_TOKEN", "222", 3600, [])
+        s.put_alert_channel(ch_old, "admin")?
+        let def = s.put_definition(test_def("backup", ["ops"]), 0, true, "admin")?
+        let r_before = test_run("before", def, "failed")
+        let r_after = test_run("after", def, "failed")
+        let r_deleted = test_run("after-delete", def, "failed")
+        s.create_run(r_before)?
+        s.create_run(r_after)?
+        s.create_run(r_deleted)?
+
+        let d = Dispatcher.new(s)
+        defer d.release()
+        d.enable_mock_sender()
+        d.apply_channels([ch_old])
+        d.notify(r_before, def)
+
+        // Swap channel registry to new credentials
+        d.apply_channels([ch_new])
+        d.notify(r_after, def)
+
+        // Delete all channels; queued deliveries still keep their snapshot, new one drops
+        d.apply_channels([])
+        d.notify(r_deleted, def)
+
+        let stop = std.sync.Shared.new_atomic(true)
+        defer std.sync.Shared.release_atomic(move stop)
+        d.run_loop(stop)
+
+        let sent = d.mock_sent()
+        assert sent.len() == 2u64
+        assert sent[0].channel.bot_token == "111:OLD_TOKEN"
+        assert sent[0].alert.runs.len() == 1u64
+        assert sent[0].alert.runs[0].id == "before"
+        assert sent[1].channel.bot_token == "222:NEW_TOKEN"
+        assert sent[1].alert.runs.len() == 1u64
+        assert sent[1].alert.runs[0].id == "after"
+        assert d.queue_depth() == 0
+
+        let dropped_rows = s.run_alerts("after-delete")?
+        assert dropped_rows.len() == 1u64
+        assert dropped_rows[0].status == "dropped"
+        assert dropped_rows[0].last_error == "alert channel is unavailable"
+    }
+}
+
+// ---------- 4. notify_on Filtering & Worker Exhaustion ----------
+
+test "alerts notify_on filters statuses per channel" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-alerts-filter")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = minicrond.store.Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        let ch_fail = test_channel_cfg("failures", "123:token", "1", 3600, [])
+        let ch_back = test_channel_cfg("backups", "123:token", "2", 3600, ["skipped", "succeeded"])
+
+        let d = Dispatcher.new(s)
+        defer d.release()
+        d.enable_mock_sender()
+        d.apply_channels([ch_fail, ch_back])
+
+        let def = test_def("job", ["failures", "backups"])
+        for status in ["succeeded", "failed", "timeout", "skipped", "missed", "stopped"] {
+            d.notify(minicrond.model.Run { id: status.clone(), job: "job", status: status.clone() }, def)
+        }
+
+        let stop = std.sync.Shared.new_atomic(true)
+        defer std.sync.Shared.release_atomic(move stop)
+        d.run_loop(stop)
+
+        let fail_ids: Vec<str> = []
+        let back_ids: Vec<str> = []
+        for sent in d.mock_sent() {
+            for r in sent.alert.runs {
+                if sent.channel_name == "failures" {
+                    fail_ids.push(r.id.clone())
+                } else if sent.channel_name == "backups" {
+                    back_ids.push(r.id.clone())
+                }
+            }
+        }
+        fail_ids.sort()
+        back_ids.sort()
+        assert fail_ids == ["failed", "timeout"]
+        assert back_ids == ["skipped", "succeeded"]
+    }
+}
+
+test "alerts notify_exhausted uses worker_exhausted key and skips empty last_run_id in db" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-alerts-exh")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = minicrond.store.Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        let ch = test_channel_cfg("ops", "123:test", "123", 3600, [])
+        s.put_alert_channel(ch, "admin")?
+        let def = minicrond.model.Definition {
+            name: "queue",
+            kind: minicrond.model.KIND_WORKER,
+            command: "sleep 1",
+            shell: "/bin/sh",
+            enabled: .Some(true),
+            alerts: ["ops"],
+        }
+        let saved_def = s.put_definition(def, 0, true, "admin")?
+        let last_run = test_run("last-run", saved_def, "failed")
+        s.create_run(last_run)?
+
+        let d = Dispatcher.new(s)
+        defer d.release()
+        d.enable_mock_sender()
+        d.apply_channels([ch])
+
+        d.notify_exhausted(saved_def, minicrond.model.WorkerExhaustion {
+            reason: "restart attempts exhausted after 5 failures",
+            last_run_id: "last-run",
+            attempts: 5,
+            revision: 1,
+            at_us: 2_000_000,
+        })
+        d.notify_exhausted(saved_def, minicrond.model.WorkerExhaustion {
+            reason: "restart attempts exhausted after 5 failures",
+            last_run_id: "",
+            attempts: 5,
+            revision: 1,
+            at_us: 2_000_000,
+        })
+
+        let stop = std.sync.Shared.new_atomic(true)
+        defer std.sync.Shared.release_atomic(move stop)
+        d.run_loop(stop)
+
+        let sent = d.mock_sent()
+        assert sent.len() == 1u64
+        assert sent[0].alert.runs.len() == 2u64
+        assert sent[0].alert.runs[0].status == "exhausted"
+        assert sent[0].text.contains("restart attempts exhausted after 5 failures")
+        assert delivery_record_name("ops", sent[0].alert.runs[0]) == "ops~worker_exhausted"
+
+        let rows = s.run_alerts("last-run")?
+        assert rows.len() == 1u64
+        assert rows[0].channel == "ops~worker_exhausted"
+        assert rows[0].status == "sent"
+        assert d.stats().parked_count == 0
+    }
+}
+
+// ---------- 5. Overload, Drop Ring & Retry Backoff ----------
+
+test "alerts overload caps queue and drop ring newest-wins without blocking notify" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-alerts-overload")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = minicrond.store.Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        let ch = test_channel_cfg("ops", "123:test", "123", 3600, [])
+        s.put_alert_channel(ch, "admin")?
+        let def = s.put_definition(test_def("job", ["ops"]), 0, true, "admin")?
+        let notify_def = minicrond.model.Definition {
+            id: def.id,
+            name: def.name.clone(),
+            kind: def.kind.clone(),
+            alerts: ["ops", "missing"],
+        }
+
+        // Store the last run so we can verify newest-wins drop observation lands in DB
+        let newest_run = test_run("run-599", def, "failed")
+        s.create_run(newest_run)?
+
+        let d = Dispatcher.new(s)
+        defer d.release()
+        d.enable_mock_sender()
+        d.apply_channels([ch])
+
+        // Flood 600 failures BEFORE run_loop drains anything
+        for i in 0i64..600i64 {
+            d.notify(minicrond.model.Run { id: "run-$i", job: "job", status: "failed" }, notify_def)
+        }
+
+        let st = d.stats()
+        assert st.queue_depth == MAX_QUEUE.to_i64()
+        assert st.pending_drops == MAX_DROP_OBSERVATIONS
+        assert st.total_drop_overflow > 0u64
+
+        // Now drain everything via run_loop
+        let stop = std.sync.Shared.new_atomic(true)
+        defer std.sync.Shared.release_atomic(move stop)
+        d.run_loop(stop)
+
+        assert d.queue_depth() == 0
+        assert d.stats().pending_drops == 0u64
+
+        // Newest run's drops were preserved (both ops queue-full and missing unavailable)
+        let rows = s.run_alerts("run-599")?
+        assert rows.len() == 2u64
+        let saw_missing = false
+        let saw_full = false
+        for row in rows {
+            assert row.status == "dropped"
+            if row.channel == "missing" && row.last_error == "alert channel is unavailable" {
+                saw_missing = true
+            }
+            if row.channel == "ops" && row.last_error == "alert queue is full" {
+                saw_full = true
+            }
+        }
+        assert saw_missing
+        assert saw_full
+    }
+}
+
+test "alerts retries up to 3 attempts with backoff and records sent or failed" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-alerts-retry")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = minicrond.store.Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        let ch = test_channel_cfg("ops", "123:test", "123", 3600, [])
+        s.put_alert_channel(ch, "admin")?
+        let def = s.put_definition(test_def("job", ["ops"]), 0, true, "admin")?
+        let r_ok = test_run("retry-ok", def, "failed")
+        let r_fail = test_run("retry-fail", def, "failed")
+        s.create_run(r_ok)?
+        s.create_run(r_fail)?
+
+        // Scenario 1: fail twice, succeed on 3rd attempt
+        {
+            let d = Dispatcher.new(s)
+            defer d.release()
+            d.enable_mock_sender()
+            d.set_retry_backoff_ms(10)
+            d.push_mock_reply(MockReply { fail_error: .Some("Telegram API returned 503") })
+            d.push_mock_reply(MockReply { fail_error: .Some("Telegram API returned 503") })
+            d.push_mock_reply(MockReply { fail_error: .None })
+            d.apply_channels([ch.clone()])
+
+            d.notify(r_ok, def)
+            let stop = std.sync.Shared.new_atomic(true)
+            defer std.sync.Shared.release_atomic(move stop)
+            d.run_loop(stop)
+
+            let sent = d.mock_sent()
+            assert sent.len() == 3u64
+            assert sent[0].attempt == 1
+            assert sent[1].attempt == 2
+            assert sent[2].attempt == 3
+
+            let rows = s.run_alerts("retry-ok")?
+            assert rows.len() == 1u64
+            assert rows[0].status == "sent"
+            assert rows[0].attempts == 3
+            assert rows[0].last_error == ""
+        }
+
+        // Scenario 2: fail all 3 attempts -> marked failed with last_error
+        {
+            let d = Dispatcher.new(s)
+            defer d.release()
+            d.enable_mock_sender()
+            d.set_retry_backoff_ms(10)
+            d.set_mock_default_error(.Some("Telegram request failed"))
+            d.apply_channels([ch.clone()])
+
+            d.notify(r_fail, def)
+            let stop = std.sync.Shared.new_atomic(true)
+            defer std.sync.Shared.release_atomic(move stop)
+            d.run_loop(stop)
+
+            assert d.mock_sent().len() == 3u64
+            let rows = s.run_alerts("retry-fail")?
+            assert rows.len() == 1u64
+            assert rows[0].status == "failed"
+            assert rows[0].attempts == 3
+            assert rows[0].last_error == "Telegram request failed"
+        }
+    }
+}
+
+// ---------- 6. test_channel & Injectable Test Sender ----------
+
+test "alerts test_channel handles unknown channel success error closed and fn sender" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-alerts-testch")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = minicrond.store.Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        let ch = test_channel_cfg("ops", "123:test", "123", 3600, [])
+        let d = Dispatcher.new(s)
+        defer d.release()
+        d.enable_mock_sender()
+        d.apply_channels([ch.clone()])
+
+        // Unknown channel -> NotFound (404)
+        let missing = try d.test_channel("nope")
+        assert missing is .Err(AlertError { kind: AlertErrorKind.NotFound, .. })
+
+        // Known channel -> immediate synthetic test alert
+        d.test_channel("ops")?
+        let sent = d.mock_sent()
+        assert sent.len() == 1u64
+        assert sent[0].text == "minicrond alert\nDefinition: test\nStatus: test\nRun: test"
+
+        // Failure -> DeliveryFailed
+        d.push_mock_reply(MockReply { fail_error: .Some("Telegram API returned 500") })
+        let failed = try d.test_channel("ops")
+        assert failed is .Err(AlertError { kind: AlertErrorKind.DeliveryFailed, .. })
+
+        // Injectable TestSender configuration
+        d.set_test_sender(.Some(TestSender { replies: [], default_error: .None }))
+        d.test_channel("ops")?
+        d.set_test_sender(.Some(TestSender { replies: [], default_error: .Some("injected sender error") }))
+        let ts_fail = try d.test_channel("ops")
+        assert ts_fail is .Err(AlertError { kind: AlertErrorKind.DeliveryFailed, .. })
+        d.set_test_sender(.None)
+
+        // Closed dispatcher -> Closed
+        d.close()
+        let closed_err = try d.test_channel("ops")
+        assert closed_err is .Err(AlertError { kind: AlertErrorKind.Closed, .. })
+        let reload_closed = try d.reload_channels([ch.clone()])
+        assert reload_closed is .Err(AlertError { kind: AlertErrorKind.Closed, .. })
+    }
+}
+
+test "alerts reload_channels validates and cancel aborts pending items cleanly" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-alerts-cancel")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = minicrond.store.Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        let d = Dispatcher.new(s)
+        defer d.release()
+        d.enable_mock_sender()
+
+        let ch = test_channel_cfg("ops", "123:valid_tok", "-1001", 3600, [])
+        d.reload_channels([ch.clone()])?
+        let dup = try d.reload_channels([ch.clone(), ch.clone()])
+        assert dup is .Err(AlertError { kind: AlertErrorKind.Validation, .. })
+
+        let def = test_def("job", ["ops"])
+        d.notify(minicrond.model.Run { id: "c1", job: "job", status: "failed" }, def)
+        assert d.queue_depth() == 1
+        d.cancel()
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        d.run_loop(stop)
+
+        assert d.queue_depth() == 0
+        assert d.mock_sent().is_empty()
+        d.clear_mock_sent()
+    }
+}
+
+// ---------- 7. ADR-16 Alert Parking & on_run_stored ----------
+
+test "alerts adr16 parks observations for unstored runs and flushes on_run_stored" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-alerts-park")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = minicrond.store.Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        let ch = test_channel_cfg("ops", "123:test", "123", 3600, [])
+        s.put_alert_channel(ch, "admin")?
+        let def = s.put_definition(test_def("job", ["ops"]), 0, true, "admin")?
+        let deferred_run = test_run("deferred-run-1", def, "failed")
+
+        // Note: deferred_run is NOT in `runs` table yet!
+        let d = Dispatcher.new(s)
+        defer d.release()
+        d.enable_mock_sender()
+        d.apply_channels([ch])
+
+        d.notify(deferred_run, def)
+        let stop = std.sync.Shared.new_atomic(true)
+        defer std.sync.Shared.release_atomic(move stop)
+        d.run_loop(stop)
+
+        // Delivery succeeded, observations parked because run row does not exist yet
+        assert d.mock_sent().len() == 1u64
+        assert s.run_alerts("deferred-run-1")?.is_empty()
+        assert d.stats().parked_count > 0
+
+        // Deferred history writer later stores the run and calls on_run_stored
+        s.create_run(deferred_run)?
+        d.on_run_stored("deferred-run-1")
+
+        assert d.stats().parked_count == 0
+        let rows = s.run_alerts("deferred-run-1")?
+        assert rows.len() == 1u64
+        assert rows[0].channel == "ops"
+        assert rows[0].status == "sent"
+        assert rows[0].attempts == 1
+    }
+}
+
+test "alerts adr16 parked observations capped at 256" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-alerts-parkcap")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = minicrond.store.Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        let d = Dispatcher.new(s)
+        defer d.release()
+        d.enable_mock_sender()
+
+        // Generate 300 unstored run observations (via drops on unknown channel -> 1 obs per run, 2 batches)
+        let def = test_def("job", ["missing"])
+        for batch in 0..2 {
+            for i in 0i64..180i64 {
+                let id = "unstored-$batch-$i"
+                d.notify(minicrond.model.Run { id, job: "job", status: "failed" }, def)
+            }
+            let stop = std.sync.Shared.new_atomic(true)
+            defer std.sync.Shared.release_atomic(move stop)
+            d.run_loop(stop)
+        }
+
+        let st = d.stats()
+        assert st.parked_count == MAX_PARKED_ALERTS.to_i64()
+        assert st.parked_overflow > 0u64
+    }
+}
+
+test "alerts run_loop splits large batches to stay within 3500 bytes and flushes at 256 items" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-alerts-split")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = minicrond.store.Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        let ch = test_channel_cfg("ops", "123:test", "123", 3600, [])
+        let d = Dispatcher.new(s)
+        defer d.release()
+        d.enable_mock_sender()
+        d.apply_channels([ch])
+
+        let def = test_def("backup-long-name", ["ops"])
+        for i in 0i64..100i64 {
+            d.notify(minicrond.model.Run {
+                id: "run-00000000-0000-0000-0000-$i",
+                job: "backup-long-name",
+                status: "failed",
+                end_reason: "exit_code_nonzero_failure",
+                exit_code: .Some(1),
+            }, def)
+        }
+
+        let stop = std.sync.Shared.new_atomic(true)
+        defer std.sync.Shared.release_atomic(move stop)
+        d.run_loop(stop)
+
+        let sent = d.mock_sent()
+        assert sent.len() > 1u64
+        let total: u64 = 0u64
+        for m in sent {
+            assert m.text.len() <= MAX_BATCH_BYTES
+            assert m.text.starts_with("minicrond alerts\n")
+            total = total + m.alert.runs.len()
+        }
+        assert total == 100u64
+        assert d.queue_depth() == 0
+    }
+}
+
+test "alerts live loopback http server end-to-end telegram post" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-alerts-http")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = minicrond.store.Store.open(tmp.path(), "full", true)?
+        defer s.release()
+
+        let listen_fd = minicrond.posix.Raw.tcp_listen(std.bytes.of_str("127.0.0.1").view_of(), 0u16)
+        // Use a dedicated high loopback port if port 0 needs getsockname; test with fixed ephemeral port range
+        if listen_fd >= 0 {
+            let _ = minicrond.posix.Raw.fd_close(listen_fd)
+        }
+        let port: u16 = 0u16
+        let srv_fd: i32 = -1
+        for p in 39100u16..39200u16 {
+            let fd = minicrond.posix.Raw.tcp_listen(std.bytes.of_str("127.0.0.1").view_of(), p)
+            if fd >= 0 {
+                srv_fd = fd
+                port = p
+                break
+            }
+        }
+        assert srv_fd >= 0
+        defer { let _ = minicrond.posix.Raw.fd_close(srv_fd) }
+
+        let captured = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move captured)
+
+        let ch = minicrond.model.AlertChannel {
+            name: "ops",
+            channel_type: "telegram",
+            bot_token: "777:LOOPBACK_TOKEN",
+            chat_id: "-100999",
+            disable_notification: true,
+            batch_window: 10,
+            notify_on: ["failed"],
+        }
+        let d = Dispatcher.new(s)
+        defer d.release()
+        d.set_api_base("http://127.0.0.1:$port")
+        d.apply_channels([ch])
+
+        scope {
+            let srv_task = fork {
+                let cap_ref = captured.share()
+                defer std.sync.Shared.release_mutex(move cap_ref)
+                let cfd = minicrond.posix.Raw.accept(srv_fd)
+                if cfd >= 0 {
+                    defer { let _ = minicrond.posix.Raw.fd_close(cfd) }
+                    let _ = minicrond.posix.Raw.set_sock_timeouts(cfd, 2000, 2000)
+                    let buf = Vec.filled(8192u64, 0u8)
+                    let n = minicrond.posix.Raw.fd_read(cfd, mut buf.items.slice_mut(0u64, 8192u64))
+                    if n > 0 {
+                        buf.truncate(n.to_u64())
+                        let req_txt = std.text.from_utf8(buf) ?? ""
+                        std.sync.Shared.with_mutex(cap_ref, { mut out => out = req_txt.clone() })
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                    let _ = try minicrond.posix.write_all_fd(cfd, std.bytes.of_str(resp).view_of())
+                }
+            }
+
+            let test_res = try d.test_channel("ops")
+            srv_task.join_ok()
+            test_res?
+        }
+
+        let wire = std.sync.Shared.with_mutex(captured, { mut out => out.clone() })
+        assert wire.starts_with("POST /bot777:LOOPBACK_TOKEN/sendMessage HTTP/1.1")
+        assert wire.contains("application/x-www-form-urlencoded")
+        assert wire.contains("chat_id=-100999")
+        assert wire.contains("disable_notification=true")
+        assert wire.contains("Definition%3A+test")
+    }
+}

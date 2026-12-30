@@ -1,0 +1,784 @@
+namespace minicrond.scheduler
+
+priv const MAX_POLL_WAIT_US: i64 = 30_000_000
+priv const RETRY_BACKOFF_MIN_US: i64 = 1_000_000
+priv const RETRY_BACKOFF_MAX_US: i64 = 60_000_000
+priv const CLOCK_JUMP_THRESHOLD_US: i64 = 2_000_000
+
+priv struct JobEntry {
+    gen: u64
+    def: minicrond.model.Definition
+    def_hash: str
+    tz_name: str
+    sched_hash: str
+    sched: minicrond.cron.ParsedSchedule
+    tz: time.TimeZone
+    anchor_us: i64
+    last_us: Option<i64>
+    next_fire_us: Option<i64>
+    persisted_last_us: Option<i64>
+    persisted_next_us: Option<i64>
+    has_persisted: bool
+    needs_catchup: bool
+    retry_backoff_us: i64
+    retry_at_mono_us: i64
+    last_checked_mono_us: i64
+}
+
+priv struct DueAction {
+    name: str
+    gen: u64
+    is_catchup: bool
+    def: minicrond.model.Definition
+    def_hash: str
+    sched_hash: str
+    sched: minicrond.cron.ParsedSchedule
+    tz: time.TimeZone
+    anchor_us: i64
+    last_us: Option<i64>
+    scheduled_us: i64
+}
+
+priv struct RecomputeAction {
+    name: str
+    gen: u64
+    def_id: i64
+    sched_hash: str
+    anchor_us: i64
+    last_us: Option<i64>
+    new_next_us: Option<i64>
+    should_persist: bool
+}
+
+priv struct SchedulerInner {
+    default_timezone: str
+    wake_fd: i32
+    stopped: bool
+    next_gen: u64
+    jobs: Map<str, JobEntry>
+}
+
+pub linear struct Scheduler {
+    priv store: minicrond.store.Store
+    priv exec: minicrond.executor.Executor
+    priv inner: std.sync.Shared<std.sync.Mutex<SchedulerInner>>
+    priv reload_gate: std.sync.Shared<std.sync.Semaphore>
+}
+
+pub fn Scheduler.new(
+    store: minicrond.store.Store,
+    exec: minicrond.executor.Executor,
+    default_timezone: str,
+) -> Scheduler needs { minicrond.posix.Raw } {
+    let tz = if default_timezone.is_empty() { "UTC" } else { default_timezone.clone() }
+    let wake_fd = minicrond.posix.Raw.eventfd()
+    let inner = SchedulerInner {
+        default_timezone: tz,
+        wake_fd,
+        stopped: false,
+        next_gen: 1u64,
+        jobs: Map.new(),
+    }
+    Scheduler {
+        store: store.share(),
+        exec: exec.share(),
+        inner: std.sync.Shared.new_mutex(move inner),
+        reload_gate: std.sync.Shared.new(std.sync.Semaphore.new(1u64)),
+    }
+}
+
+pub fn Scheduler.share(s: Scheduler) -> Scheduler {
+    Scheduler {
+        store: s.store.share(),
+        exec: s.exec.share(),
+        inner: s.inner.share(),
+        reload_gate: s.reload_gate.share(),
+    }
+}
+
+pub fn Scheduler.release(move s: Scheduler) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let Scheduler { store, exec, inner, reload_gate } = move s
+    std.sync.Shared.release_mutex_with(move inner, { move st =>
+        if st.wake_fd >= 0 {
+            let _ = minicrond.posix.Raw.fd_close(st.wake_fd)
+        }
+    })
+    std.sync.Shared.release(move reload_gate)
+    exec.release()
+    store.release()
+}
+
+priv fn signal_wake_fd(fd: i32) needs { minicrond.posix.Raw } {
+    if fd >= 0 {
+        let _ = minicrond.posix.Raw.eventfd_signal(fd)
+    }
+}
+
+priv fn acquire_gate(sem: std.sync.Shared<std.sync.Semaphore>) {
+    let got = std.sync.Shared.with(sem, { g => g.try_acquire_one() })
+    if got {
+        return
+    }
+    loop {
+        let ok = std.sync.Shared.with(sem, { g =>
+            g.acquire_timeout(1u64, std.time.Duration { ns: 25_000_000 })
+        })
+        if ok {
+            return
+        }
+    }
+}
+
+priv fn release_gate(sem: std.sync.Shared<std.sync.Semaphore>) {
+    std.sync.Shared.with(sem, { g => g.release(1u64) })
+}
+
+pub fn Scheduler.set_default_timezone(s: Scheduler, tz: str) needs { minicrond.posix.Raw } {
+    let next_tz = if tz.is_empty() { "UTC" } else { tz.clone() }
+    let wake_fd = std.sync.Shared.with_mutex(s.inner, { mut st =>
+        st.default_timezone = next_tz
+        st.wake_fd
+    })
+    signal_wake_fd(wake_fd)
+}
+
+pub fn Scheduler.stop(s: Scheduler) needs { minicrond.posix.Raw } {
+    let wake_fd = std.sync.Shared.with_mutex(s.inner, { mut st =>
+        st.stopped = true
+        st.wake_fd
+    })
+    signal_wake_fd(wake_fd)
+}
+
+pub fn Scheduler.next_fire_map(s: Scheduler) -> Map<str, i64> {
+    std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let out: Map<str, i64> = Map.new()
+        st.jobs.for_each({ name, job =>
+            if job.next_fire_us is .Some(nf) {
+                out.insert(name.clone(), nf)
+            }
+        })
+        out
+    })
+}
+
+priv fn effective_tz(d: minicrond.model.Definition, default_tz: str) -> str {
+    if !d.timezone.is_empty() {
+        d.timezone.clone()
+    } else if !default_tz.is_empty() {
+        default_tz.clone()
+    } else {
+        "UTC"
+    }
+}
+
+priv fn persist_schedule_state(
+    s: Scheduler,
+    def_id: i64,
+    sched_hash: str,
+    anchor_us: i64,
+    last_us: Option<i64>,
+    next_us: Option<i64>,
+) -> bool needs { std.sys.Fs } {
+    if s.exec.storage_degraded() {
+        return false
+    }
+    let res = try s.store.set_schedule_state(def_id, sched_hash, anchor_us, last_us, next_us)
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn max_after_us(last_us: Option<i64>, now_us: i64) -> i64 {
+    match last_us {
+        .Some(lu) => std.num.max(lu, now_us),
+        .None => now_us,
+    }
+}
+
+priv fn build_job_entry(
+    s: Scheduler,
+    d: minicrond.model.Definition,
+    def_hash: str,
+    tz_name: str,
+    sched_hash: str,
+    gen: u64,
+    prev_mem: Option<(i64, Option<i64>)>,
+) -> Option<JobEntry> needs { std.sys.Fs, std.sys.Random, minicrond.posix.Raw } {
+    let sched = minicrond.cron.parse_schedule(d.schedule) catch {
+        minicrond.cron.CronError { .. } => return .None,
+    }
+    let tz = minicrond.cron.load_timezone(tz_name) catch {
+        minicrond.cron.CronError { .. } => return .None,
+    }
+
+    let now_us = minicrond.posix.Raw.now_unix_us()
+    let now_mono = minicrond.posix.Raw.now_mono_us()
+
+    let anchor_us = now_us
+    let last_us: Option<i64> = .None
+    let persisted_last_us: Option<i64> = .None
+    let persisted_next_us: Option<i64> = .None
+    let has_persisted = false
+
+    match prev_mem {
+        .Some((p_anchor, p_last)) => {
+            anchor_us = p_anchor
+            last_us = p_last
+        },
+        .None => {
+            let state_res = try s.store.schedule_state(d.id)
+            match state_res {
+                .Ok(ss) if ss.schedule_hash == sched_hash => {
+                    anchor_us = ss.anchor_us
+                    last_us = ss.last_fire_us
+                    persisted_last_us = ss.last_fire_us
+                    persisted_next_us = ss.next_fire_us
+                    has_persisted = true
+
+                    // schedule_state is committed relaxed (ADR-18); the newest scheduled
+                    // run row provides a durable floor for last_fire_us.
+                    let fired_res = try s.store.last_scheduled_fire(d.id)
+                    if fired_res is .Ok(.Some(fired_us)) {
+                        let is_newer = match last_us {
+                            .None => true,
+                            .Some(lu) => fired_us > lu,
+                        }
+                        if is_newer {
+                            last_us = .Some(fired_us)
+                            has_persisted = false
+                        }
+                    }
+                },
+                .Err(se) if se.kind != minicrond.store.StoreErrorKind.NotFound => {
+                    // ADR-16: DB unreadable; schedule from now in memory without catch-up.
+                    anchor_us = now_us
+                    last_us = .None
+                    has_persisted = false
+                },
+                _ => {
+                    anchor_us = now_us
+                    last_us = .None
+                    let saved = persist_schedule_state(s, d.id, sched_hash, anchor_us, .None, .None)
+                    if saved {
+                        persisted_last_us = .None
+                        persisted_next_us = .None
+                        has_persisted = true
+                    }
+                },
+            }
+        },
+    }
+
+    let needs_catchup = false
+    let retry_backoff_us = RETRY_BACKOFF_MIN_US
+    let retry_at_mono_us: i64 = 0
+
+    // First-pass catch-up check relative to last_fire_us (or anchor_us before first fire).
+    let base_us = match last_us {
+        .Some(lu) => lu,
+        .None => anchor_us,
+    }
+    if base_us < now_us {
+        let count_all = d.catch_up != "latest"
+        if minicrond.cron.find_overdue(sched, tz, base_us, anchor_us, now_us, count_all) is .Some(overdue) {
+            if overdue.count > 0 {
+                let catchup_ok = if d.catch_up == "latest" {
+                    let trig = try s.exec.trigger(d, def_hash, minicrond.model.TRIGGER_SCHEDULE, .Some(overdue.latest_us), .None)
+                    trig.is_ok()
+                } else {
+                    let missed = try s.exec.record_missed(d, def_hash, overdue.count, overdue.latest_us)
+                    missed.is_ok()
+                }
+                if catchup_ok {
+                    last_us = .Some(overdue.latest_us)
+                    has_persisted = false
+                } else {
+                    needs_catchup = true
+                    retry_at_mono_us = now_mono + retry_backoff_us
+                    retry_backoff_us = std.num.min(retry_backoff_us * 2, RETRY_BACKOFF_MAX_US)
+                }
+            }
+        }
+    }
+
+    let after_us = max_after_us(last_us, minicrond.posix.Raw.now_unix_us())
+    let next_fire_us = minicrond.cron.next_fire_distinct_us(sched, tz, after_us, anchor_us, last_us)
+    if !needs_catchup {
+        let same_persisted = has_persisted && persisted_last_us == last_us && persisted_next_us == next_fire_us
+        if !same_persisted {
+            let saved = persist_schedule_state(s, d.id, sched_hash, anchor_us, last_us, next_fire_us)
+            if saved {
+                persisted_last_us = last_us
+                persisted_next_us = next_fire_us
+                has_persisted = true
+            }
+        }
+    }
+
+    .Some(JobEntry {
+        gen,
+        def: d.clone(),
+        def_hash: def_hash.clone(),
+        tz_name: tz_name.clone(),
+        sched_hash: sched_hash.clone(),
+        sched,
+        tz,
+        anchor_us,
+        last_us,
+        next_fire_us,
+        persisted_last_us,
+        persisted_next_us,
+        has_persisted,
+        needs_catchup,
+        retry_backoff_us,
+        retry_at_mono_us,
+        last_checked_mono_us: now_mono,
+    })
+}
+
+priv struct JobHashSnap {
+    id: i64
+    rev: i64
+    def_hash: str
+    sched_hash: str
+}
+
+priv struct JobMemSnap {
+    id: i64
+    sched_hash: str
+    anchor_us: i64
+    last_us: Option<i64>
+}
+
+pub fn Scheduler.reload(
+    s: Scheduler,
+    defs: [minicrond.model.Definition],
+) needs { std.sys.Fs, std.sys.Random, minicrond.posix.Raw } {
+    acquire_gate(s.reload_gate)
+    defer release_gate(s.reload_gate)
+
+    // Snapshot existing jobs metadata under mutex without holding mutex during DB/exec I/O.
+    let (stopped, default_tz, existing_hashes, existing_mem, start_gen) = std.sync.Shared.with_mutex(s.inner, { mut st =>
+        let hashes: Map<str, JobHashSnap> = Map.new()
+        let mems: Map<str, JobMemSnap> = Map.new()
+        if !st.stopped {
+            st.jobs.for_each({ name, job =>
+                hashes.insert(name.clone(), JobHashSnap {
+                    id: job.def.id,
+                    rev: job.def.revision,
+                    def_hash: job.def_hash.clone(),
+                    sched_hash: job.sched_hash.clone(),
+                })
+                mems.insert(name.clone(), JobMemSnap {
+                    id: job.def.id,
+                    sched_hash: job.sched_hash.clone(),
+                    anchor_us: job.anchor_us,
+                    last_us: job.last_us,
+                })
+            })
+        }
+        (st.stopped, st.default_timezone.clone(), move hashes, move mems, st.next_gen)
+    })
+    if stopped {
+        return
+    }
+
+    let keep_names: Set<str> = Set.new()
+    let prepared: Vec<JobEntry> = []
+    let alloc_gen = start_gen
+
+    for d in defs {
+        if d.kind != minicrond.model.KIND_JOB || !d.is_enabled() || d.schedule.is_empty() {
+            continue
+        }
+        let tz_name = effective_tz(d, default_tz)
+        let (_, def_hash) = minicrond.model.canonical_definition(d)
+        let sched_hash = minicrond.cron.schedule_hash(d.schedule, tz_name)
+
+        let unchanged = match existing_hashes.get_view(d.name) {
+            .Some(info) => {
+                info.id == d.id && info.rev == d.revision && info.def_hash == def_hash && info.sched_hash == sched_hash
+            },
+            .None => false,
+        }
+        if unchanged {
+            let _ = keep_names.insert(d.name.clone())
+            continue
+        }
+
+        // Preserve in-memory watermark if definition changed (e.g. command edit) while
+        // the definition ID and schedule+timezone hash stayed identical.
+        let prev_mem: Option<(i64, Option<i64>)> = match existing_mem.get_view(d.name) {
+            .Some(m) => {
+                if m.id == d.id && m.sched_hash == sched_hash {
+                    .Some((m.anchor_us, m.last_us))
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+
+        let gen = alloc_gen
+        alloc_gen = alloc_gen + 1u64
+        if build_job_entry(s, d, def_hash, tz_name, sched_hash, gen, prev_mem) is .Some(entry) {
+            prepared.push(move entry)
+        }
+    }
+
+    let wake_fd = std.sync.Shared.with_mutex(s.inner, { mut st =>
+        if st.stopped {
+            return -1i32
+        }
+        let next_jobs: Map<str, JobEntry> = Map.new()
+        for name in keep_names.items_view() {
+            if st.jobs.remove(name) is .Some(live_job) {
+                next_jobs.insert(name.clone(), move live_job)
+            }
+        }
+        while (try prepared.pop()).ok() is .Some(entry) {
+            let name = entry.def.name.clone()
+            next_jobs.insert(move name, move entry)
+        }
+        st.jobs = move next_jobs
+        if alloc_gen > st.next_gen {
+            st.next_gen = alloc_gen
+        }
+        st.wake_fd
+    })
+    signal_wake_fd(wake_fd)
+}
+
+pub fn Scheduler.run_loop(
+    s: Scheduler,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Random, minicrond.posix.Raw } {
+    let wake_fd = std.sync.Shared.with_mutex(s.inner, { mut st => st.wake_fd })
+    let prev_wall_us = minicrond.posix.Raw.now_unix_us()
+    let prev_mono_us = minicrond.posix.Raw.now_mono_us()
+
+    loop {
+        if wake_fd >= 0 {
+            let _ = minicrond.posix.Raw.eventfd_drain(wake_fd)
+        }
+
+        let stop_flag = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.SeqCst) })
+        if stop_flag {
+            break
+        }
+
+        let now_us = minicrond.posix.Raw.now_unix_us()
+        let now_mono = minicrond.posix.Raw.now_mono_us()
+
+        // Detect backward or significant forward wall-clock jumps (NTP step).
+        let wall_delta = now_us - prev_wall_us
+        let mono_delta = now_mono - prev_mono_us
+        let drift = wall_delta - mono_delta
+        let clock_jumped = now_us < prev_wall_us || drift > CLOCK_JUMP_THRESHOLD_US || drift < -CLOCK_JUMP_THRESHOLD_US
+        prev_wall_us = now_us
+        prev_mono_us = now_mono
+
+        let (is_stopped, due_actions, recompute_actions) = std.sync.Shared.with_mutex(s.inner, { mut st =>
+            if st.stopped {
+                let empty_due: Vec<DueAction> = []
+                let empty_rec: Vec<RecomputeAction> = []
+                return (true, move empty_due, move empty_rec)
+            }
+            let due: Vec<DueAction> = []
+            let rec: Vec<RecomputeAction> = []
+            let keys: Vec<str> = []
+            for k in st.jobs.keys_view() {
+                keys.push(k.clone())
+            }
+            for name in keys {
+                let .Some(job) = st.jobs.remove(name) else { continue }
+                if job.needs_catchup {
+                    if now_mono >= job.retry_at_mono_us {
+                        due.push(DueAction {
+                            name: name.clone(),
+                            gen: job.gen,
+                            is_catchup: true,
+                            def: job.def.clone(),
+                            def_hash: job.def_hash.clone(),
+                            sched_hash: job.sched_hash.clone(),
+                            sched: job.sched,
+                            tz: job.tz.clone(),
+                            anchor_us: job.anchor_us,
+                            last_us: job.last_us,
+                            scheduled_us: 0,
+                        })
+                    }
+                    st.jobs.insert(name.clone(), move job)
+                    continue
+                }
+
+                if job.next_fire_us is .Some(nf) {
+                    if now_us >= nf && now_mono >= job.retry_at_mono_us {
+                        due.push(DueAction {
+                            name: name.clone(),
+                            gen: job.gen,
+                            is_catchup: false,
+                            def: job.def.clone(),
+                            def_hash: job.def_hash.clone(),
+                            sched_hash: job.sched_hash.clone(),
+                            sched: job.sched,
+                            tz: job.tz.clone(),
+                            anchor_us: job.anchor_us,
+                            last_us: job.last_us,
+                            scheduled_us: nf,
+                        })
+                    } else if now_us < nf && (clock_jumped || (now_mono - job.last_checked_mono_us) >= MAX_POLL_WAIT_US) {
+                        // Recompute from wall time only while pending slot is still ahead (never defer a due slot).
+                        let after_us = max_after_us(job.last_us, now_us)
+                        let recomputed = minicrond.cron.next_fire_distinct_us(job.sched, job.tz, after_us, job.anchor_us, job.last_us)
+                        job.last_checked_mono_us = now_mono
+                        if recomputed != job.next_fire_us {
+                            job.next_fire_us = recomputed
+                            let should_persist = !(job.has_persisted && job.persisted_last_us == job.last_us && job.persisted_next_us == recomputed)
+                            rec.push(RecomputeAction {
+                                name: name.clone(),
+                                gen: job.gen,
+                                def_id: job.def.id,
+                                sched_hash: job.sched_hash.clone(),
+                                anchor_us: job.anchor_us,
+                                last_us: job.last_us,
+                                new_next_us: recomputed,
+                                should_persist,
+                            })
+                        }
+                    }
+                }
+                st.jobs.insert(name.clone(), move job)
+            }
+            (false, move due, move rec)
+        })
+
+        if is_stopped {
+            break
+        }
+
+        // Persist any recomputed next_fire_us values outside mutex.
+        for ra in recompute_actions {
+            if ra.should_persist {
+                let saved = persist_schedule_state(s, ra.def_id, ra.sched_hash, ra.anchor_us, ra.last_us, ra.new_next_us)
+                if saved {
+                    std.sync.Shared.with_mutex(s.inner, { mut st =>
+                        if st.jobs.remove(ra.name) is .Some(job) {
+                            if job.gen == ra.gen && job.last_us == ra.last_us && job.next_fire_us == ra.new_next_us {
+                                job.persisted_last_us = ra.last_us
+                                job.persisted_next_us = ra.new_next_us
+                                job.has_persisted = true
+                            }
+                            st.jobs.insert(ra.name.clone(), move job)
+                        }
+                    })
+                }
+            }
+        }
+
+        // Execute due fires and catch-up retries outside mutex.
+        let shutdown_hit = for act in due_actions {
+            let stop_now = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.SeqCst) })
+            if stop_now {
+                break true
+            }
+            let still_active = std.sync.Shared.with_mutex(s.inner, { mut st =>
+                if st.stopped {
+                    return false
+                }
+                match st.jobs.get_view(act.name) {
+                    .Some(j) => j.gen == act.gen,
+                    .None => false,
+                }
+            })
+            if !still_active {
+                continue
+            }
+
+            if act.is_catchup {
+                let cu_now = minicrond.posix.Raw.now_unix_us()
+                let base_us = match act.last_us {
+                    .Some(lu) => lu,
+                    .None => act.anchor_us,
+                }
+                let count_all = act.def.catch_up != "latest"
+                let overdue_opt: Option<minicrond.cron.OverdueResult> = if base_us < cu_now {
+                    minicrond.cron.find_overdue(act.sched, act.tz, base_us, act.anchor_us, cu_now, count_all)
+                } else {
+                    .None
+                }
+                let ok = true
+                let new_last = act.last_us
+                if overdue_opt is .Some(overdue) {
+                    if overdue.count > 0 {
+                        if act.def.catch_up == "latest" {
+                            match try s.exec.trigger(act.def, act.def_hash, minicrond.model.TRIGGER_SCHEDULE, .Some(overdue.latest_us), .None) {
+                                .Ok(_) => {
+                                    new_last = .Some(overdue.latest_us)
+                                },
+                                .Err(ee) => {
+                                    if ee.kind == minicrond.executor.ExecErrorKind.Shutdown {
+                                        break true
+                                    }
+                                    ok = false
+                                },
+                            }
+                        } else {
+                            match try s.exec.record_missed(act.def, act.def_hash, overdue.count, overdue.latest_us) {
+                                .Ok(_) => {
+                                    new_last = .Some(overdue.latest_us)
+                                },
+                                .Err(ee) => {
+                                    if ee.kind == minicrond.executor.ExecErrorKind.Shutdown {
+                                        break true
+                                    }
+                                    ok = false
+                                },
+                            }
+                        }
+                    }
+                }
+                if ok {
+                    let after_us = max_after_us(new_last, minicrond.posix.Raw.now_unix_us())
+                    let following = minicrond.cron.next_fire_distinct_us(act.sched, act.tz, after_us, act.anchor_us, new_last)
+                    let saved = persist_schedule_state(s, act.def.id, act.sched_hash, act.anchor_us, new_last, following)
+                    let chk_mono = minicrond.posix.Raw.now_mono_us()
+                    std.sync.Shared.with_mutex(s.inner, { mut st =>
+                        if st.jobs.remove(act.name) is .Some(job) {
+                            if job.gen == act.gen {
+                                job.last_us = new_last
+                                job.next_fire_us = following
+                                job.needs_catchup = false
+                                job.retry_backoff_us = RETRY_BACKOFF_MIN_US
+                                job.retry_at_mono_us = 0
+                                job.last_checked_mono_us = chk_mono
+                                if saved {
+                                    job.persisted_last_us = new_last
+                                    job.persisted_next_us = following
+                                    job.has_persisted = true
+                                } else {
+                                    job.has_persisted = false
+                                }
+                            }
+                            st.jobs.insert(act.name.clone(), move job)
+                        }
+                    })
+                } else {
+                    let retry_mono = minicrond.posix.Raw.now_mono_us()
+                    std.sync.Shared.with_mutex(s.inner, { mut st =>
+                        if st.jobs.remove(act.name) is .Some(job) {
+                            if job.gen == act.gen {
+                                job.needs_catchup = true
+                                job.retry_at_mono_us = retry_mono + job.retry_backoff_us
+                                job.retry_backoff_us = std.num.min(job.retry_backoff_us * 2, RETRY_BACKOFF_MAX_US)
+                            }
+                            st.jobs.insert(act.name.clone(), move job)
+                        }
+                    })
+                }
+            } else {
+                // Normal scheduled occurrence fire.
+                let trig_res = try s.exec.trigger(act.def, act.def_hash, minicrond.model.TRIGGER_SCHEDULE, .Some(act.scheduled_us), .None)
+                match trig_res {
+                    .Ok(_) => {
+                        let new_last: Option<i64> = .Some(act.scheduled_us)
+                        let after_us = max_after_us(new_last, minicrond.posix.Raw.now_unix_us())
+                        let following = minicrond.cron.next_fire_distinct_us(act.sched, act.tz, after_us, act.anchor_us, new_last)
+                        let saved = persist_schedule_state(s, act.def.id, act.sched_hash, act.anchor_us, new_last, following)
+                        let chk_mono = minicrond.posix.Raw.now_mono_us()
+                        std.sync.Shared.with_mutex(s.inner, { mut st =>
+                            if st.jobs.remove(act.name) is .Some(job) {
+                                if job.gen == act.gen {
+                                    job.last_us = new_last
+                                    job.next_fire_us = following
+                                    job.needs_catchup = false
+                                    job.retry_backoff_us = RETRY_BACKOFF_MIN_US
+                                    job.retry_at_mono_us = 0
+                                    job.last_checked_mono_us = chk_mono
+                                    if saved {
+                                        job.persisted_last_us = new_last
+                                        job.persisted_next_us = following
+                                        job.has_persisted = true
+                                    } else {
+                                        job.has_persisted = false
+                                    }
+                                }
+                                st.jobs.insert(act.name.clone(), move job)
+                            }
+                        })
+                    },
+                    .Err(ee) => {
+                        if ee.kind == minicrond.executor.ExecErrorKind.Shutdown {
+                            break true
+                        }
+                        // Do NOT advance last_us; back off 1s..60s and apply catch-up on retry.
+                        let retry_mono = minicrond.posix.Raw.now_mono_us()
+                        std.sync.Shared.with_mutex(s.inner, { mut st =>
+                            if st.jobs.remove(act.name) is .Some(job) {
+                                if job.gen == act.gen {
+                                    job.needs_catchup = true
+                                    job.retry_at_mono_us = retry_mono + job.retry_backoff_us
+                                    job.retry_backoff_us = std.num.min(job.retry_backoff_us * 2, RETRY_BACKOFF_MAX_US)
+                                }
+                                st.jobs.insert(act.name.clone(), move job)
+                            }
+                        })
+                    },
+                }
+            }
+        } else {
+            false
+        }
+
+        if shutdown_hit {
+            break
+        }
+
+        // Compute bounded sleep until earliest due job or 30s cap.
+        let sleep_now_us = minicrond.posix.Raw.now_unix_us()
+        let sleep_now_mono = minicrond.posix.Raw.now_mono_us()
+        let (stopped_now, sleep_us) = std.sync.Shared.with_mutex(s.inner, { mut st =>
+            if st.stopped {
+                return (true, 0i64)
+            }
+            let min_wait: i64 = MAX_POLL_WAIT_US
+            st.jobs.for_each({ _, job =>
+                if job.needs_catchup {
+                    let rem = job.retry_at_mono_us - sleep_now_mono
+                    if rem <= 0 {
+                        min_wait = 0
+                    } else if rem < min_wait {
+                        min_wait = rem
+                    }
+                } else if job.next_fire_us is .Some(nf) {
+                    let wall_rem = nf - sleep_now_us
+                    let mono_rem = job.retry_at_mono_us - sleep_now_mono
+                    let rem = std.num.max(wall_rem, mono_rem)
+                    if rem <= 0 {
+                        min_wait = 0
+                    } else if rem < min_wait {
+                        min_wait = rem
+                    }
+                }
+            })
+            (false, min_wait)
+        })
+
+        let stop_check = std.sync.Shared.with(stop, { a => a.load(std.sync.Ordering.SeqCst) })
+        if stopped_now || stop_check {
+            break
+        }
+
+        if sleep_us > 0 {
+            let sleep_ms = (sleep_us + 999) / 1000
+            let clamped_ms = std.num.clamp(sleep_ms, 1i64, 30_000i64)
+            if wake_fd >= 0 {
+                let _ = minicrond.posix.Raw.poll_readable(wake_fd, clamped_ms.to_i32())
+            } else {
+                minicrond.posix.Raw.sleep_ms(clamped_ms.to_i32())
+            }
+        }
+    }
+}

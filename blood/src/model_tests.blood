@@ -1,0 +1,32 @@
+namespace minicrond.model
+
+test "model canonical json and validation" {
+    provide { std.sys.Host } {
+        assert is_valid_name("job-1_a.b")
+        assert !is_valid_name("-bad")
+        assert !is_valid_name("BAD")
+        let id = new_uuid_v4()?
+        assert is_canonical_uuid(id)
+        assert is_valid_run_id(id)
+        let d = Definition {
+            id: 42,
+            name: "hello",
+            kind: KIND_JOB,
+            revision: 3,
+            command: "echo hi",
+            shell: "/bin/sh",
+            grace: 10,
+            stop_signal: "SIGTERM",
+            success_codes: [0],
+            has_success_codes: true,
+        }
+        let (json, hash) = canonical_definition(d)
+        assert !json.contains("definition_id")
+        assert !json.contains("revision")
+        assert hash.len() == 64
+        let back = decode_definition_json(json)?
+        assert back.name == "hello"
+        assert back.command == "echo hi"
+        assert back.grace == 10
+    }
+}

@@ -1,0 +1,395 @@
+namespace minicrond.scheduler
+
+priv fn send_exec(ch: std.sync.Channel<minicrond.executor.Executor>, move e: minicrond.executor.Executor) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let res = ch.try_send(move e)
+    match move res {
+        .Ok(_) => {},
+        .Err(err) => match move err {
+            .Full { item } => item.release(),
+            .Closed { item } => item.release(),
+        },
+    }
+}
+
+priv fn close_exec_ch(move ch: std.sync.Channel<minicrond.executor.Executor>) needs { std.sys.Fs, minicrond.posix.Raw } {
+    std.sync.Channel.close_drain(move ch, { move e => e.release() })
+}
+
+priv fn send_sched(ch: std.sync.Channel<Scheduler>, move s: Scheduler) needs { std.sys.Fs, minicrond.posix.Raw } {
+    let res = ch.try_send(move s)
+    match move res {
+        .Ok(_) => {},
+        .Err(err) => match move err {
+            .Full { item } => item.release(),
+            .Closed { item } => item.release(),
+        },
+    }
+}
+
+priv fn close_sched_ch(move ch: std.sync.Channel<Scheduler>) needs { std.sys.Fs, minicrond.posix.Raw } {
+    std.sync.Channel.close_drain(move ch, { move s => s.release() })
+}
+
+priv fn make_sched_job(name: str, schedule: str, catch_up: str, cmd: str) -> minicrond.model.Definition {
+    minicrond.model.Definition {
+        name: name.clone(),
+        kind: minicrond.model.KIND_JOB,
+        command: cmd.clone(),
+        shell: "/bin/sh",
+        schedule: schedule.clone(),
+        timezone: "UTC",
+        catch_up: catch_up.clone(),
+        on_overlap: "parallel",
+        env_base: "clean",
+        grace: 2,
+        stop_signal: "SIGTERM",
+        success_codes: [0],
+        has_success_codes: true,
+        retry_delay: 1,
+        enabled: .Some(true),
+    }
+}
+
+priv fn list_job_runs(
+    st: minicrond.store.Store,
+    job: str,
+) -> Vec<minicrond.model.Run> needs { std.sys.Fs } {
+    match try st.runs_page(job, 100, "", "") {
+        .Ok((runs, _)) => runs,
+        .Err(_) => [],
+    }
+}
+
+test "scheduler every 1s fires and populates next_fire_map" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-sched-every-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let exec = minicrond.executor.Executor.new(store, logs, minicrond.executor.ExecutorOptions {
+            max_concurrent_runs: 4,
+        })
+        defer exec.release()
+
+        let sched = Scheduler.new(store, exec, "UTC")
+        defer sched.release()
+
+        let def = store.put_definition(make_sched_job("ticker", "@every 1s", "none", "true"), 0, false, "test")?
+        let defs = store.definitions()?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<minicrond.executor.Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<minicrond.executor.Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        let ch_s = std.sync.Channel.new<Scheduler>(1u64)
+        defer close_sched_ch(move ch_s)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+        send_sched(ch_s, sched.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                if move e_res is .Ok(e_r) {
+                    minicrond.executor.Executor.run_reactor_loop(e_r, s_r)
+                    e_r.release()
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                if move e_res is .Ok(e_b) {
+                    minicrond.executor.Executor.run_background_loop(e_b, s_b)
+                    e_b.release()
+                }
+            }
+            let s_task = fork {
+                let s_s = stop.share()
+                defer std.sync.Shared.release_atomic(move s_s)
+                let sc_res = try ch_s.recv()
+                if move sc_res is .Ok(sc) {
+                    Scheduler.run_loop(sc, s_s)
+                    sc.release()
+                }
+            }
+
+            sched.reload(defs.view_of())
+            let nf_map = sched.next_fire_map()
+            assert nf_map.contains("ticker")
+            let first_nf = nf_map.get_view("ticker") ?? 0
+            assert first_nf > 0
+
+            // Wait up to 6s for at least 2 scheduled runs to complete.
+            let deadline = minicrond.posix.Raw.now_mono_us() + 6_000_000
+            let run_count: u64 = 0u64
+            while minicrond.posix.Raw.now_mono_us() < deadline {
+                let runs = list_job_runs(store, def.name)
+                run_count = runs.len()
+                if run_count >= 2u64 {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(50)
+            }
+
+            let nf_after = sched.next_fire_map().get_view("ticker") ?? 0
+            sched.stop()
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            s_task.join_ok()
+            r_task.join_ok()
+            b_task.join_ok()
+
+            assert run_count >= 2u64
+            assert nf_after > first_nf
+        }
+    }
+}
+
+test "scheduler catch_up none records missed and latest triggers latest occurrence" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-sched-catchup-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let exec = minicrond.executor.Executor.new(store, logs, minicrond.executor.ExecutorOptions {
+            max_concurrent_runs: 4,
+        })
+        defer exec.release()
+
+        let sched = Scheduler.new(store, exec, "UTC")
+        defer sched.release()
+
+        let d_none = store.put_definition(make_sched_job("cu-none", "@every 10s", "none", "true"), 0, false, "test")?
+        let d_latest = store.put_definition(make_sched_job("cu-latest", "@every 10s", "latest", "true"), 0, false, "test")?
+
+        // Seed schedule_state 35s in the past (3 overdue occurrences: +10s, +20s, +30s).
+        let now_us = minicrond.posix.Raw.now_unix_us()
+        let anchor_us = now_us - 35_000_000
+        let hash = minicrond.cron.schedule_hash("@every 10s", "UTC")
+        store.set_schedule_state(d_none.id, hash, anchor_us, .None, .None)?
+        store.set_schedule_state(d_latest.id, hash, anchor_us, .None, .None)?
+
+        let defs = store.definitions()?
+
+        let stop = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let ch_r = std.sync.Channel.new<minicrond.executor.Executor>(1u64)
+        defer close_exec_ch(move ch_r)
+        let ch_b = std.sync.Channel.new<minicrond.executor.Executor>(1u64)
+        defer close_exec_ch(move ch_b)
+        send_exec(ch_r, exec.share())
+        send_exec(ch_b, exec.share())
+
+        scope {
+            let r_task = fork {
+                let s_r = stop.share()
+                defer std.sync.Shared.release_atomic(move s_r)
+                let e_res = try ch_r.recv()
+                if move e_res is .Ok(e_r) {
+                    minicrond.executor.Executor.run_reactor_loop(e_r, s_r)
+                    e_r.release()
+                }
+            }
+            let b_task = fork {
+                let s_b = stop.share()
+                defer std.sync.Shared.release_atomic(move s_b)
+                let e_res = try ch_b.recv()
+                if move e_res is .Ok(e_b) {
+                    minicrond.executor.Executor.run_background_loop(e_b, s_b)
+                    e_b.release()
+                }
+            }
+
+            // Reload performs first-pass catch-up immediately.
+            sched.reload(defs.view_of())
+
+            // Wait briefly for the triggered cu-latest run to finish.
+            let deadline = minicrond.posix.Raw.now_mono_us() + 4_000_000
+            while minicrond.posix.Raw.now_mono_us() < deadline {
+                let l_runs = list_job_runs(store, "cu-latest")
+                if !l_runs.is_empty() && minicrond.model.is_terminal(l_runs[0u64].status) {
+                    break
+                }
+                minicrond.posix.Raw.sleep_ms(30)
+            }
+
+            sched.stop()
+            exec.shutdown(3000)
+            std.sync.Shared.with(stop, { a => a.store(true, std.sync.Ordering.SeqCst) })
+            r_task.join_ok()
+            b_task.join_ok()
+
+            let none_runs = list_job_runs(store, "cu-none")
+            assert none_runs.len() == 1u64
+            assert none_runs[0u64].status == minicrond.model.STATUS_MISSED
+            assert none_runs[0u64].missed_count == 3
+            assert none_runs[0u64].scheduled_for_us == .Some(anchor_us + 30_000_000)
+
+            let latest_runs = list_job_runs(store, "cu-latest")
+            assert latest_runs.len() == 1u64
+            assert latest_runs[0u64].status == minicrond.model.STATUS_SUCCEEDED
+            assert latest_runs[0u64].trigger == minicrond.model.TRIGGER_SCHEDULE
+            assert latest_runs[0u64].scheduled_for_us == .Some(anchor_us + 30_000_000)
+
+            // Verify persisted watermark advanced to anchor + 30s.
+            let ss_none = store.schedule_state(d_none.id)?
+            assert ss_none.last_fire_us == .Some(anchor_us + 30_000_000)
+            let ss_latest = store.schedule_state(d_latest.id)?
+            assert ss_latest.last_fire_us == .Some(anchor_us + 30_000_000)
+        }
+    }
+}
+
+test "scheduler reload diffs unchanged jobs removes disabled and respects last_scheduled_fire floor" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-sched-diff-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let exec = minicrond.executor.Executor.new(store, logs, minicrond.executor.ExecutorOptions {
+            max_concurrent_runs: 4,
+        })
+        defer exec.release()
+
+        let sched = Scheduler.new(store, exec, "UTC")
+        defer sched.release()
+
+        let d1 = store.put_definition(make_sched_job("keep-me", "@every 1h", "none", "true"), 0, false, "test")?
+        let d2 = store.put_definition(make_sched_job("disable-me", "@every 1h", "none", "true"), 0, false, "test")?
+        let d3 = store.put_definition(make_sched_job("floor-job", "@every 10s", "latest", "true"), 0, false, "test")?
+
+        // Simulate stale schedule_state (45s ago) while a durable run exists at -5s (no overdue fire!).
+        let now_us = minicrond.posix.Raw.now_unix_us()
+        let anchor_us = now_us - 45_000_000
+        let recent_fire_us = now_us - 5_000_000
+        let h3 = minicrond.cron.schedule_hash("@every 10s", "UTC")
+        store.set_schedule_state(d3.id, h3, anchor_us, .None, .None)?
+        store.create_run(minicrond.model.Run {
+            id: "run-floor-1",
+            definition_id: d3.id,
+            job: d3.name.clone(),
+            kind: minicrond.model.KIND_JOB,
+            revision: d3.revision,
+            definition_hash: "h",
+            status: minicrond.model.STATUS_SUCCEEDED,
+            trigger: minicrond.model.TRIGGER_SCHEDULE,
+            scheduled_for_us: .Some(recent_fire_us),
+            queued_us: recent_fire_us,
+            ended_us: .Some(recent_fire_us),
+        })?
+
+        let defs1 = store.definitions()?
+        sched.reload(defs1.view_of())
+
+        // floor-job must NOT have triggered a catch-up run because last_scheduled_fire was only 5s ago (< 10s interval)!
+        let floor_runs = list_job_runs(store, "floor-job")
+        assert floor_runs.len() == 1u64
+
+        let map1 = sched.next_fire_map()
+        assert map1.contains("keep-me")
+        assert map1.contains("disable-me")
+        assert map1.contains("floor-job")
+        let keep_nf_1 = map1.get_view("keep-me") ?? 0
+
+        // Disable d2 and add a worker (workers must not be scheduled).
+        store.set_enabled(d2.name, false)?
+        let _ = store.put_definition(minicrond.model.Definition {
+            name: "a-worker",
+            kind: minicrond.model.KIND_WORKER,
+            command: "sleep 10",
+            shell: "/bin/sh",
+            timezone: "UTC",
+            env_base: "clean",
+            grace: 2,
+            stop_signal: "SIGTERM",
+            restart: "always",
+            restart_delay: 1,
+            max_restart_attempts: 3,
+            healthy_after: 5,
+            enabled: .Some(true),
+            autostart: .Some(true),
+        }, 0, false, "test")?
+
+        minicrond.posix.Raw.sleep_ms(30)
+        let defs2 = store.definitions()?
+        sched.reload(defs2.view_of())
+
+        let map2 = sched.next_fire_map()
+        assert map2.contains("keep-me")
+        assert !map2.contains("disable-me")
+        assert !map2.contains("a-worker")
+        // Unchanged job kept its exact in-memory anchor and next_fire_us!
+        assert (map2.get_view("keep-me") ?? 0) == keep_nf_1
+        let _ = d1
+
+        sched.stop()
+        exec.shutdown(1000)
+    }
+}
+
+test "scheduler set_default_timezone and cron schedule next_fire_map" {
+    provide { std.sys.Host, std.tasks.PoolTasks, minicrond.posix.Raw } {
+        let tmp = std.r#test.TempDir.with_prefix("mc-sched-tz-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+
+        let store = minicrond.store.Store.open(dir, "normal", false)?
+        defer store.release()
+        let none_db: Option<minicrond.logdb.LogDb> = .None
+        let logs = minicrond.logstore.LogStore.open(dir, move none_db)?
+        defer logs.close()
+
+        let exec = minicrond.executor.Executor.new(store, logs, minicrond.executor.ExecutorOptions {
+            max_concurrent_runs: 4,
+        })
+        defer exec.release()
+
+        let sched = Scheduler.new(store, exec, "UTC")
+        defer sched.release()
+
+        let d = make_sched_job("cron-job", "0 3 * * *", "none", "true")
+        d.timezone = ""
+        let saved = store.put_definition(d, 0, false, "test")?
+        let defs = store.definitions()?
+
+        sched.reload(defs.view_of())
+        let nf_utc = sched.next_fire_map().get_view("cron-job") ?? 0
+        assert nf_utc > 0
+
+        // Changing default timezone and reloading updates the effective schedule hash and next_fire_us.
+        sched.set_default_timezone("America/New_York")
+        sched.reload(defs.view_of())
+        let nf_ny = sched.next_fire_map().get_view("cron-job") ?? 0
+        assert nf_ny > 0
+        assert nf_ny != nf_utc
+
+        let ss = store.schedule_state(saved.id)?
+        assert ss.schedule_hash == minicrond.cron.schedule_hash("0 3 * * *", "America/New_York")
+
+        sched.stop()
+        exec.shutdown(1000)
+    }
+}

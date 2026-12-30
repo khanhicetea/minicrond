@@ -1,0 +1,883 @@
+namespace minicrond.model
+
+pub const KIND_JOB: str = "job"
+pub const KIND_WORKER: str = "worker"
+
+pub const STATUS_QUEUED: str = "queued"
+pub const STATUS_PENDING: str = "pending"
+pub const STATUS_RUNNING: str = "running"
+pub const STATUS_SUCCEEDED: str = "succeeded"
+pub const STATUS_FAILED: str = "failed"
+pub const STATUS_TIMEOUT: str = "timeout"
+pub const STATUS_STOPPED: str = "stopped"
+pub const STATUS_INTERRUPTED: str = "interrupted"
+pub const STATUS_SKIPPED: str = "skipped"
+pub const STATUS_MISSED: str = "missed"
+pub const STATUS_EXHAUSTED: str = "exhausted"
+
+pub const TRIGGER_SCHEDULE: str = "schedule"
+pub const TRIGGER_MANUAL: str = "manual"
+pub const TRIGGER_STARTUP: str = "startup"
+pub const TRIGGER_RETRY: str = "retry"
+
+pub const MAX_ALERT_CHANNELS: u64 = 100
+
+pub fn is_terminal(status: str) -> bool {
+    match status {
+        "succeeded" | "failed" | "timeout" | "stopped" | "interrupted" | "skipped" | "missed" => true,
+        _ => false,
+    }
+}
+
+pub fn is_valid_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 100 {
+        return false
+    }
+    let first = name.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) {
+        return false
+    }
+    for i in 1u64..n {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_canonical_uuid(s: str) -> bool {
+    if s.len() != 36 {
+        return false
+    }
+    for i in 0u64..36u64 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else {
+            let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            if !hex { return false }
+        }
+    }
+    true
+}
+
+pub fn is_valid_run_id(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '.' || b == '/' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15u8).to_u64()
+        out.push_byte(hex.byte(hi))
+        out.push_byte(hex.byte(lo))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    hex_encode(digest)
+}
+
+pub fn sha256_str_hex(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    sha256_hex(b.view_of())
+}
+
+pub fn new_uuid_v4() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16)?
+    let b0 = raw[0]
+    let b1 = raw[1]
+    let b2 = raw[2]
+    let b3 = raw[3]
+    let b4 = raw[4]
+    let b5 = raw[5]
+    let b6 = (raw[6] & 0x0fu8) | 0x40u8
+    let b7 = raw[7]
+    let b8 = (raw[8] & 0x3fu8) | 0x80u8
+    let b9 = raw[9]
+    let b10 = raw[10]
+    let b11 = raw[11]
+    let b12 = raw[12]
+    let b13 = raw[13]
+    let b14 = raw[14]
+    let b15 = raw[15]
+    let h = hex_encode([b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15])
+    let out = std.bytes.Bytes.with_capacity(36)
+    let hb = std.bytes.of_str(h)
+    out.push_bytes(hb.view_of()[0..8])
+    out.push_byte('-')
+    out.push_bytes(hb.view_of()[8..12])
+    out.push_byte('-')
+    out.push_bytes(hb.view_of()[12..16])
+    out.push_byte('-')
+    out.push_bytes(hb.view_of()[16..20])
+    out.push_byte('-')
+    out.push_bytes(hb.view_of()[20..32])
+    out.to_str() ?? ""
+}
+
+pub fn format_rfc3339_us(us: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: us * 1000 })
+}
+
+pub fn parse_rfc3339_us(s: str) -> i64 fails { std.Malformed } {
+    let ts = std.time.parse_rfc3339(s)?
+    ts.ns / 1000
+}
+
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0u64..a.len {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0
+}
+
+@derive(Eq)
+pub struct Definition {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub kind: str = "job"
+    pub revision: i64 = 0
+    pub source: str = ""
+    pub enabled: Option<bool> = .None
+    pub command: str = ""
+    pub argv: Vec<str> = []
+    pub shell: str = ""
+    pub schedule: str = ""
+    pub timezone: str = ""
+    pub catch_up: str = ""
+    pub on_overlap: str = ""
+    pub on_history_unavailable: str = ""
+    pub retries: i64 = 0
+    pub retry_delay: i64 = 0
+    pub run_on_start: bool = false
+    pub run_as: str = ""
+    pub working_dir: str = ""
+    pub env_base: str = ""
+    pub env: Map<str, str> = Map.new()
+    pub has_env: bool = false
+    pub secret_env: Map<str, str> = Map.new()
+    pub has_secret_env: bool = false
+    pub env_file: str = ""
+    pub timeout: i64 = 0
+    pub grace: i64 = 0
+    pub stop_signal: str = ""
+    pub success_codes: Vec<i64> = []
+    pub has_success_codes: bool = false
+    pub keep_runs: i64 = 0
+    pub keep_for: i64 = 0
+    pub log_max: i64 = 0
+    pub log_on_full: str = ""
+    pub labels: Map<str, str> = Map.new()
+    pub has_labels: bool = false
+    pub alerts: Vec<str> = []
+    pub has_alerts: bool = false
+    pub autostart: Option<bool> = .None
+    pub restart: str = ""
+    pub restart_delay: i64 = 0
+    pub max_restart_attempts: i64 = 0
+    pub restart_backoff_max: i64 = 0
+    pub healthy_after: i64 = 0
+    pub priority: i64 = 0
+    pub next_fire_at: Option<i64> = .None
+}
+
+pub fn Definition.is_enabled(d: Definition) -> bool {
+    match d.enabled {
+        .None => true,
+        .Some(v) => v,
+    }
+}
+
+pub fn Definition.does_autostart(d: Definition) -> bool {
+    match d.autostart {
+        .None => true,
+        .Some(v) => v,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ResourceUsage {
+    pub user_cpu_us: i64 = 0
+    pub system_cpu_us: i64 = 0
+    pub peak_rss_bytes: i64 = 0
+}
+
+@derive(Eq)
+pub struct Run {
+    pub id: str = ""
+    pub definition_id: i64 = 0
+    pub job: str = ""
+    pub kind: str = ""
+    pub revision: i64 = 0
+    pub definition_hash: str = ""
+    pub status: str = ""
+    pub end_reason: str = ""
+    pub trigger: str = ""
+    pub attempt: i64 = 1
+    pub parent_run_id: str = ""
+    pub scheduled_for_us: Option<i64> = .None
+    pub missed_count: i64 = 0
+    pub boot_id: str = ""
+    pub pid: i64 = 0
+    pub pgid: i64 = 0
+    pub process_start_id: str = ""
+    pub exit_code: Option<i64> = .None
+    pub signal: str = ""
+    pub queued_us: i64 = 0
+    pub started_us: Option<i64> = .None
+    pub ended_us: Option<i64> = .None
+    pub log_ref: str = ""
+    pub log_bytes: i64 = 0
+    pub log_truncated: bool = false
+    pub resource_usage: Option<ResourceUsage> = .None
+}
+
+@derive(Eq)
+pub struct WorkerExhaustion {
+    pub reason: str = ""
+    pub last_run_id: str = ""
+    pub attempts: i64 = 0
+    pub revision: i64 = 0
+    pub at_us: i64 = 0
+}
+
+@derive(Eq)
+pub struct AlertChannel {
+    pub name: str = ""
+    pub channel_type: str = ""
+    pub bot_token: str = ""
+    pub has_bot_token: bool = false
+    pub chat_id: str = ""
+    pub disable_notification: bool = false
+    pub batch_window: i64 = 0
+    pub notify_on: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct AlertDelivery {
+    pub channel: str = ""
+    pub status: str = ""
+    pub attempts: i64 = 0
+    pub last_error: str = ""
+    pub updated_us: i64 = 0
+}
+
+pub struct ValidationError {
+    pub message: str
+}
+
+pub fn alert_status_order(s: str) -> Option<u64> {
+    match s {
+        "succeeded" => .Some(0),
+        "failed" => .Some(1),
+        "timeout" => .Some(2),
+        "skipped" => .Some(3),
+        "missed" => .Some(4),
+        "exhausted" => .Some(5),
+        _ => .None,
+    }
+}
+
+pub fn default_notify_on() -> Vec<str> {
+    ["failed", "timeout", "exhausted"]
+}
+
+pub fn AlertChannel.redacted(c: AlertChannel) -> AlertChannel {
+    let out = c.clone()
+    out.has_bot_token = !out.bot_token.is_empty()
+    out.bot_token = ""
+    out
+}
+
+pub fn AlertChannel.normalize(mut c: AlertChannel) fails { ValidationError } {
+    if !is_valid_name(c.name) {
+        fail ValidationError { message: "invalid alert channel name" }
+    }
+    if c.channel_type != "telegram" {
+        fail ValidationError { message: "unsupported alert channel type" }
+    }
+    if c.batch_window == 0 {
+        c.batch_window = 10
+    }
+    if c.batch_window < 1 || c.batch_window > 3600 {
+        fail ValidationError { message: "batch_window must be between 1 and 3600 seconds" }
+    }
+    if c.notify_on.is_empty() {
+        c.notify_on = default_notify_on()
+    } else {
+        let seen = [false; 6]
+        for s in c.notify_on {
+            match alert_status_order(s) {
+                .Some(idx) => { seen[idx] = true },
+                .None => fail ValidationError { message: "invalid notify_on status: $s" },
+            }
+        }
+        let ordered: Vec<str> = []
+        let names = ["succeeded", "failed", "timeout", "skipped", "missed", "exhausted"]
+        for i in 0u64..6u64 {
+            if seen[i] {
+                ordered.push(names[i].clone())
+            }
+        }
+        c.notify_on = ordered
+    }
+    if c.chat_id.is_empty() || c.chat_id.len() > 256 {
+        fail ValidationError { message: "chat_id must be 1..256 characters" }
+    }
+    for i in 0u64..c.chat_id.len() {
+        let b = c.chat_id.byte(i)
+        if b == '\r' || b == '\n' {
+            fail ValidationError { message: "chat_id must not contain newlines" }
+        }
+    }
+    if c.bot_token.is_empty() || c.bot_token.len() > 256 {
+        fail ValidationError { message: "invalid bot_token" }
+    }
+    let colon_pos = c.bot_token.find(":") catch {
+        NotFound { .. } => fail ValidationError { message: "invalid bot_token" }
+    }
+    if colon_pos == 0 || colon_pos + 1 >= c.bot_token.len() {
+        fail ValidationError { message: "invalid bot_token" }
+    }
+    for i in 0u64..colon_pos {
+        let b = c.bot_token.byte(i)
+        if b < '0' || b > '9' {
+            fail ValidationError { message: "invalid bot_token" }
+        }
+    }
+    for i in (colon_pos + 1)..c.bot_token.len() {
+        let b = c.bot_token.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            fail ValidationError { message: "invalid bot_token" }
+        }
+    }
+    c.has_bot_token = false
+}
+
+// Go-compatible JSON string escaping (including <, >, & like encoding/json)
+pub fn push_json_str_go(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let hex = "0123456789abcdef"
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        match b {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            _ if b < 0x20u8 => {
+                out.push_str("\\u00")
+                out.push_byte(hex.byte((b >> 4).to_u64()))
+                out.push_byte(hex.byte((b & 15u8).to_u64()))
+            },
+            _ => out.push_byte(b),
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_comma(mut out: std.bytes.Bytes, mut first: bool) {
+    if !first {
+        out.push_byte(',')
+    }
+    first = false
+}
+
+priv fn push_kv_str(mut out: std.bytes.Bytes, mut first: bool, k: str, v: str) {
+    push_comma(mut out, mut first)
+    push_json_str_go(mut out, k)
+    out.push_byte(':')
+    push_json_str_go(mut out, v)
+}
+
+priv fn push_kv_i64(mut out: std.bytes.Bytes, mut first: bool, k: str, v: i64) {
+    push_comma(mut out, mut first)
+    push_json_str_go(mut out, k)
+    out.push_byte(':')
+    out.push_i64(v)
+}
+
+priv fn push_kv_bool(mut out: std.bytes.Bytes, mut first: bool, k: str, v: bool) {
+    push_comma(mut out, mut first)
+    push_json_str_go(mut out, k)
+    out.push_byte(':')
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_kv_str_vec(mut out: std.bytes.Bytes, mut first: bool, k: str, items: [str]) {
+    push_comma(mut out, mut first)
+    push_json_str_go(mut out, k)
+    out.push_str(":[")
+    for i in 0u64..items.len {
+        if i > 0 { out.push_byte(',') }
+        push_json_str_go(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_kv_i64_vec(mut out: std.bytes.Bytes, mut first: bool, k: str, items: [i64]) {
+    push_comma(mut out, mut first)
+    push_json_str_go(mut out, k)
+    out.push_str(":[")
+    for i in 0u64..items.len {
+        if i > 0 { out.push_byte(',') }
+        out.push_i64(items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_kv_str_map(mut out: std.bytes.Bytes, mut first: bool, k: str, m: Map<str, str>) {
+    let keys: Vec<str> = []
+    for key in m.keys_view() {
+        keys.push(key.clone())
+    }
+    keys.sort()
+    push_comma(mut out, mut first)
+    push_json_str_go(mut out, k)
+    out.push_str(":{")
+    for i in 0u64..keys.len() {
+        if i > 0 { out.push_byte(',') }
+        push_json_str_go(mut out, keys[i])
+        out.push_byte(':')
+        let val = m.get_view(keys[i]) ?? ""
+        push_json_str_go(mut out, val.to_owned())
+    }
+    out.push_byte('}')
+}
+
+// Exact Go encoding/json marshaling of model.Definition (field order, omitempty, omitzero, sorted map keys)
+pub fn encode_definition_json(d: Definition, explicit_timeout: Option<i64> = .None, explicit_retries: Option<i64> = .None) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    let first = true
+    if d.id != 0 { push_kv_i64(mut out, mut first, "definition_id", d.id) }
+    push_kv_str(mut out, mut first, "name", d.name)
+    push_kv_str(mut out, mut first, "kind", d.kind)
+    if d.revision != 0 { push_kv_i64(mut out, mut first, "revision", d.revision) }
+    if !d.source.is_empty() { push_kv_str(mut out, mut first, "source", d.source) }
+    if d.enabled is .Some(v) { push_kv_bool(mut out, mut first, "enabled", v) }
+    if !d.command.is_empty() { push_kv_str(mut out, mut first, "command", d.command) }
+    if !d.argv.is_empty() { push_kv_str_vec(mut out, mut first, "argv", d.argv.view_of()) }
+    if !d.shell.is_empty() { push_kv_str(mut out, mut first, "shell", d.shell) }
+    if !d.schedule.is_empty() { push_kv_str(mut out, mut first, "schedule", d.schedule) }
+    if !d.timezone.is_empty() { push_kv_str(mut out, mut first, "timezone", d.timezone) }
+    if !d.catch_up.is_empty() { push_kv_str(mut out, mut first, "catch_up", d.catch_up) }
+    if !d.on_overlap.is_empty() { push_kv_str(mut out, mut first, "on_overlap", d.on_overlap) }
+    if !d.on_history_unavailable.is_empty() { push_kv_str(mut out, mut first, "on_history_unavailable", d.on_history_unavailable) }
+    match explicit_retries {
+        .Some(rv) => push_kv_i64(mut out, mut first, "retries", rv),
+        .None => if d.retries != 0 { push_kv_i64(mut out, mut first, "retries", d.retries) },
+    }
+    if d.retry_delay != 0 { push_kv_i64(mut out, mut first, "retry_delay", d.retry_delay) }
+    if d.run_on_start { push_kv_bool(mut out, mut first, "run_on_start", true) }
+    if !d.run_as.is_empty() { push_kv_str(mut out, mut first, "run_as", d.run_as) }
+    if !d.working_dir.is_empty() { push_kv_str(mut out, mut first, "working_dir", d.working_dir) }
+    if !d.env_base.is_empty() { push_kv_str(mut out, mut first, "env_base", d.env_base) }
+    if d.env.len() > 0 { push_kv_str_map(mut out, mut first, "env", d.env) }
+    if d.secret_env.len() > 0 { push_kv_str_map(mut out, mut first, "secret_env", d.secret_env) }
+    if !d.env_file.is_empty() { push_kv_str(mut out, mut first, "env_file", d.env_file) }
+    match explicit_timeout {
+        .Some(tv) => push_kv_i64(mut out, mut first, "timeout", tv),
+        .None => if d.timeout != 0 { push_kv_i64(mut out, mut first, "timeout", d.timeout) },
+    }
+    if d.grace != 0 { push_kv_i64(mut out, mut first, "grace", d.grace) }
+    if !d.stop_signal.is_empty() { push_kv_str(mut out, mut first, "stop_signal", d.stop_signal) }
+    if !d.success_codes.is_empty() { push_kv_i64_vec(mut out, mut first, "success_codes", d.success_codes.view_of()) }
+    if d.keep_runs != 0 { push_kv_i64(mut out, mut first, "keep_runs", d.keep_runs) }
+    if d.keep_for != 0 { push_kv_i64(mut out, mut first, "keep_for", d.keep_for) }
+    if d.log_max != 0 { push_kv_i64(mut out, mut first, "log_max", d.log_max) }
+    if !d.log_on_full.is_empty() { push_kv_str(mut out, mut first, "log_on_full", d.log_on_full) }
+    if d.labels.len() > 0 { push_kv_str_map(mut out, mut first, "labels", d.labels) }
+    if !d.alerts.is_empty() { push_kv_str_vec(mut out, mut first, "alerts", d.alerts.view_of()) }
+    if d.autostart is .Some(v) { push_kv_bool(mut out, mut first, "autostart", v) }
+    if !d.restart.is_empty() { push_kv_str(mut out, mut first, "restart", d.restart) }
+    if d.restart_delay != 0 { push_kv_i64(mut out, mut first, "restart_delay", d.restart_delay) }
+    if d.max_restart_attempts != 0 { push_kv_i64(mut out, mut first, "max_restart_attempts", d.max_restart_attempts) }
+    if d.restart_backoff_max != 0 { push_kv_i64(mut out, mut first, "restart_backoff_max", d.restart_backoff_max) }
+    if d.healthy_after != 0 { push_kv_i64(mut out, mut first, "healthy_after", d.healthy_after) }
+    if d.priority != 0 { push_kv_i64(mut out, mut first, "priority", d.priority) }
+    if d.next_fire_at is .Some(us) { push_kv_str(mut out, mut first, "next_fire_at", format_rfc3339_us(us)) }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn canonical_definition(d: Definition) -> (str, str) {
+    let copy = d.clone()
+    copy.id = 0
+    copy.revision = 0
+    copy.next_fire_at = .None
+    let json = encode_definition_json(copy)
+    let hash = sha256_str_hex(json)
+    (json, hash)
+}
+
+pub fn bad_json(expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, expected: expected.clone(), found: std.json.Token.Other }
+}
+
+pub fn decode_definition_json(raw: str) -> Definition fails { std.json.Bad } {
+    let val = std.json.decode<std.json.Value>(raw)?
+    decode_definition_value(val, false)?
+}
+
+pub fn decode_definition_json_strict(raw: str) -> (Definition, bool, bool) fails { std.json.Bad } {
+    let val = std.json.decode<std.json.Value>(raw)?
+    decode_definition_value_with_presence(val, true)?
+}
+
+pub fn decode_definition_value(val: std.json.Value, strict: bool) -> Definition fails { std.json.Bad } {
+    let (d, _, _) = decode_definition_value_with_presence(val, strict)?
+    d
+}
+
+pub fn decode_definition_value_with_presence(val: std.json.Value, strict: bool) -> (Definition, bool, bool) fails { std.json.Bad } {
+    let d = Definition {}
+    let has_timeout = false
+    let has_retries = false
+    match val {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys.get(i)
+                let v = values.get(i)
+                match k {
+                    "definition_id" => d.id = json_i64(v)?,
+                    "name" => d.name = json_str(v)?,
+                    "kind" => d.kind = json_str(v)?,
+                    "revision" => d.revision = json_i64(v)?,
+                    "source" => d.source = json_str(v)?,
+                    "enabled" => d.enabled = json_opt_bool(v)?,
+                    "command" => d.command = json_str(v)?,
+                    "argv" => d.argv = json_str_vec(v)?,
+                    "shell" => d.shell = json_str(v)?,
+                    "schedule" => d.schedule = json_str(v)?,
+                    "timezone" => d.timezone = json_str(v)?,
+                    "catch_up" => d.catch_up = json_str(v)?,
+                    "on_overlap" => d.on_overlap = json_str(v)?,
+                    "on_history_unavailable" => d.on_history_unavailable = json_str(v)?,
+                    "retries" => {
+                        match v {
+                            std.json.Value.Null => {},
+                            _ => {
+                                d.retries = json_i64(v)?
+                                has_retries = true
+                            },
+                        }
+                    },
+                    "retry_delay" => d.retry_delay = json_i64(v)?,
+                    "run_on_start" => d.run_on_start = json_bool(v)?,
+                    "run_as" => d.run_as = json_str(v)?,
+                    "working_dir" => d.working_dir = json_str(v)?,
+                    "env_base" => d.env_base = json_str(v)?,
+                    "env" => {
+                        match v {
+                            std.json.Value.Null => {},
+                            _ => {
+                                d.env = json_str_map(v)?
+                                d.has_env = true
+                            },
+                        }
+                    },
+                    "secret_env" => {
+                        match v {
+                            std.json.Value.Null => {},
+                            _ => {
+                                d.secret_env = json_str_map(v)?
+                                d.has_secret_env = true
+                            },
+                        }
+                    },
+                    "env_file" => d.env_file = json_str(v)?,
+                    "timeout" => {
+                        match v {
+                            std.json.Value.Null => {},
+                            _ => {
+                                d.timeout = json_i64(v)?
+                                has_timeout = true
+                            },
+                        }
+                    },
+                    "grace" => d.grace = json_i64(v)?,
+                    "stop_signal" => d.stop_signal = json_str(v)?,
+                    "success_codes" => {
+                        match v {
+                            std.json.Value.Null => {},
+                            _ => {
+                                d.success_codes = json_i64_vec(v)?
+                                d.has_success_codes = true
+                            },
+                        }
+                    },
+                    "keep_runs" => d.keep_runs = json_i64(v)?,
+                    "keep_for" => d.keep_for = json_i64(v)?,
+                    "log_max" => d.log_max = json_i64(v)?,
+                    "log_on_full" => d.log_on_full = json_str(v)?,
+                    "labels" => {
+                        match v {
+                            std.json.Value.Null => {},
+                            _ => {
+                                d.labels = json_str_map(v)?
+                                d.has_labels = true
+                            },
+                        }
+                    },
+                    "alerts" => {
+                        match v {
+                            std.json.Value.Null => {},
+                            _ => {
+                                d.alerts = json_str_vec(v)?
+                                d.has_alerts = true
+                            },
+                        }
+                    },
+                    "autostart" => d.autostart = json_opt_bool(v)?,
+                    "restart" => d.restart = json_str(v)?,
+                    "restart_delay" => d.restart_delay = json_i64(v)?,
+                    "max_restart_attempts" => d.max_restart_attempts = json_i64(v)?,
+                    "restart_backoff_max" => d.restart_backoff_max = json_i64(v)?,
+                    "healthy_after" => d.healthy_after = json_i64(v)?,
+                    "priority" => d.priority = json_i64(v)?,
+                    "next_fire_at" => {
+                        match v {
+                            std.json.Value.Null => {},
+                            _ => {
+                                let s = json_str(v)?
+                                if !s.is_empty() {
+                                    let us = parse_rfc3339_us(s) catch {
+                                        std.Malformed { .. } => fail bad_json("rfc3339")
+                                    }
+                                    d.next_fire_at = .Some(us)
+                                }
+                            },
+                        }
+                    },
+                    _ => if strict {
+                        fail bad_json("known field")
+                    },
+                }
+            }
+        },
+        _ => fail bad_json("object"),
+    }
+    (d, has_timeout, has_retries)
+}
+
+pub fn encode_run_json(r: Run) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    let first = true
+    push_kv_str(mut out, mut first, "run_id", r.id)
+    push_kv_i64(mut out, mut first, "definition_id", r.definition_id)
+    push_kv_str(mut out, mut first, "job", r.job)
+    push_kv_str(mut out, mut first, "kind", r.kind)
+    push_kv_i64(mut out, mut first, "revision", r.revision)
+    push_kv_str(mut out, mut first, "definition_hash", r.definition_hash)
+    push_kv_str(mut out, mut first, "status", r.status)
+    if !r.end_reason.is_empty() { push_kv_str(mut out, mut first, "end_reason", r.end_reason) }
+    push_kv_str(mut out, mut first, "trigger", r.trigger)
+    push_kv_i64(mut out, mut first, "attempt", r.attempt)
+    if !r.parent_run_id.is_empty() { push_kv_str(mut out, mut first, "parent_run_id", r.parent_run_id) }
+    if r.scheduled_for_us is .Some(us) { push_kv_str(mut out, mut first, "scheduled_for", format_rfc3339_us(us)) }
+    if r.missed_count != 0 { push_kv_i64(mut out, mut first, "missed_count", r.missed_count) }
+    if !r.boot_id.is_empty() { push_kv_str(mut out, mut first, "boot_id", r.boot_id) }
+    if r.pid != 0 { push_kv_i64(mut out, mut first, "pid", r.pid) }
+    if r.pgid != 0 { push_kv_i64(mut out, mut first, "pgid", r.pgid) }
+    if !r.process_start_id.is_empty() { push_kv_str(mut out, mut first, "process_start_id", r.process_start_id) }
+    if r.exit_code is .Some(ec) { push_kv_i64(mut out, mut first, "exit_code", ec) }
+    if !r.signal.is_empty() { push_kv_str(mut out, mut first, "signal", r.signal) }
+    push_kv_str(mut out, mut first, "queued_at", format_rfc3339_us(r.queued_us))
+    if r.started_us is .Some(us) { push_kv_str(mut out, mut first, "started_at", format_rfc3339_us(us)) }
+    if r.ended_us is .Some(us) { push_kv_str(mut out, mut first, "ended_at", format_rfc3339_us(us)) }
+    if !r.log_ref.is_empty() { push_kv_str(mut out, mut first, "log_ref", r.log_ref) }
+    push_kv_i64(mut out, mut first, "log_bytes", r.log_bytes)
+    push_kv_bool(mut out, mut first, "log_truncated", r.log_truncated)
+    if r.resource_usage is .Some(ru) {
+        push_comma(mut out, mut first)
+        out.push_str("\"resource_usage\":{\"user_cpu_us\":")
+        out.push_i64(ru.user_cpu_us)
+        out.push_str(",\"system_cpu_us\":")
+        out.push_i64(ru.system_cpu_us)
+        out.push_str(",\"peak_rss_bytes\":")
+        out.push_i64(ru.peak_rss_bytes)
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_worker_exhaustion_json(w: WorkerExhaustion) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte('{')
+    let first = true
+    push_kv_str(mut out, mut first, "reason", w.reason)
+    if !w.last_run_id.is_empty() { push_kv_str(mut out, mut first, "last_run_id", w.last_run_id) }
+    push_kv_i64(mut out, mut first, "attempts", w.attempts)
+    push_kv_i64(mut out, mut first, "revision", w.revision)
+    push_kv_str(mut out, mut first, "at", format_rfc3339_us(w.at_us))
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn decode_worker_exhaustion_json(raw: str) -> WorkerExhaustion fails { std.json.Bad } {
+    let val = std.json.decode<std.json.Value>(raw)?
+    let w = WorkerExhaustion {}
+    match val {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let k = keys.get(i)
+                let v = values.get(i)
+                match k {
+                    "reason" => w.reason = json_str(v)?,
+                    "last_run_id" => w.last_run_id = json_str(v)?,
+                    "attempts" => w.attempts = json_i64(v)?,
+                    "revision" => w.revision = json_i64(v)?,
+                    "at" => {
+                        let s = json_str(v)?
+                        let us = parse_rfc3339_us(s) catch {
+                            std.Malformed { .. } => fail bad_json("rfc3339")
+                        }
+                        w.at_us = us
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => fail bad_json("object"),
+    }
+    w
+}
+
+pub fn encode_alert_channel_json(c: AlertChannel) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    let first = true
+    push_kv_str(mut out, mut first, "name", c.name)
+    push_kv_str(mut out, mut first, "type", c.channel_type)
+    if !c.bot_token.is_empty() { push_kv_str(mut out, mut first, "bot_token", c.bot_token) }
+    if c.has_bot_token { push_kv_bool(mut out, mut first, "has_bot_token", true) }
+    push_kv_str(mut out, mut first, "chat_id", c.chat_id)
+    push_kv_bool(mut out, mut first, "disable_notification", c.disable_notification)
+    push_kv_i64(mut out, mut first, "batch_window", c.batch_window)
+    push_kv_str_vec(mut out, mut first, "notify_on", c.notify_on.view_of())
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_alert_delivery_json(d: AlertDelivery) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte('{')
+    let first = true
+    push_kv_str(mut out, mut first, "channel", d.channel)
+    push_kv_str(mut out, mut first, "status", d.status)
+    push_kv_i64(mut out, mut first, "attempts", d.attempts)
+    if !d.last_error.is_empty() { push_kv_str(mut out, mut first, "last_error", d.last_error) }
+    push_kv_str(mut out, mut first, "updated_at", format_rfc3339_us(d.updated_us))
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn json_str(v: std.json.Value) -> str fails { std.json.Bad } {
+    match v {
+        std.json.Value.Str { value } => value.clone(),
+        std.json.Value.Null => "",
+        _ => fail bad_json("string"),
+    }
+}
+
+pub fn json_bool(v: std.json.Value) -> bool fails { std.json.Bad } {
+    match v {
+        std.json.Value.Bool { value } => value,
+        std.json.Value.Null => false,
+        _ => fail bad_json("bool"),
+    }
+}
+
+pub fn json_opt_bool(v: std.json.Value) -> Option<bool> fails { std.json.Bad } {
+    match v {
+        std.json.Value.Bool { value } => .Some(value),
+        std.json.Value.Null => .None,
+        _ => fail bad_json("bool"),
+    }
+}
+
+pub fn json_i64(v: std.json.Value) -> i64 fails { std.json.Bad } {
+    match v {
+        std.json.Value.Number { value } => {
+            std.num.parse_i64(value.text) catch {
+                std.Malformed { .. } => fail bad_json("integer"),
+                std.Overflow { .. } => fail bad_json("integer"),
+            }
+        },
+        std.json.Value.Null => 0,
+        _ => fail bad_json("integer"),
+    }
+}
+
+pub fn json_str_vec(v: std.json.Value) -> Vec<str> fails { std.json.Bad } {
+    match v {
+        std.json.Value.Null => [],
+        std.json.Value.List { items } => {
+            let out: Vec<str> = []
+            for i in 0u64..items.len() {
+                out.push(json_str(items.get(i))?)
+            }
+            out
+        },
+        _ => fail bad_json("array"),
+    }
+}
+
+pub fn json_i64_vec(v: std.json.Value) -> Vec<i64> fails { std.json.Bad } {
+    match v {
+        std.json.Value.Null => [],
+        std.json.Value.List { items } => {
+            let out: Vec<i64> = []
+            for i in 0u64..items.len() {
+                out.push(json_i64(items.get(i))?)
+            }
+            out
+        },
+        _ => fail bad_json("array"),
+    }
+}
+
+pub fn json_str_map(v: std.json.Value) -> Map<str, str> fails { std.json.Bad } {
+    match v {
+        std.json.Value.Null => Map.new(),
+        std.json.Value.Object { keys, values } => {
+            let out: Map<str, str> = Map.new()
+            for i in 0u64..keys.len() {
+                let k = keys.get(i).clone()
+                let val = json_str(values.get(i))?
+                out.insert(move k, move val)
+            }
+            out
+        },
+        _ => fail bad_json("object"),
+    }
+}

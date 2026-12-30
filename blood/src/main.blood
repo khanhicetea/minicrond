@@ -1,0 +1,17 @@
+namespace minicrond
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, minicrond.posix.Raw } {
+        minicrond.posix.Raw.ignore_sigpipe()
+        let args = std.os.args()
+        if minicrond.cli.maybe_run_pid1(args.view_of()) is .Some(code) {
+            return code
+        }
+        match minicrond.cli.dispatch(args.view_of()) {
+            minicrond.cli.DispatchResult.Exit(code) => code,
+            minicrond.cli.DispatchResult.RunDaemon { config_path, data_dir } => {
+                minicrond.daemon.run(config_path, data_dir)
+            },
+        }
+    }
+}

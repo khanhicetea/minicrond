@@ -1,0 +1,605 @@
+namespace minicrond.http_wire
+
+priv fn make_unix_pair(sock_path: str) -> (i32, i32) needs { minicrond.posix.Raw } {
+    let sp = std.bytes.of_str(sock_path)
+    let lfd = minicrond.posix.Raw.unix_listen(sp.view_of(), 0o600u32)
+    assert lfd >= 0
+    let cfd = minicrond.posix.Raw.unix_connect(sp.view_of(), 5000)
+    assert cfd >= 0
+    let sfd = minicrond.posix.Raw.accept(lfd)
+    assert sfd >= 0
+    let _ = minicrond.posix.Raw.fd_close(lfd)
+    (cfd, sfd)
+}
+
+priv fn read_all_fd_str(fd: i32) -> str needs { minicrond.posix.Raw } {
+    let out = std.bytes.Bytes.new()
+    let buf = Vec.filled(4096u64, 0u8)
+    loop {
+        let n = minicrond.posix.Raw.fd_read(fd, mut buf.items.slice_mut(0u64, 4096u64))
+        if n <= 0 {
+            break
+        }
+        out.push_bytes(buf.view_of()[0..n.to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+test "http wire unix pair roundtrip keep-alive and security headers" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mc-http-rt-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let sock = std.path.join(dir.path(), "test.sock")
+        let (cfd, sfd) = make_unix_pair(sock)
+        defer {
+            let _ = minicrond.posix.Raw.fd_close(cfd)
+            let _ = minicrond.posix.Raw.fd_close(sfd)
+        }
+
+        // Send two pipelined HTTP/1.1 requests over one connection
+        let raw_reqs = "POST /api/v1/jobs/my%20job/trigger?wait=true&note=hello+world%21 HTTP/1.1\r\nHost: minicrond\r\nX-Custom-Header: Alpha\r\nContent-Length: 11\r\n\r\n{\"ok\":true}GET /healthz HTTP/1.1\r\nHost: minicrond\r\nConnection: close\r\n\r\n"
+        let raw_b = std.bytes.of_str(raw_reqs)
+        minicrond.posix.write_all_fd(cfd, raw_b.view_of())?
+
+        let leftover: Vec<u8> = []
+        let r1_opt = read_http_request(sfd, mut leftover, true)?
+        let .Some(r1) = r1_opt else { assert false; return }
+        assert r1.method == "POST"
+        assert r1.raw_target == "/api/v1/jobs/my%20job/trigger?wait=true&note=hello+world%21"
+        assert r1.path == "/api/v1/jobs/my job/trigger"
+        assert r1.query == "wait=true&note=hello+world%21"
+        assert r1.is_local
+        assert r1.keep_alive
+        assert r1.header("x-custom-header") == .Some("Alpha")
+        assert r1.header("X-CUSTOM-HEADER") == .Some("Alpha")
+        assert r1.query_param("wait") == .Some("true")
+        assert r1.query_param("note") == .Some("hello world!")
+        assert r1.query_param("missing") == .None
+        assert (std.text.from_utf8(r1.body) ?? "") == "{\"ok\":true}"
+
+        // Second pipelined request served out of leftover without blocking
+        let r2_opt = read_http_request(sfd, mut leftover, true)?
+        let .Some(r2) = r2_opt else { assert false; return }
+        assert r2.method == "GET"
+        assert r2.path == "/healthz"
+        assert !r2.keep_alive
+        assert r2.body.is_empty()
+
+        // Write JSON response with allow_iframe = false
+        let resp = resp_error_details_json(422u16, "validation_failed", "bad <input>", "{\"field\":\"name\"}")
+        write_http_response(sfd, resp, false, false)?
+        let _ = minicrond.posix.Raw.fd_close(sfd)
+
+        let wire = read_all_fd_str(cfd)
+        assert wire.starts_with("HTTP/1.1 422 Unprocessable Entity\r\n")
+        assert wire.contains("X-Content-Type-Options: nosniff\r\n")
+        assert wire.contains("X-Frame-Options: DENY\r\n")
+        assert wire.contains("Referrer-Policy: no-referrer\r\n")
+        assert wire.contains("frame-ancestors 'none'; ")
+        assert wire.contains("Content-Type: application/json\r\n")
+        assert wire.contains("Cache-Control: no-store\r\n")
+        assert wire.contains("Connection: close\r\n")
+        assert wire.contains("{\"error\":{\"code\":\"validation_failed\",\"message\":\"bad \\u003cinput\\u003e\",\"details\":{\"field\":\"name\"}}}")
+    }
+}
+
+test "http wire allow_iframe strips frame-ancestors and X-Frame-Options and clean EOF" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mc-http-if-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let sock = std.path.join(dir.path(), "if.sock")
+        let (cfd, sfd) = make_unix_pair(sock)
+
+        let resp = resp_json(200u16, "{\"ok\":true}")
+        write_http_response(sfd, resp, true, true)?
+        let _ = minicrond.posix.Raw.fd_close(sfd)
+        let wire = read_all_fd_str(cfd)
+        let _ = minicrond.posix.Raw.fd_close(cfd)
+
+        assert wire.starts_with("HTTP/1.1 200 OK\r\n")
+        assert !wire.contains("X-Frame-Options:")
+        assert !wire.contains("frame-ancestors 'none'")
+        assert wire.contains("Content-Security-Policy: ")
+        assert wire.contains("Connection: keep-alive\r\n")
+
+        // Clean EOF before request line returns .None
+        let sock2 = std.path.join(dir.path(), "eof.sock")
+        let (cfd2, sfd2) = make_unix_pair(sock2)
+        let _ = minicrond.posix.Raw.fd_close(cfd2)
+        let leftover: Vec<u8> = []
+        let eof_req = read_http_request(sfd2, mut leftover, false)?
+        assert eof_req.is_none()
+        let _ = minicrond.posix.Raw.fd_close(sfd2)
+    }
+}
+
+test "http wire chunked request parsing and chunked response writing" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mc-http-chk-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let sock = std.path.join(dir.path(), "chk.sock")
+        let (cfd, sfd) = make_unix_pair(sock)
+
+        let chunked_req = "POST /api/v1/import/preview HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n"
+        let req_b = std.bytes.of_str(chunked_req)
+        minicrond.posix.write_all_fd(cfd, req_b.view_of())?
+
+        let leftover: Vec<u8> = []
+        let req_opt = read_http_request(sfd, mut leftover, false)?
+        let .Some(req) = req_opt else { assert false; return }
+        assert req.method == "POST"
+        assert (std.text.from_utf8(req.body) ?? "") == "hello world"
+
+        // Write chunked response
+        let extra: Vec<(str, str)> = [("Content-Disposition", "attachment; filename=\"r1.log\"")]
+        write_chunked_head(sfd, 200u16, "text/plain; charset=utf-8", extra.view_of(), false)?
+        let c1 = std.bytes.of_str("line one\n")
+        let c2 = std.bytes.of_str("line two\n")
+        let empty: Vec<u8> = []
+        write_chunk(sfd, c1.view_of())?
+        write_chunk(sfd, empty.view_of())?
+        write_chunk(sfd, c2.view_of())?
+        write_chunk_end(sfd)?
+        let _ = minicrond.posix.Raw.fd_close(sfd)
+
+        let raw_resp = read_all_fd_str(cfd)
+        let _ = minicrond.posix.Raw.fd_close(cfd)
+        assert raw_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert raw_resp.contains("Transfer-Encoding: chunked\r\n")
+        assert raw_resp.contains("Content-Disposition: attachment; filename=\"r1.log\"\r\n")
+        assert raw_resp.contains("\r\n9\r\nline one\n\r\n9\r\nline two\n\r\n0\r\n\r\n")
+    }
+}
+
+test "http wire SSE formatting" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mc-http-sse-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let sock = std.path.join(dir.path(), "sse.sock")
+        let (cfd, sfd) = make_unix_pair(sock)
+
+        write_sse_head(sfd, false)?
+        write_sse_event(sfd, "42", "line", "{\"sequence\":42}")?
+        write_sse_event(sfd, "", "backlog_done", "{}")?
+        write_sse_heartbeat(sfd)?
+        write_sse_event(sfd, "", "done", "{}")?
+        let _ = minicrond.posix.Raw.fd_close(sfd)
+
+        let wire = read_all_fd_str(cfd)
+        let _ = minicrond.posix.Raw.fd_close(cfd)
+        assert wire.starts_with("HTTP/1.1 200 OK\r\n")
+        assert wire.contains("Content-Type: text/event-stream\r\n")
+        assert wire.contains("Cache-Control: no-cache, no-store\r\n")
+        assert wire.contains("X-Frame-Options: DENY\r\n")
+        assert wire.contains("\r\n\r\nid: 42\nevent: line\ndata: {\"sequence\":42}\n\nevent: backlog_done\ndata: {}\n\n: heartbeat\n\nevent: done\ndata: {}\n\n")
+    }
+}
+
+test "http wire limits URI >2048 headers >32KiB and body >1MiB" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mc-http-lim-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+
+        // 1. URI > 2048 -> UriTooLong (414)
+        let sock1 = std.path.join(dir.path(), "uri.sock")
+        let (c1, s1) = make_unix_pair(sock1)
+        let uri_b = std.bytes.Bytes.with_capacity(2200)
+        uri_b.push_str("GET /")
+        for _ in 0u64..2048u64 {
+            uri_b.push_byte('a')
+        }
+        uri_b.push_str(" HTTP/1.1\r\nHost: x\r\n\r\n")
+        minicrond.posix.write_all_fd(c1, uri_b.view_of())?
+        let l1: Vec<u8> = []
+        let r1 = try read_http_request(s1, mut l1, false)
+        assert r1 == .Err(HttpParseError.UriTooLong)
+        let _ = minicrond.posix.Raw.fd_close(c1)
+        let _ = minicrond.posix.Raw.fd_close(s1)
+
+        // 2. Content-Length > 1 MiB -> BodyTooLarge
+        let sock2 = std.path.join(dir.path(), "cl.sock")
+        let (c2, s2) = make_unix_pair(sock2)
+        let cl_req = std.bytes.of_str("POST /api/v1/jobs HTTP/1.1\r\nHost: x\r\nContent-Length: 1048577\r\n\r\n")
+        minicrond.posix.write_all_fd(c2, cl_req.view_of())?
+        let l2: Vec<u8> = []
+        let r2 = try read_http_request(s2, mut l2, false)
+        assert r2 == .Err(HttpParseError.BodyTooLarge)
+        let _ = minicrond.posix.Raw.fd_close(c2)
+        let _ = minicrond.posix.Raw.fd_close(s2)
+
+        // 3. Headers > 32 KiB -> HeadersTooLarge
+        let sock3 = std.path.join(dir.path(), "hdr.sock")
+        let (c3, s3) = make_unix_pair(sock3)
+        let h_b = std.bytes.Bytes.with_capacity(36000)
+        h_b.push_str("GET /ok HTTP/1.1\r\nHost: x\r\n")
+        for i in 0u64..400u64 {
+            h_b.push_str("X-Pad-")
+            h_b.push_u64(i)
+            h_b.push_str(": 01234567890123456789012345678901234567890123456789012345678901234567890123456789\r\n")
+        }
+        h_b.push_str("\r\n")
+        minicrond.posix.write_all_fd(c3, h_b.view_of())?
+        let l3: Vec<u8> = []
+        let r3 = try read_http_request(s3, mut l3, false)
+        assert r3 == .Err(HttpParseError.HeadersTooLarge)
+        let _ = minicrond.posix.Raw.fd_close(c3)
+        let _ = minicrond.posix.Raw.fd_close(s3)
+
+        // 4. Chunked body > 1 MiB -> BodyTooLarge
+        let sock4 = std.path.join(dir.path(), "chklarge.sock")
+        let (c4, s4) = make_unix_pair(sock4)
+        let ch_req = std.bytes.of_str("POST /api/v1/jobs HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n100001\r\n")
+        minicrond.posix.write_all_fd(c4, ch_req.view_of())?
+        let l4: Vec<u8> = []
+        let r4 = try read_http_request(s4, mut l4, false)
+        assert r4 == .Err(HttpParseError.BodyTooLarge)
+        let _ = minicrond.posix.Raw.fd_close(c4)
+        let _ = minicrond.posix.Raw.fd_close(s4)
+    }
+}
+
+test "base path validation stripping iframe env and URL codec" {
+    // validate_base_path
+    assert (validate_base_path("")?) == ""
+    assert (validate_base_path("/")?) == ""
+    assert (validate_base_path("/minicrond")?) == "/minicrond"
+    assert (validate_base_path("/minicrond/")?) == "/minicrond"
+    assert (validate_base_path("/a/b-c_1.2~3")?) == "/a/b-c_1.2~3"
+    assert (try validate_base_path("minicrond")).is_err()
+    assert (try validate_base_path("/a//b")).is_err()
+    assert (try validate_base_path("/a/./b")).is_err()
+    assert (try validate_base_path("/a/../b")).is_err()
+    assert (try validate_base_path("/a/b?c")).is_err()
+    assert (try validate_base_path("/a/b c")).is_err()
+
+    // strip_base_path
+    assert strip_base_path("", "/api/v1/jobs", "") == BasePathMatch.Ok("/api/v1/jobs")
+    assert strip_base_path("/mc", "/mc", "") == BasePathMatch.Redirect("/mc/")
+    assert strip_base_path("/mc", "/mc", "a=1") == BasePathMatch.Redirect("/mc/?a=1")
+    assert strip_base_path("/mc", "/mc/", "") == BasePathMatch.Ok("/")
+    assert strip_base_path("/mc", "/mc/api/v1/jobs", "") == BasePathMatch.Ok("/api/v1/jobs")
+    assert strip_base_path("/mc", "/other", "") == BasePathMatch.NotFound
+    assert strip_base_path("/mc", "/mc2/api", "") == BasePathMatch.NotFound
+
+    // allow_iframe_from_env
+    assert !allow_iframe_from_env("")
+    assert !allow_iframe_from_env("0")
+    assert !allow_iframe_from_env("FALSE")
+    assert !allow_iframe_from_env(" f ")
+    assert !allow_iframe_from_env("No")
+    assert !allow_iframe_from_env("n")
+    assert !allow_iframe_from_env("OFF")
+    assert allow_iframe_from_env("1")
+    assert allow_iframe_from_env("true")
+    assert allow_iframe_from_env("yes")
+
+    // URL encode/decode component
+    let orig = "job/name with spaces+plus&eq=1%"
+    let enc = url_encode_component(orig)
+    assert enc == "job%2Fname%20with%20spaces%2Bplus%26eq%3D1%25"
+    assert url_decode_component(enc) == orig
+}
+
+test "bearer token generation and constant-time verification" {
+    provide { std.sys.Host } {
+        let (tok, hash) = generate_token()?
+        assert tok.len() == 43
+        assert hash.len() == 64
+        assert token_fingerprint(hash).len() == 12
+        assert verify_bearer("Bearer $tok", hash)
+        assert !verify_bearer("bearer $tok", hash)
+        assert !verify_bearer("Bearer wrong-token", hash)
+        assert !verify_bearer("", hash)
+        assert !verify_bearer("Bearer $tok", "")
+        assert !verify_bearer("Bearer $tok", "not-valid-hex")
+    }
+}
+
+priv fn assert_acquire_busy(g: ReadGate, cost: i64, dl: bool, wait_ms: i64) {
+    let res = try g.acquire(cost, dl, wait_ms)
+    match move res {
+        .Ok(p) => {
+            ReadGate.release_permit(g, move p)
+            assert false
+        },
+        .Err(_) => {},
+    }
+}
+
+test "ADR-11 ReadGate slots budget downloads zero-inflight and waiter wakeup" {
+    provide { std.sys.Host, minicrond.posix.Raw, std.tasks.PoolTasks } {
+        // 1. Slots=3, budget=10 MiB, work_timeout=15000ms
+        let gate = ReadGate.new(3, 10485760, 15000)
+        defer { ReadGate.release(move gate) }
+        assert gate.work_timeout_ms() == 15000
+
+        // Zero-inflight always admits even when cost > budget!
+        let big = gate.acquire(20000000, false, 0)?
+        // Second read denied because bytes (20M + 1M) > budget (10M)
+        assert_acquire_busy(gate, 1000000, false, 0)
+        ReadGate.release_permit(gate, move big)
+
+        // Downloads capped at max(1, slots-1) = 2 with NO queueing
+        let d1 = gate.acquire(1048576, true, 0)?
+        let d2_res = try gate.acquire(1048576, true, 0)
+        match move d2_res {
+            .Err(_) => {
+                ReadGate.release_permit(gate, move d1)
+                assert false
+            },
+            .Ok(d2) => {
+                // 3rd download refused immediately even with wait_ms > 0
+                assert_acquire_busy(gate, 1048576, true, 200)
+                // Non-download still gets the 3rd slot!
+                let r3_res = try gate.acquire(1048576, false, 0)
+                match move r3_res {
+                    .Err(_) => {
+                        ReadGate.release_permit(gate, move d2)
+                        ReadGate.release_permit(gate, move d1)
+                        assert false
+                    },
+                    .Ok(r3) => {
+                        // 4th non-download denied with wait_ms = 0
+                        assert_acquire_busy(gate, 1048576, false, 0)
+
+                        let st = gate.stats()
+                        assert st.inflight == 3
+                        assert st.downloads == 2
+                        assert st.bytes == 3145728
+                        assert st.peak_inflight == 3
+
+                        // Concurrent waiter wakes up when r3 is released
+                        let gate_ch = std.sync.Channel.new<ReadGate>(1u64)
+                        match move gate_ch.send(ReadGate.share(gate)) {
+                            .Ok(()) => {},
+                            .Err(se) => match move se {
+                                .Full { item } => ReadGate.release(move item),
+                                .Closed { item } => ReadGate.release(move item),
+                            },
+                        }
+                        scope {
+                            let waiter = fork {
+                                match try gate_ch.recv() {
+                                    .Ok(g_wait) => {
+                                        let res = try g_wait.acquire(1048576, false, 2000)
+                                        let ok = match move res {
+                                            .Ok(p) => {
+                                                ReadGate.release_permit(g_wait, move p)
+                                                true
+                                            },
+                                            .Err(_) => false,
+                                        }
+                                        ReadGate.release(move g_wait)
+                                        ok
+                                    },
+                                    .Err(_) => false,
+                                }
+                            }
+                            minicrond.posix.Raw.sleep_ms(30)
+                            ReadGate.release_permit(gate, move r3)
+                            let woke = waiter.join_ok()
+                            assert woke
+                        }
+                        std.sync.Channel.close_drain(move gate_ch, { move leftover_g => ReadGate.release(move leftover_g) })
+
+                        // Waiter timeout decrements waiting back to 0
+                        let r3b_res = try gate.acquire(1048576, false, 0)
+                        match move r3b_res {
+                            .Ok(r3b) => {
+                                assert_acquire_busy(gate, 1048576, false, 30)
+                                assert gate.stats().waiting == 0
+                                ReadGate.release_permit(gate, move r3b)
+                            },
+                            .Err(_) => {
+                                assert false
+                            },
+                        }
+                        ReadGate.release_permit(gate, move d2)
+                        ReadGate.release_permit(gate, move d1)
+                    },
+                }
+            },
+        }
+        let st_end = gate.stats()
+        assert st_end.inflight == 0
+        assert st_end.downloads == 0
+        assert st_end.bytes == 0
+    }
+}
+
+test "embedded SPA AssetsCache ETag gzip and index.html rewrite" {
+    provide { std.sys.Host, minicrond.posix.Raw } {
+        assert accepts_gzip("gzip, deflate, br")
+        assert accepts_gzip("br, gzip;q=0.8")
+        assert !accepts_gzip("gzip;q=0")
+        assert !accepts_gzip("br, deflate")
+        assert !accepts_gzip("")
+
+        let cache = AssetsCache.load()
+        assert cache.index_html.contains("<base href=\"/\" />")
+
+        // Non-js/css rejected (including index.html!)
+        assert cache.serve_asset("index.html", "gzip", "").is_none()
+        assert cache.serve_asset("unknown.js", "gzip", "").is_none()
+
+        // Plain JS response
+        let .Some(js_plain) = cache.serve_asset("app-CSnE2LGD.js", "", "") else {
+            assert false
+            return
+        }
+        assert js_plain.status == 200u16
+        assert js_plain.content_type == "text/javascript; charset=utf-8"
+        assert js_plain.body.len() > 100000
+        let plain_etag = ""
+        let saw_cc = false
+        let saw_vary = false
+        for h in js_plain.headers {
+            if h.0 == "ETag" { plain_etag = h.1.clone() }
+            if h.0 == "Cache-Control" && h.1 == "public, max-age=31536000, immutable" { saw_cc = true }
+            if h.0 == "Vary" && h.1 == "Accept-Encoding" { saw_vary = true }
+        }
+        assert saw_cc
+        assert saw_vary
+        assert plain_etag.len() == 18
+
+        // 304 Not Modified on ETag match
+        let .Some(js_304) = cache.serve_asset("app-CSnE2LGD.js", "", plain_etag) else {
+            assert false
+            return
+        }
+        assert js_304.status == 304u16
+        assert js_304.body.is_empty()
+
+        // Gzipped CSS response + roundtrip decompress check
+        let .Some(css_plain) = cache.serve_asset("style-DdS6WqDP.css", "", "") else {
+            assert false
+            return
+        }
+        let .Some(css_gz) = cache.serve_asset("style-DdS6WqDP.css", "deflate, gzip", "") else {
+            assert false
+            return
+        }
+        assert css_gz.status == 200u16
+        assert css_gz.content_type == "text/css; charset=utf-8"
+        assert css_gz.body.len() < css_plain.body.len()
+        let gz_etag = ""
+        let saw_ce = false
+        for h in css_gz.headers {
+            if h.0 == "ETag" { gz_etag = h.1.clone() }
+            if h.0 == "Content-Encoding" && h.1 == "gzip" { saw_ce = true }
+        }
+        assert saw_ce
+        assert gz_etag.ends_with("-gzip\"")
+        let decompressed = std.compress.gzip.decompress(css_gz.body.view_of(), 2000000u64)?
+        assert decompressed.len() == css_plain.body.len()
+        assert minicrond.model.sha256_hex(decompressed.view_of()) == minicrond.model.sha256_hex(css_plain.body.view_of())
+
+        // 304 Not Modified on gzip ETag match
+        let .Some(css_304) = cache.serve_asset("style-DdS6WqDP.css", "gzip", gz_etag) else {
+            assert false
+            return
+        }
+        assert css_304.status == 304u16
+
+        // index.html rewrite for root and base_path
+        let html_root = std.text.from_utf8(cache.render_index_html("")) ?? ""
+        assert html_root.contains("<base href=\"/\" />")
+        assert html_root.contains("src=\"assets/app-CSnE2LGD.js\"")
+        assert html_root.contains("href=\"assets/style-DdS6WqDP.css\"")
+        assert !html_root.contains("src=\"./")
+        assert !html_root.contains("href=\"./")
+
+        let html_sub = std.text.from_utf8(cache.render_index_html("/ops/cron")) ?? ""
+        assert html_sub.contains("<base href=\"/ops/cron/\" />")
+        assert html_sub.contains("src=\"assets/app-CSnE2LGD.js\"")
+        assert html_sub.contains("href=\"assets/style-DdS6WqDP.css\"")
+    }
+}
+
+test "http_client_request over Unix socket and TCP with chunked and Content-Length" {
+    provide { std.sys.Host, minicrond.posix.Raw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("mc-http-cli-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let sock = std.path.join(dir.path(), "cli.sock")
+        let sp = std.bytes.of_str(sock)
+        let lfd = minicrond.posix.Raw.unix_listen(sp.view_of(), 0o600u32)
+        assert lfd >= 0
+        defer { let _ = minicrond.posix.Raw.fd_close(lfd) }
+
+        // Test 1: Unix socket with base_path + Bearer token + chunked response
+        scope {
+            let srv = fork {
+                let sfd = minicrond.posix.Raw.accept(lfd)
+                assert sfd >= 0
+                defer { let _ = minicrond.posix.Raw.fd_close(sfd) }
+                let lo: Vec<u8> = []
+                let req_opt = try read_http_request(sfd, mut lo, true)
+                match req_opt {
+                    .Ok(.Some(req)) => {
+                        assert req.method == "POST"
+                        assert req.path == "/mc/api/v1/echo"
+                        assert req.query == "k=1"
+                        assert req.header("authorization") == .Some("Bearer secret-tok")
+                        assert req.header("host") == .Some("minicrond")
+                        let extra: Vec<(str, str)> = [("X-Echo", "yes")]
+                        let _ = try write_chunked_head(sfd, 200u16, "application/json", extra.view_of(), false)
+                        let p1 = std.bytes.of_str("{\"echo\":")
+                        let p2 = std.bytes.of_str("}")
+                        let _ = try write_chunk(sfd, p1.view_of())
+                        let _ = try write_chunk(sfd, req.body.view_of())
+                        let _ = try write_chunk(sfd, p2.view_of())
+                        let _ = try write_chunk_end(sfd)
+                    },
+                    _ => assert false,
+                }
+            }
+
+            let payload = std.bytes.of_str("\"hi\"")
+            let resp_res = try http_client_request(
+                sock,
+                "",
+                "/mc",
+                "secret-tok",
+                "POST",
+                "/api/v1/echo?k=1",
+                payload.view_of(),
+                "application/json",
+                5000,
+            )
+            srv.join_ok()
+            let resp = resp_res?
+            assert resp.status == 200u16
+            assert resp.header("x-echo") == .Some("yes")
+            assert (std.text.from_utf8(resp.body) ?? "") == "{\"echo\":\"hi\"}"
+        }
+
+        // Test 2: TCP URL with prefix and Content-Length response
+        let host_b = std.bytes.of_str("127.0.0.1")
+        let tcp_port: u16 = 18743u16
+        let tfd = minicrond.posix.Raw.tcp_listen(host_b.view_of(), tcp_port)
+        // Fallback port if 18743 happens to be busy
+        if tfd < 0 {
+            tcp_port = 18744u16
+            tfd = minicrond.posix.Raw.tcp_listen(host_b.view_of(), tcp_port)
+        }
+        assert tfd >= 0
+        defer { let _ = minicrond.posix.Raw.fd_close(tfd) }
+
+        scope {
+            let srv = fork {
+                let sfd = minicrond.posix.Raw.accept(tfd)
+                assert sfd >= 0
+                defer { let _ = minicrond.posix.Raw.fd_close(sfd) }
+                let lo: Vec<u8> = []
+                let req_opt = try read_http_request(sfd, mut lo, false)
+                match req_opt {
+                    .Ok(.Some(req)) => {
+                        assert req.method == "GET"
+                        assert req.path == "/sub/readyz"
+                        let _ = try write_http_response(sfd, resp_text(200u16, "ready\n"), false, false)
+                    },
+                    _ => assert false,
+                }
+            }
+
+            let empty: Vec<u8> = []
+            let url = "http://127.0.0.1:$tcp_port/sub"
+            let resp_res = try http_client_request(
+                "",
+                url,
+                "",
+                "",
+                "GET",
+                "/readyz",
+                empty.view_of(),
+                "",
+                5000,
+            )
+            srv.join_ok()
+            let resp = resp_res?
+            assert resp.status == 200u16
+            assert resp.header("x-content-type-options") == .Some("nosniff")
+            assert (std.text.from_utf8(resp.body) ?? "") == "ready\n"
+        }
+    }
+}
