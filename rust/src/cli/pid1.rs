@@ -204,7 +204,7 @@ fn stop_leftovers(chld_mask: &libc::sigset_t) {
         }
 
         let ts = libc::timespec {
-            tv_sec: remaining.as_secs() as libc::time_t,
+            tv_sec: remaining.as_secs().min(i64::MAX as u64) as _,
             tv_nsec: remaining.subsec_nanos() as libc::c_long,
         };
         let ret = unsafe { libc::sigtimedwait(chld_mask, std::ptr::null_mut(), &ts) };

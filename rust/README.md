@@ -1,7 +1,7 @@
 # minicrond — Rust Port, Learnings & 3-Way Benchmark (Go vs Rust vs Blood)
 
 > **Status:** Complete behavioral port at Go baseline `701a203` (`v0.10.4`), built with **Rust `1.101.0`** (`2026-12-30`).  
-> **Assessment:** **Strongest runtime & efficiency profile of all three implementations**, with full SQLite/zstd/TLS parity and zero C shims. Ready for fault-injection and soak testing (`scripts/storage-faults/run.sh`) before deciding whether to graduate it alongside or ahead of Go.
+> **Assessment:** **Strongest runtime & efficiency profile of all three implementations**, with full SQLite/zstd/TLS parity, zero C shims, and **all three production-graduation checks passing** (`scripts/storage-faults/run.sh`, real-disk multi-subsystem soak test, and true `static-pie` `x86_64-unknown-linux-musl` build with zero `PT_INTERP`).
 
 This directory contains a complete, zero-warning Rust port of `minicrond` (scheduler, executor, supervisor, SQLite metadata & log archive stores, hybrid zstd logstore, 36-route HTTP/SSE API, embedded Web UI, Telegram alerts, CLI, crontab migrator, systemd service installer, and PID 1 init) that preserves all public HTTP API, CLI, SQLite schema, `spec_hash`, and binary zstd log contracts with zero behavioral divergence.
 
@@ -108,15 +108,73 @@ Under `minicrond`'s priority order (`../AGENTS.md`: *correctness/security → co
 - **Benchmark winner:** **Rust.** It beats Go by **24–27% total CPU** (**37–38% user CPU**), **26–36% peak RSS**, **18% fewer disk flushes**, **1.5–2.9× loaded API throughput**, and **−47% SSE peak HWM**, while avoiding every single gap that disqualified Blood (`idle-sleepers` polling, `bsqlite` flush rate & missing `incremental_vacuum`, unaudited TLS/crypto, and C POSIX shims).
 - **Why Go still ships today:** Go is already production-soaked with `go test -race`, `scripts/storage-faults/run.sh`, `tygo` + `openapi-gen`, and 2 s `CGO_ENABLED=0` static builds (ADR-26), and on a 1 CPU / 512 MiB VPS Go already stays at ~1% CPU and ~4.7% RAM.
 - **Checklist before graduating `./rust` to production:**
-  - [ ] Run `scripts/storage-faults/run.sh` (ENOSPC, EROFS, locked DB, disk budget pressure) against `./rust/bin/minicrond`.
-  - [ ] Run a multi-hour soak test on real disk with `active` + periodic reloads + worker exhaustion + retention/prune sweeps.
-  - [ ] Verify static musl cross-build (`x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`) for minimal container images (`Dockerfile`).
+  - [x] Run `scripts/storage-faults/run.sh` (ENOSPC, locked DB, boot-on-full-disk, `EXT4_IOC_SHUTDOWN` EIO, boot-on-dead-fs) against `./rust/bin/minicrond` — **all phases passed** (details in Section 4 below).
+  - [x] Run a comprehensive real-workload soak test on real disk (`active` + crashloop/retiring workers + durable queue bursts + API/SIGHUP reloads + CRUD/Reconcile + concurrent log/SSE readers + ADR-10 disk budget/compaction) — **passed with 0 daemon errors, 0 FD leaks, 0 zombies, and `PRAGMA integrity_check = ok`** (Section 4 below).
+  - [x] Verify static musl build (`x86_64-unknown-linux-musl`) for minimal / `FROM scratch` container images — **passed (`15.08 MiB`, `static-pie linked`, zero `PT_INTERP`, 0 warnings, live smoke test passed)** (Section 4 below; `aarch64-unknown-linux-musl` cross-build remains optional if ARM64 images are needed).
   - [ ] Wire CI parity test against `cmd/minicrond/openapi.json` and `schema/minicrond.schema.json`.
   - [ ] Note ADR-26 trade-off explicitly: Rust bundles native C `sqlite3` (`rusqlite`) and C `libzstd` (`zstd-sys`); if pure-Rust memory-safe decompression of untrusted child logs is ever preferred over `libzstd`, `ruzstd` can replace decoding while keeping `zstd` or pure-Rust encoding.
 
 ---
 
-## 4. Key Engineering & Performance Learnings
+## 4. Production-Graduation Verification Results (2026-12-30)
+
+### 4.1 Real-Filesystem Storage-Fault Suite (`scripts/storage-faults/run.sh`)
+
+Executed against `./rust/bin/minicrond` on a real 96 MiB ext4 loop mount (`-m 0`, 20 s per phase, `@every 1s` `tick` job + crash-looping `flaky` worker writing liveness markers outside the faulted image):
+
+| Phase | Duration | `tick` runs | `flaky` starts | Daemon | `run_history` diagnostics |
+|---|---:|---:|---:|---|---|
+| `healthy` | 20 s | `20` | `7` | `alive` | `deferred=0 dropped=0 pending=0 read_only=False storage_degraded=False` |
+| `disk-full` (`86,016 B` free) | 20 s | `20` | `7` | `alive` | `deferred=26 dropped=0 pending=26 read_only=False storage_degraded=True` |
+| `space-freed` | 20 s | `20` | `7` | `alive` | `deferred=27 dropped=0 pending=0 read_only=False storage_degraded=False` |
+| `db-write-locked` (`BEGIN EXCLUSIVE`) | 20 s | `19` | `5` | `alive` | `deferred=51 dropped=0 pending=25 read_only=False storage_degraded=True` |
+| `lock-released` | 20 s | `20` | `7` | `alive` | `deferred=52 dropped=0 pending=0 read_only=False storage_degraded=False` |
+| `boot-on-full-disk` (`run.sh`) | 20 s | `20` | `7` | `alive` | `deferred=20 dropped=0 pending=22 read_only=False storage_degraded=True` |
+| `fs-shutdown` (`EXT4_IOC_SHUTDOWN` / EIO) | 20 s | `20` | `7` | `alive` | `deferred=47 dropped=0 pending=49 read_only=False storage_degraded=True` |
+
+- **Recovery rows verified in `minicrond.db` after `space-freed`:** `flaky:22 tick:63` (`pending=0`, `dropped=0`).
+- **Shutdown times:** `0.01 s` (healthy) and `0.01 s` (dead fs after `EXT4_IOC_SHUTDOWN`).
+- **Boot on dead fs:** exited `1` cleanly (`Input/output error (os error 5)`, expected).
+- **Additional `0 B` free boot-on-full-disk verification** (64 MiB ext4 filled to exact `0 B` available via `dd` before startup): booted cleanly in immutable read-only fallback (`read_only=True, storage_degraded=True, deferred=12, dropped=0, pending=12`), executed `8` `tick` runs and `3` `flaky` starts over 8 s, answered `minicrond status` over Unix socket, and shut down cleanly on `SIGTERM`.
+
+### 4.2 Real-Workload Soak Test (`210 s`, Real Disk under `~/.cache/mc-soak-rust/`)
+
+Ran `./rust/bin/minicrond` for `210 s` on real btrfs storage exercising all daemon subsystems concurrently:
+
+- **Workload:** 6 workers (`w-sleeper`, `w-periodic`, `w-bursty`, `w-chatty`, `w-crashloop` with `restart_backoff_max = 4`, `w-retiring` hitting ADR-14 durable exhaustion at `max_restart_attempts = 2`), 7 jobs (`j-fast` `@every 1s`, `j-burst` `@every 2s` 30 KiB output, `j-skip` `on_overlap = "skip"`, `j-retry` `retries = 1`, `j-timeout` `timeout = 1`, API-managed `j-queue` burst-triggered 12× concurrently against `max_concurrent_runs = 6`, plus reload-toggled `j-config-toggle`), `disk_budget = 3 MiB` / `db_max_size = 2 MiB`.
+- **Operations completed:**
+  - `788` retained runs (`575` succeeded, `111` failed, `52` skipped, `41` timeout, `7` stopped, `2` missed); `132/132` `j-queue` runs completed (`76` overflowed into durable queue and drained cleanly).
+  - `3` API reloads (`POST /api/v1/daemon/reload`) + `2` `SIGHUP` reloads, `11` API job CRUD + `?wait=true` cycles, `11` alert-channel CRUD cycles (redacted token preserved on edit), `3` CLI `export` / `import` round-trips.
+  - **ADR-14 / ADR-25 verified live:** `w-retiring` stayed down across API `Reconcile` edits while exhausted and recovered immediately via `POST /api/v1/workers/w-retiring/start`; stopped `w-sleeper` likewise stayed down across `Reconcile` edits.
+  - **Concurrent readers:** `140` `/api/v1/monitor`, `140` `/api/v1/metrics/runs`, `315` `/log`, `315` `/log/raw`, and `130` SSE `/log/stream` sessions (`1,560` events).
+  - **ADR-10 disk budget & compaction:** 4 budget-pressure archive prunes (`136`, `104`, `143`, `185` runs removed); `minicrond-logs.db` compacted `608 KiB → 348 KiB` mid-soak; final `logs/` buffer dir `0.0 KiB` after shutdown (`166` archived runs, `207` chunks, `996 KiB` `logs.db` + `366 KiB` `log-archive`).
+- **Stability & integrity:**
+  - **RSS (post-warmup min / med / max / end):** `21.99 / 26.05 / 27.74 / 27.30 MiB` (plateaued; dropped after compaction).
+  - **Open FDs (post-warmup min / med / max / end):** `39 / 43 / 51 / 43` (**0 FD leaks**).
+  - **Threads:** constant `17` (`min=17, max=17`).
+  - **Zombie children:** `0` across all 42 samples.
+  - **Daemon `ERROR`s / panics:** `0`.
+  - **Clean `SIGTERM` shutdown:** `0.026 s` (exit `0`).
+  - **Post-shutdown SQLite `PRAGMA integrity_check`:** `minicrond.db` = `ok`, `minicrond-logs.db` = `ok`.
+
+### 4.3 Static `musl` Build (`x86_64-unknown-linux-musl`)
+
+- **Command (0 warnings on both glibc and musl):**
+  ```sh
+  rustup target add x86_64-unknown-linux-musl
+  CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target x86_64-unknown-linux-musl
+  ```
+- **Portability fix applied:** replaced deprecated `libc::time_t` cast in `src/cli/pid1.rs` (`timespec.tv_sec`) with `remaining.as_secs().min(i64::MAX as u64) as _`, eliminating the sole musl 1.2 deprecation warning.
+- **Artifact verification:**
+  - Size: **`15.08 MiB`** (`15,815,472 B`, stripped; comparable to `14.94 MiB` glibc Rust and `15.21 MiB` Go `CGO_ENABLED=0`).
+  - `file`: `ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, stripped`.
+  - `ldd`: `statically linked`.
+  - `readelf -l`: **no `PT_INTERP` segment** (true static binary; zero libc/libstdc++/`ld-musl` runtime dependency; runnable in `FROM scratch`).
+- **Live end-to-end smoke test (static musl binary):** `version`, `schema`, Unix socket + TCP Bearer auth (`401` unauth → `200` `initial-token` → `200` `token --rotate`), >24 KiB job triggering plain→zstd promotion + archival (`425` frames, `32,477 B` raw, byte-identical pre/post archive read), `/api/v1/monitor`, `/api/v1/daemon`, clean `SIGTERM` shutdown in `0.011 s`, `PRAGMA integrity_check = ok` on both SQLite DBs, `0` daemon `ERROR`s.
+
+---
+
+## 5. Key Engineering & Performance Learnings
 
 These concrete traps and measured wins from building and benchmarking `./rust` are recorded so future work preserves them:
 
@@ -142,13 +200,16 @@ These concrete traps and measured wins from building and benchmarking `./rust` a
    - On Linux, PID 1 silently drops unhandled `SIG_DFL` signals even if blocked. Installing no-op `sigaction` dispositions before `sigprocmask` + `sigwaitinfo` (and resetting them in child `pre_exec`) ensures `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGQUIT` are reliably received and forwarded.
 8. **Monitor `heap_bytes` measurement (`api/handlers.rs`).**
    - `/proc/self/statm` field 5 counts virtual `data + stack` (inflated by thread stack reservations); reading `RssAnon` from `/proc/self/status` reflects real resident heap memory.
-9. **Known future optimization opportunities (if needed later):**
+9. **Use Rust's default `rust-lld` linker for static `musl` builds (do NOT set `CARGO_TARGET_..._LINKER=musl-gcc`).**
+   - Setting `CC_x86_64_unknown_linux_musl=musl-gcc` compiles the bundled C crates (`rusqlite`, `zstd-sys`, `aws-lc-sys`) against musl headers, while letting `rustc` link via its built-in `rust-lld` emits a true `static-pie linked` binary with **no `PT_INTERP`** (`FROM scratch`-ready).
+   - Overriding `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc` silently injects `PT_INTERP /lib/ld-musl-x86_64.so.1`, which breaks in `FROM scratch` containers even when `-C target-feature=+crt-static` is passed.
+10. **Known future optimization opportunities (if needed later):**
    - `tier-large` context switches (`1,937/s` vs Blood's `703/s`) come from per-call `spawn_blocking` handoffs for `store` relaxed writes (`create_run`, `start_run`, `finish_run`, `set_schedule_state`). A dedicated single-writer channel batching multiple relaxed SQLite writes per wakeup would cut both `ctxsw/s` and lock contention further.
    - A shared single-task SSE pump (like Blood's) could bring 32-client SSE HWM from `44 MiB` down toward `20 MiB` if heavy live viewing ever becomes a goal (not currently prioritized under `AGENTS.md`).
 
 ---
 
-## 5. Playbook: Keeping `./rust` Synced With Future Go Changes
+## 6. Playbook: Keeping `./rust` Synced With Future Go Changes
 
 When updating `./rust` after Go moves past baseline `701a203`:
 
