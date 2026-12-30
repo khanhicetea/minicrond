@@ -3,12 +3,12 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-env-changed=MINICROND_VERSION");
     println!("cargo:rerun-if-env-changed=MINICROND_COMMIT");
-    println!("cargo:rerun-if-changed=../.git/HEAD");
-    println!("cargo:rerun-if-changed=../cmd/minicrond/minicrond.schema.json");
-    println!("cargo:rerun-if-changed=../cmd/minicrond/openapi.json");
-    println!("cargo:rerun-if-changed=../internal/api/assets/index.html");
-    println!("cargo:rerun-if-changed=../internal/api/assets/app-CSnE2LGD.js");
-    println!("cargo:rerun-if-changed=../internal/api/assets/style-DdS6WqDP.css");
+    println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=schema/minicrond.schema.json");
+    println!("cargo:rerun-if-changed=schema/openapi.json");
+    println!("cargo:rerun-if-changed=web/dist/index.html");
+    println!("cargo:rerun-if-changed=web/dist/app-CSnE2LGD.js");
+    println!("cargo:rerun-if-changed=web/dist/style-DdS6WqDP.css");
 
     let version = std::env::var("MINICROND_VERSION").unwrap_or_else(|_| {
         Command::new("git")

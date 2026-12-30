@@ -86,7 +86,7 @@ func TestDiskBudgetValidation(t *testing.T) {
 // The schema served to the UI editor documents the same defaults and limits as
 // the code, and both embedded copies are identical.
 func TestSchemaDocumentsDiskBudgetSettings(t *testing.T) {
-	a, err := os.ReadFile("../../schema/minicrond.schema.json")
+	a, err := os.ReadFile("../../../../schema/minicrond.schema.json")
 	if err != nil {
 		t.Fatal(err)
 	}

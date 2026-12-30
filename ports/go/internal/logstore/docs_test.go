@@ -14,7 +14,7 @@ import (
 // keep the text from drifting from the code (review N1, N2, N6, N7).
 func docContains(t *testing.T, file string, phrases ...string) {
 	t.Helper()
-	b, err := os.ReadFile("../../docs/" + file)
+	b, err := os.ReadFile("../../../../docs/" + file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestDocsDescribeTheFailedFrameSequence(t *testing.T) {
 // N2: the quarantine copy is named <run>.<chunk>.zst.corrupt (preserveCorrupt).
 func TestDocsNameTheQuarantineCopyLikeTheCode(t *testing.T) {
 	docContains(t, "operations.md", "<run>.<chunk>.zst.corrupt")
-	if b, _ := os.ReadFile("../../docs/operations.md"); strings.Contains(string(b), "<run>.<chunk>.corrupt") {
+	if b, _ := os.ReadFile("../../../../docs/operations.md"); strings.Contains(string(b), "<run>.<chunk>.corrupt") {
 		t.Error("docs/operations.md names the quarantine copy without .zst")
 	}
 }

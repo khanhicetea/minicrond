@@ -26,7 +26,7 @@ func TestDocsDescribeTheDiskBudgetContract(t *testing.T) {
 		"`logs.disk_budget`", "starts at 90% and stops at 80%",
 		"`logs.quarantine_keep_for` / `logs.quarantine_max_size`",
 	)
-	if _, err := os.Stat("../../docs/adr/0010-log-disk-budget.md"); err != nil {
+	if _, err := os.Stat("../../../../docs/adr/0010-log-disk-budget.md"); err != nil {
 		t.Fatal(err)
 	}
 	docContains(t, "adr/0010-log-disk-budget.md",
@@ -58,7 +58,7 @@ func TestDocsStateAdmissionIsNotWiredToDiskPressure(t *testing.T) {
 	docContains(t, "operations.md", "Admission is not tied to disk pressure", "their log output is dropped")
 	docContains(t, "adr/0010-log-disk-budget.md", "New work (4B) is not wired yet", "admission is unchanged")
 	for _, f := range []string{"operations.md", "adr/0010-log-disk-budget.md"} {
-		b, _ := os.ReadFile("../../docs/" + f)
+		b, _ := os.ReadFile("../../../../docs/" + f)
 		if strings.Contains(string(b), "new work follows the queue policy") || strings.Contains(string(b), "New work follows 4B") {
 			t.Errorf("docs/%s still claims new work follows the queue policy", f)
 		}

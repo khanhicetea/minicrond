@@ -1,18 +1,25 @@
 # syntax=docker/dockerfile:1.7
 # minicrond as a container process manager. See docs/operations.md#containers.
-ARG GO_VERSION=1.27.5
+ARG RUST_VERSION=1
 
-FROM golang:${GO_VERSION}-bookworm AS build
+FROM rust:${RUST_VERSION}-bookworm AS build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY go.mod go.sum ./
-RUN --mount=type=cache,target=/root/go/pkg/mod go mod download
-COPY . .
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY src ./src
+COPY schema ./schema
+COPY web/dist ./web/dist
 ARG VERSION=dev
 ARG COMMIT=unknown
-RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/root/go/pkg/mod \
-    CGO_ENABLED=0 go build -trimpath \
-      -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
-      -o /out/minicrond ./cmd/minicrond
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    MINICROND_VERSION="${VERSION}" \
+    MINICROND_COMMIT="${COMMIT}" \
+    cargo build --locked --release \
+ && install -D -m 0755 target/release/minicrond /out/minicrond
 
 # Jobs usually need a shell and common tools; replace the base with your
 # application image (and copy the binary in) to supervise your own programs.

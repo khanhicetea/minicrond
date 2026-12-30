@@ -1,110 +1,71 @@
 # minicrond
 
-A small, trustworthy local job scheduler and process supervisor in a
-single binary: durable cron jobs, supervised workers, compressed tagged
-logs, a REST + SSE API, and an embedded web UI. Linux
-([release notes](docs/releases/)).
+A small, trustworthy local job scheduler and process supervisor in a single static Linux binary: durable cron jobs, supervised workers, crash-safe compressed logs, a REST + SSE API, an embedded web UI, and a built-in PID 1 init.
 
-```
-CGO_ENABLED=0 go build -o minicrond ./cmd/minicrond
-./minicrond init && ./minicrond daemon
+```sh
+cargo build --locked --release
+./target/release/minicrond init
+./target/release/minicrond daemon
 ```
 
-In a container: `docker compose -f examples/docker/compose.yaml up -d --build`
-(see [containers](docs/operations.md#containers)). minicrond runs as PID 1 with a
-built-in init, and keeps jobs and workers running even when its history
-database or log storage fails ([ADR-16](docs/adr/0016-execution-first.md)).
+Or run in a container with built-in PID 1 signal forwarding and zombie reaping:
+
+```sh
+docker compose -f examples/docker/compose.yaml up -d --build
+```
+
+See [release notes](docs/releases/) and [getting started](docs/getting-started.md) for prebuilt static Linux binaries (`amd64` / `arm64`, musl, zero runtime dependencies).
 
 ## Why minicrond
 
-- **One binary, one data directory.** Scheduler, supervisor, SQLite
-  storage, API, and web UI ship in ~18 MB with zero runtime dependencies.
-- **Durable history.** Every run is recorded — status, exit code, timing,
-  trigger, attempt — in SQLite with guarded state transitions.
-- **Tagged, compressed, crash-safe logs.** Live runs write fsynced zstd
-  chunk files, compressing only once output outgrows 16 KiB; finished runs
-  archive, compressed, into a separate SQLite log database.
-  Streams survive crashes; buffers orphaned mid-write are salvaged at boot.
-- **Jobs *and* workers.** Cron jobs with catch-up and overlap policies,
-  plus long-running supervised processes with restart policies.
-- **Clear definition ownership.** UI and API definitions live in SQLite;
-  TOML bundles import/export explicitly (previewed and hash-checked).
-  Main-config `[[init]]`, `[[job]]`, and `[[worker]]` entries stay file-owned
-  and appear read-only in the UI.
-- **Real auth model.** Bearer-token TCP API, mode-0600 token-free Unix
-  socket for the local CLI, loopback-only by default, optional Unix-only mode, secrets referenced
-  as `env:`/`file:` — never inline.
+- **Single static binary, zero runtime dependencies.** Scheduler, supervisor, SQLite storage, zstd log archive, HTTP/SSE API, and web UI ship in ~15 MiB.
+- **Execution first.** Schedules and workers keep running even when the metadata database or log storage fails (full disk, read-only mount, lock contention, or storage stall) — history writes defer in a bounded buffer and log I/O runs on isolated threads ([ADR-16](docs/adr/0016-execution-first.md), [ADR-27](docs/adr/0027-log-io-threads.md)).
+- **Built for unattended servers.** Designed for 99.9999% zero-viewer background operation: ~0 ms/s idle CPU, ~13–18 MiB RSS on the 1-CPU / 512 MiB target profile, and zero idle alert or polling threads ([3-way benchmark](docs/benchmarks/2026-12-30-rust-go-blood/README.md)).
+- **Crash-safe, adaptive logs.** Live runs write flat, group-fsynced files, promoting from plain blocks to zstd past 16 KiB; finished runs archive into a separate SQLite log database (`minicrond-logs.db`) and `log-archive/`. Orphaned buffers are salvaged on boot.
+- **Clear definition ownership.** Editable jobs and workers live in SQLite and are managed via the UI, API, or explicit hash-checked TOML `import`/`export`. Bootstrap `[[init]]`, `[[job]]`, and `[[worker]]` entries in `minicrond.toml` remain file-owned and read-only in the UI.
+- **Practical security defaults.** Loopback-only TCP by default with a one-time Bearer token, token-free mode-0600 Unix socket for the local CLI (`SO_PEERCRED`), optional Unix-only mode (`server.tcp_enabled = false`), and `env:`/`file:` secret references — never inline secrets.
 
 ## Features
 
 | Area | Highlights |
 |---|---|
-| Scheduling | 5-field cron + descriptors, `@every 1s…`, per-job IANA timezones, DST-safe wall-clock firing, `catch_up = none\|latest`, `on_overlap = skip\|parallel`, `retries` + `retry_delay` for failed jobs, global concurrency gate |
-| Execution | `command` (via shell) or `argv` (direct exec), clean/inherit env, `env`/`secret_env`/`env_file`, `working_dir`, `run_as` (root daemon), `timeout` + `grace` + configurable `stop_signal`, process-group control, `success_codes` |
-| Workers | `autostart`, `restart = always\|on-failure\|never` with `restart_delay`, `max_restart_attempts`, `healthy_after`; start/stop/restart via API/UI/CLI |
-| Logs | stdout/stderr tagged frames, per-run `log_max` budget with `drop_old`/`drop_new`, live SSE streaming, ANSI-aware web viewer, raw download |
-| Storage | `minicrond.db` (definitions, runs, audit) + `minicrond-logs.db` (archive) with WAL; rolling age budget pruned daily; per-definition `keep_runs`/`keep_for` |
-| API | REST `/api/v1/*` + SSE log stream, OpenAPI 3.1 contract served at `/openapi.json`, `/healthz` + `/readyz` |
-| Web UI | Jobs & Workers, definition editor (schema-validated) with cloning, run history + live logs, run metrics (15m–30d), settings & diagnostics — embedded in the binary |
-| Alerts | DB-backed Telegram channels managed in the UI/API; jobs/workers opt in with `alerts`; each channel picks the run statuses it delivers (`notify_on`: failed, timeout, skipped, missed, succeeded, worker exhausted), asynchronously with retries |
-| CLI | `list`, `run --wait`, `start`/`stop`/`restart`, `runs`, `logs -f`, `delete`, `status`, `reload`, `import`, `crontab` (interactive migration), `export`, `token --rotate`, `schema`, `service install/uninstall` (systemd) |
+| **Scheduling** | 5-field cron + descriptors, `@every 1s…`, per-job IANA timezones, DST-safe wall-clock firing, `catch_up = none\|latest`, `on_overlap = skip\|parallel`, `retries` + `retry_delay`, global concurrency gate + bounded durable queue |
+| **Execution** | `command` (shell) or `argv` (direct exec), clean/inherit env, `env`/`secret_env`/`env_file`, `working_dir`, `run_as` (root daemon), `timeout` + `grace` + `stop_signal`, process-group control, `success_codes`, built-in PID 1 init |
+| **Workers** | `autostart`, `restart = always\|on-failure\|never`, `restart_delay`, `max_restart_attempts` with durable exhaustion, `healthy_after`; start/stop/restart via CLI, API, or UI |
+| **Logs** | stdout/stderr tagged binary frames, per-run `log_max` (`drop_old`/`drop_new`), disk-budget reclamation before retention age, live SSE streaming, ANSI-aware web viewer, raw download |
+| **Storage** | `minicrond.db` (definitions, runs, queue, alerts, audit) + `minicrond-logs.db` (archive) in WAL mode; per-definition `keep_runs`/`keep_for` and global retention/compaction |
+| **API & Web UI** | REST `/api/v1/*` + SSE log stream, OpenAPI 3.1 at `/openapi.json`, `/healthz` + `/readyz`; embedded React UI with schema-validated editor, run history, live logs, metrics (15m–30d), and diagnostics |
+| **Alerts** | DB-backed Telegram channels configured in the UI/API; jobs/workers opt in with `alerts`; per-channel `notify_on` filters (`failed`, `timeout`, `skipped`, `missed`, `succeeded`, `worker_exhausted`), async delivery with retries |
+| **CLI** | `init`, `validate`, `daemon`, `list`, `run --wait`, `start`/`stop`/`restart`, `runs`, `logs -f`, `delete`, `status`, `reload`, `import`, `export`, `crontab` (interactive migration), `token --rotate`, `schema`, `healthcheck`, `service install/uninstall` (systemd) |
 
-## Usage
+## Quick start
 
-### 1. Provision a daemon
-
-On Linux, build from source (or use a [release binary](docs/getting-started.md)):
+### 1. Start the daemon
 
 ```sh
-CGO_ENABLED=0 go build -o minicrond ./cmd/minicrond
-./minicrond init       # creates ./minicrond.toml (mode 0600)
-./minicrond validate   # check bootstrap settings before starting
-./minicrond daemon     # foreground; leave running in this terminal
+make build                   # builds ./bin/minicrond (release)
+./bin/minicrond init         # creates ./minicrond.toml (mode 0600)
+./bin/minicrond validate     # verify bootstrap settings
+./bin/minicrond daemon       # foreground; defaults to ~/.local/share/minicrond
 ```
 
-This is a **user-mode** instance. Its default data directory is
-`~/.local/share/minicrond` (private, mode 0700); config and data paths can be
-changed with `MINICROND_CONFIG` / `MINICROND_DATA`. The bootstrap TOML controls
-the server, scheduler, storage, logs, and defaults — **not** editable job
-definitions or alert channels. Set `MINICROND_BASE_PATH=/tools/minicrond` to serve the web UI and API
-under that URL prefix (including health and OpenAPI routes). On first boot,
-read the one-time web/API token from
-`~/.local/share/minicrond/initial-token` and remove that file:
+Override paths with `MINICROND_CONFIG` and `MINICROND_DATA`. To serve the UI and API under a URL prefix (including health and OpenAPI routes), set `MINICROND_BASE_PATH=/tools/minicrond`.
+
+On first boot, read and remove the one-time web/API token:
 
 ```sh
 cat ~/.local/share/minicrond/initial-token
 rm ~/.local/share/minicrond/initial-token
 ```
 
-Open <http://127.0.0.1:7423> and paste the token. The local CLI uses the
-private Unix socket, so it does not need a token. If the token is lost, use
-`./minicrond token --rotate` locally; this revokes the previous token.
+Open <http://127.0.0.1:7423> and sign in with the token. The local CLI talks over the private Unix socket and needs no token. Lost the token? Rotate it locally with `./bin/minicrond token --rotate`.
 
-For a socket-only service, set `server.tcp_enabled = false` in `minicrond.toml`
-and restart. The CLI, full API, and UI remain available on the private Unix
-socket; no TCP port or initial bearer token is created. See
-[proxy and Unix-only operations](docs/operations.md#unix-only-and-proxied-operation)
-before publishing the UI through a reverse proxy.
+- **Unix-only mode:** set `server.tcp_enabled = false` in `minicrond.toml` and restart. No TCP port or initial bearer token is created; see [proxy and Unix-only operations](docs/operations.md#unix-only-and-proxied-operation).
+- **Systemd service:** install the binary to a permanent path and run `sudo minicrond service install` (config `/etc/minicrond/config.toml`, data `/var/lib/minicrond`) or `sudo minicrond service install --user alice --port 7424`. See [systemd installation](docs/operations.md#systemd-installation).
 
-**Production alternative:** install the binary at a permanent path and use
-`sudo minicrond service install` for a root systemd service (config
-`/etc/minicrond/config.toml`, data `/var/lib/minicrond`), or
-`sudo minicrond service install --user alice --port 7424` for a daemon running
-as Alice. Installation enables and starts the unit. These are separate
-instances from the foreground user daemon; stop the foreground daemon before
-installing another on the same port, and target the right data directory for
-CLI commands (e.g. `sudo env MINICROND_DATA=/var/lib/minicrond minicrond status`
-for the root service). Its first token is in `/var/lib/minicrond/initial-token`;
-read and remove it as root. See [service operations](docs/operations.md#systemd-installation).
+### 2. Define jobs and workers
 
-### 2. Add jobs and workers
-
-Create editable definitions in the web UI, through the API, or import a TOML **bundle**.
-For container startup, put `[[init]]` tasks and `[[worker]]` services in the
-main config. Init tasks finish in order before the daemon serves requests;
-their failure stops startup.
-For example, save this as `bundle.toml` (replace the example program paths
-with programs installed on your host):
+Create definitions in the web UI, via the API, or by importing a TOML bundle (`bundle.toml`):
 
 ```toml
 [[job]]
@@ -113,7 +74,7 @@ argv = ["/usr/local/sbin/backup.sh"]
 schedule = "0 2 * * *"
 timezone = "Europe/Berlin"
 catch_up = "latest"       # run the most recent missed fire after downtime
-on_overlap = "skip"       # don't run two backups at once
+on_overlap = "skip"       # prevent overlapping backups
 
 [[worker]]
 name = "bridge"
@@ -122,116 +83,91 @@ restart = "on-failure"
 ```
 
 ```sh
-./minicrond import bundle.toml    # preview/validate, then apply by name
-./minicrond list                  # definitions and next fire times (JSON)
-./minicrond export --format toml  # snapshot portable definitions
+./bin/minicrond import bundle.toml    # preview, validate, and apply
+./bin/minicrond list                  # definitions and next fire times (JSON)
+./bin/minicrond export --format toml  # snapshot portable definitions
 ```
 
-Imports explicitly update the SQLite registry; editing `bundle.toml` alone
-does nothing until it is imported again. Time and size settings are **numbers
-in fixed units**, not quoted duration strings: `timeout`, `grace`,
-`retry_delay`, `restart_delay`, `healthy_after`, and alert `batch_window` are
-seconds; `logs.worker_flush_interval` is minutes; `keep_for`,
-`storage.keep_for_default`, and `logs.db_keep_for` are days; `log_max` is MiB
-and `logs.max_line` is KiB. Schedules such as `"@every 1m"` and daily
-`logs.db_prune_at = "03:30"` are string-valued exceptions.
+> **Note on units:** numeric time and size settings use fixed units (not quoted duration strings): `timeout`, `grace`, `retry_delay`, `restart_delay`, `healthy_after`, and alert `batch_window` are **seconds**; `logs.worker_flush_interval` is **minutes**; `keep_for`, `storage.keep_for_default`, and `logs.db_keep_for` are **days**; `log_max` is **MiB**; `logs.max_line` is **KiB**. String exceptions are schedules (`"@every 1m"`) and `logs.db_prune_at = "03:30"`.
 
-Jobs run on a schedule or on demand; workers are supervised long-running
-processes (autostart by default). To notify on failures, create a Telegram
-channel named `ops` in **Settings → Alert channels**, supplying the bot token
-and chat ID. Channels and literal credentials are stored in SQLite and loaded
-into memory on save; no restart or config reload is needed. Tokens are never
-returned by the API. Protect the metadata database and its backups.
+For container startup, place `[[init]]` tasks and `[[worker]]` services directly in `minicrond.toml` — init tasks run in order before the daemon serves requests.
 
-Set `alerts = ["ops"]` on the desired job or worker in `bundle.toml`, then
-re-import the bundle (or select the channel in the job editor). Alert channels
-are excluded from bundles and cannot be declared in bootstrap TOML, and their
-credentials are literal (no `env:`/`file:` resolution). Bind changes need a restart. See the
-[configuration reference](docs/configuration.md) for retries, timeouts,
-secrets, retention, and worker restart controls.
+To receive failure alerts, configure a Telegram channel in **Settings → Alert channels** (stored in SQLite, loaded live without restart, tokens never returned by the API) and reference it with `alerts = ["ops"]` on your jobs or workers.
 
 ### 3. Operate and inspect
 
-In a second terminal, with the same user's data directory (for a root
-service, run these as root with `MINICROND_DATA=/var/lib/minicrond`):
-
 ```sh
-./minicrond status                 # uptime, schema, token fingerprint
-./minicrond run backup --wait      # manual run; prints a JSON result with run ID
-./minicrond logs RUN_ID            # tagged stdout/stderr; ID from the result
-./minicrond logs RUN_ID -f         # follow a live run/worker
+./bin/minicrond status                 # uptime, schema, diagnostics
+./bin/minicrond run backup --wait      # manual trigger; prints run JSON
+./bin/minicrond logs RUN_ID            # tagged stdout/stderr
+./bin/minicrond logs RUN_ID -f         # follow a live run or worker
 ```
 
-Use the web UI for run history, metrics, live logs, enabling/disabling
-schedules, and starting/stopping/restarting workers. For automation, use the
-[HTTP API](docs/http-api.md) with a bearer token. TCP is plaintext and bound
-to loopback by default; keep remote access behind TLS rather than exposing
-the daemon directly.
+### 4. Migrate an existing crontab
 
-### 4. Migrate cron and maintain the instance
-
-To migrate a user's crontab, select the **local socket of the destination
-daemon**. The command previews entries, waits for Enter, imports, and only
-then comments out migrated cron lines:
+`minicrond crontab` previews entries, waits for confirmation, imports them into the targeted daemon, and only then comments out the migrated lines:
 
 ```sh
-minicrond crontab   # current user's crontab -> current user's daemon
-sudo env MINICROND_DATA=/var/lib/minicrond minicrond crontab --user alice
-# Alice's crontab -> root service; imported jobs get run_as=alice
+minicrond crontab                                                            # current user -> user daemon
+sudo env MINICROND_DATA=/var/lib/minicrond minicrond crontab --user alice    # alice -> root service (run_as=alice)
 ```
 
-Use the second command only for a root service; plain `sudo minicrond crontab`
-would read root's crontab. Review unsupported cron syntax and recovery steps
-in the [CLI reference](docs/cli.md#crontab--migrate-your-user-crontab).
-Back up the **whole data directory** with the daemon stopped (both SQLite
-DBs, WAL files, `log-archive/` and live `logs/` buffers); check disk space and retention.
-See the [operations runbook](docs/operations.md) for backup/restore, upgrades,
-security, and troubleshooting.
-
-## Documentation
-
-- [Getting started](docs/getting-started.md) — build to first scheduled job
-- [Configuration reference](docs/configuration.md) — every daemon and definition option
-- [CLI reference](docs/cli.md) — commands, flags, environment variables
-- [HTTP API](docs/http-api.md) — endpoints, auth, SSE streaming
-- [Operations runbook](docs/operations.md) — storage, backup/restore, tokens, security, systemd, troubleshooting
-- [Architecture](docs/architecture.md) — components, run lifecycle, storage design
-- [ADRs](docs/adr/) — accepted design decisions and their trade-offs
-
-Machine-readable contracts, CI-verified: `schema/minicrond.schema.json`
-(config; also `minicrond schema`) and `cmd/minicrond/openapi.json`.
+See the [CLI reference](docs/cli.md#crontab--migrate-your-user-crontab) for unsupported syntax and recovery steps.
 
 ## Operations notes
 
-- Data defaults to `~/.local/share/minicrond` and must stay mode 0700;
-  SQLite runs WAL — never write the DBs directly.
-- Back up and restore the **complete** data directory together
-  (`minicrond.db`, `minicrond-logs.db`, WAL files, `log-archive/`, `logs/`), daemon
-  stopped. Copying only `minicrond.db` loses log history.
-- Rotate a lost token locally: `minicrond token --rotate`.
-- TCP is plaintext HTTP, loopback by default; non-loopback binds require
-  the explicit `allow_insecure_remote` opt-in (use only behind TLS).
-- minicrond is a trusted-workload supervisor, not a sandbox: the daemon signals
-  process groups, but deliberately daemonized descendants can escape.
+- Keep the data directory private (mode `0700`) and never write to the SQLite databases directly.
+- Back up and restore the **entire** data directory together with the daemon stopped (`minicrond.db`, `minicrond-logs.db`, WAL files, `log-archive/`, `logs/`).
+- TCP is plaintext HTTP bound to loopback by default; non-loopback binds require `allow_insecure_remote = true` and should sit behind TLS.
+- minicrond is a trusted-workload supervisor, not a sandbox: it signals process groups, but deliberately daemonized descendants can escape.
+
+## Repository layout
+
+| Path | Description |
+|---|---|
+| `src/`, `Cargo.toml`, `build.rs` | Primary Rust implementation of `minicrond` |
+| `web/` | Embedded React/TypeScript web UI (`web/dist/` is checked in and embedded via `include_bytes!`) |
+| `schema/` | Machine-readable contracts (`minicrond.schema.json`, `openapi.json`) |
+| `docs/` | User/operator documentation, [ADRs](docs/adr/), release notes, and benchmarks |
+| `examples/` | Docker setup (`examples/docker/`) and self-contained local sandbox (`examples/local-test/`) |
+| `scripts/` | Real-disk 5A benchmarks (`bench-5a/`), storage-fault suite (`storage-faults/`), and timezone generator |
+| `ports/` | Alternative implementations: [`ports/go/`](ports/go/README.md) (original Go reference) and [`ports/blood/`](ports/blood/README.md) (experimental Blood port) |
 
 ## Development
 
 ```sh
-go test ./...
-go vet ./...
-CGO_ENABLED=1 go test -race ./...   # pure-Go SQLite; CGO not required to build
-make build                          # stripped release-style build
-make check                          # tests + vet + generated-contracts diff
-make contracts                      # verify schema/OpenAPI against generators
+cargo test --locked                           # unit + integration tests
+taskset -c 0 cargo test --locked --lib daemon # single-CPU daemon tests
+make build                                    # release binary -> bin/minicrond
+make check                                    # Rust tests + web typecheck/tests + contract diff
+make contracts                                # validate JSON Schema & OpenAPI contracts
 ```
 
-Generated contracts are checked in: `schema/minicrond.schema.json`,
-`cmd/minicrond/openapi.json`, and `web/src/generated/model.ts` (Tygo;
-`make generate-types` after changing `internal/model`). Release CI builds
-linux/amd64 + linux/arm64, runs `govulncheck`, and attaches checksums and
-build-provenance attestations.
+Static Linux musl release build (used by CI):
 
-A self-contained sandbox with real jobs, `start.sh`/`smoke.sh`, and an
-end-to-end test lives in [`examples/local-test`](examples/local-test/README.md).
+```sh
+rustup target add x86_64-unknown-linux-musl
+CC_x86_64_unknown_linux_musl=musl-gcc \
+  cargo build --locked --release --target x86_64-unknown-linux-musl
+```
+
+To rebuild the embedded web UI:
+
+```sh
+make build-web    # emits web/dist/*
+make build        # embeds updated assets into bin/minicrond
+```
+
+A self-contained sandbox with real jobs, `start.sh`, and `smoke.sh` lives in [`examples/local-test`](examples/local-test/README.md).
+
+## Documentation
+
+- [Getting started](docs/getting-started.md) — install or build to first scheduled job
+- [Configuration reference](docs/configuration.md) — every daemon and definition option
+- [CLI reference](docs/cli.md) — commands, flags, environment variables
+- [HTTP API](docs/http-api.md) — endpoints, authentication, SSE streaming
+- [Operations runbook](docs/operations.md) — storage, backup/restore, tokens, security, systemd, containers, troubleshooting
+- [Architecture](docs/architecture.md) — components, run lifecycle, storage design
+- [ADRs](docs/adr/) — accepted design decisions and trade-offs
 
 Licensed under Apache-2.0.

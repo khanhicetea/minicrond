@@ -10,19 +10,19 @@ export default defineConfig({
     react({ compiler: true }),
   ],
   // Keep generated asset URLs relative so they work under any MINICROND_BASE_PATH.
-  // The Go server places the HTML entry links under its /assets/ route.
+  // The minicrond server places the HTML entry links under its /assets/ route.
   base: './',
   server: {
     // Dev convenience: forward API calls to a locally running daemon.
     proxy: { '/api': 'http://127.0.0.1:7423' },
   },
   build: {
-    outDir: resolve(import.meta.dirname, '../internal/api/assets'),
+    outDir: resolve(import.meta.dirname, 'dist'),
     emptyOutDir: true,
     chunkSizeWarningLimit: 600,
     rollupOptions: {
       output: {
-        // The whole SPA is embedded in the Go binary, so emit one JS file.
+        // The whole SPA is embedded in the minicrond binary, so emit one JS file.
         codeSplitting: false,
         entryFileNames: 'app-[hash].js',
         assetFileNames: asset => asset.name?.endsWith('.css') ? 'style-[hash].css' : 'asset-[hash][extname]',

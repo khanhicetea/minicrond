@@ -34,7 +34,7 @@ feature). No absolute paths are checked in.
 cd examples/local-test
 
 ./start.sh        # reads .env (created from .env.example on first run),
-                  # builds ../../cmd/minicrond, validates, starts the daemon,
+                  # builds minicrond with cargo, validates, starts the daemon,
                   # waits for readiness, and prints the one-time bearer token
 
 ./smoke.sh        # end-to-end test against the running daemon
@@ -85,6 +85,6 @@ MINICROND_TOKEN=<token from start.sh or ./mc token --rotate>
 - Full reset: `./stop.sh && rm -rf .data .env env.local`
 - Port 7423 busy: edit `bind` in `minicrond.toml` (requires daemon restart)
 - "data directory is locked": another daemon owns `.data`; `./stop.sh` first
-- No `go` toolchain: set `MINICROND_BIN` in `.env` or run `make build` at the
+- No `cargo` toolchain: set `MINICROND_BIN` in `.env` or run `make build` at the
   repo root first
 - Daemon log: `.data/daemon.log`

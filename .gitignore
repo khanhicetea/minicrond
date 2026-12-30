@@ -1,6 +1,8 @@
 learn/
 bin/
+/target
 /minicrond
 /openapi-gen
 web/node_modules
-/cmd/minicrond/minicrond
+/ports/go/bin/
+/ports/go/cmd/minicrond/minicrond

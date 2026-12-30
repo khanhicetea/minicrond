@@ -14,25 +14,25 @@ use flate2::Compression;
 use crate::model::sha256_hex;
 
 /// Checked-in JSON Schema for `minicrond.toml`.
-pub const SCHEMA_JSON: &[u8] = include_bytes!("../../../cmd/minicrond/minicrond.schema.json");
+pub const SCHEMA_JSON: &[u8] = include_bytes!("../../schema/minicrond.schema.json");
 
 /// Checked-in OpenAPI 3.1 contract.
-pub const OPENAPI_JSON: &[u8] = include_bytes!("../../../cmd/minicrond/openapi.json");
+pub const OPENAPI_JSON: &[u8] = include_bytes!("../../schema/openapi.json");
 
-/// Checked-in SPA shell HTML (`internal/api/assets/index.html`).
-pub const INDEX_HTML: &str = include_str!("../../../internal/api/assets/index.html");
+/// Checked-in SPA shell HTML (`web/dist/index.html`).
+pub const INDEX_HTML: &str = include_str!("../../web/dist/index.html");
 
 /// Content-hashed JavaScript bundle filename.
 pub const APP_JS_NAME: &str = "app-CSnE2LGD.js";
 
 /// Embedded JavaScript bundle bytes.
-pub const APP_JS: &[u8] = include_bytes!("../../../internal/api/assets/app-CSnE2LGD.js");
+pub const APP_JS: &[u8] = include_bytes!("../../web/dist/app-CSnE2LGD.js");
 
 /// Content-hashed CSS stylesheet filename.
 pub const STYLE_CSS_NAME: &str = "style-DdS6WqDP.css";
 
 /// Embedded CSS stylesheet bytes.
-pub const STYLE_CSS: &[u8] = include_bytes!("../../../internal/api/assets/style-DdS6WqDP.css");
+pub const STYLE_CSS: &[u8] = include_bytes!("../../web/dist/style-DdS6WqDP.css");
 
 /// Cache-Control header for content-hashed Vite assets.
 pub const ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";

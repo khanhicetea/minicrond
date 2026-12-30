@@ -1,8 +1,8 @@
 [package]
 name = "minicrond"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
-description = "Rust port of minicrond job scheduler and worker supervisor"
+description = "Small, trustworthy local job scheduler and process supervisor in a single binary"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }

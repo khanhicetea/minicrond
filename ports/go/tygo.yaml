@@ -3,5 +3,5 @@ type_mappings:
 
 packages:
   - path: github.com/khanhicetea/minicrond/internal/model
-    output_path: web/src/generated/model.ts
+    output_path: ../../web/src/generated/model.ts
     enum_style: union

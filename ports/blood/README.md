@@ -97,7 +97,7 @@ This directory contains a full port of `minicrond` (scheduler, executor, supervi
 
 ## 3. Decision: Why We Keep Go and Wait for Blood 1.0
 
-Even if Blood passed 100% of Go's test suite, **Go remains the right production choice today** under `minicrond`'s priority order (`../AGENTS.md`):
+Even if Blood passed 100% of Go's test suite, **Go remained the right production choice at the time of this experiment** under `minicrond`'s priority order (`../../AGENTS.md`) (Rust has since graduated to the primary implementation at the repo root; Go lives in `../go/`):
 
 1. **Correctness & security come first.** Blood `0.0.26` is explicitly pre-alpha: no backward compatibility before 1.0, known ownership-checker gaps, **unaudited cryptography and TLS** (`std.crypto`, `tls`, `http.tls`), and a Clang 23.1.5 `-O2/-O3` loop-vectorization miscompile warning. For a PID-1 unattended daemon managing credentials and Telegram HTTPS alerts, unaudited crypto/TLS and a moving compiler are disqualifying.
 2. **Modest real-world upside on the target 5A server.** On a 1 CPU / 512 MiB VPS running `active`, Go already uses only `24.0 MiB` RSS (4.7% of RAM) and `9.84 ms/s` CPU (~1% of 1 CPU). Saving `~4.7 MiB` of RAM does not justify taking on pre-1.0 risk.
@@ -168,23 +168,23 @@ Check `~/.blood/default/share/skill/SKILL.md` and `blood guide upgrading` before
 | `cmd/minicrond/*.go` | `src/cli.blood`, `src/main.blood`, `src/cli_tests.blood` | Keep `MINICROND_*` env precedence, `503 read_busy` retries, and PID 1 signal forwarding/reaping. |
 | `web/`, `schema/minicrond.schema.json`, `cmd/minicrond/openapi.json` | Regenerate `c/assets_data.c` | Run the regeneration snippet below whenever UI assets, JSON Schema, or OpenAPI change. |
 
-### Step 4: Regenerate Embedded Assets (`blood/c/assets_data.c`)
+### Step 4: Regenerate Embedded Assets (`ports/blood/c/assets_data.c`)
 
-Whenever `web/` is rebuilt (updating `internal/api/assets/*`) or `cmd/minicrond/{minicrond.schema.json,openapi.json}` changes, check the exact hashed `.js`/`.css` filenames in `internal/api/assets/`, update `src/http_wire.blood` if asset filenames changed, and regenerate `c/assets_data.c`:
+Whenever `web/` is rebuilt (updating `web/dist/*`) or `schema/{minicrond.schema.json,openapi.json}` changes, check the exact hashed `.js`/`.css` filenames in `web/dist/`, update `src/http_wire.blood` if asset filenames changed, and regenerate `c/assets_data.c`:
 
 ```sh
 python3 - <<'EOF'
 import pathlib
 
 root = pathlib.Path("/home/kit/Code/minicrond")
-out = root / "blood/c/assets_data.c"
-assets_dir = root / "internal/api/assets"
+out = root / "ports/blood/c/assets_data.c"
+assets_dir = root / "web/dist"
 app_js = next(assets_dir.glob("app-*.js"))
 style_css = next(assets_dir.glob("style-*.css"))
 
 files = [
-    ("schema_json", root / "cmd/minicrond/minicrond.schema.json"),
-    ("openapi_json", root / "cmd/minicrond/openapi.json"),
+    ("schema_json", root / "schema/minicrond.schema.json"),
+    ("openapi_json", root / "schema/openapi.json"),
     ("index_html", assets_dir / "index.html"),
     ("app_js", app_js),
     ("style_css", style_css),
@@ -220,24 +220,24 @@ Save yourself hours by remembering these hard-won lessons:
 
 ```sh
 # 1. Build & test Blood
-cd blood
+cd ports/blood
 blood check
 blood test
 blood build -o bin/minicrond
 taskset -c 0 blood test src/daemon_tests.blood
 
-# 2. Rebuild Go from HEAD
-cd ..
+# 2. Rebuild main Rust binary from HEAD
+cd ../..
 make build
 
 # 3. Quick real-disk 5A comparison (short path on real disk, NOT /tmp)
 SCENARIOS="idle-empty idle-sleepers active tier-large" REPS=2 DURATION=30 WARMUP=10 \
   STRACE=0 DAEMON_CPU=0 TIER_DAEMON_CPU=0-1 CHILD_CPUS=2-6 SAMPLER_CPU=7 \
-  scripts/bench-5a/run-profile.sh ./bin/minicrond ~/.cache/mcb-go
+  scripts/bench-5a/run-profile.sh ./bin/minicrond ~/.cache/mcb-rust
 SCENARIOS="idle-empty idle-sleepers active tier-large" REPS=2 DURATION=30 WARMUP=10 \
   STRACE=0 DAEMON_CPU=0 TIER_DAEMON_CPU=0-1 CHILD_CPUS=2-6 SAMPLER_CPU=7 \
-  scripts/bench-5a/run-profile.sh ./blood/bin/minicrond ~/.cache/mcb-blood
-python3 scripts/bench-5a/summarize.py ~/.cache/mcb-go ~/.cache/mcb-blood
+  scripts/bench-5a/run-profile.sh ./ports/blood/bin/minicrond ~/.cache/mcb-blood
+python3 scripts/bench-5a/summarize.py ~/.cache/mcb-rust ~/.cache/mcb-blood
 ```
 
 After verifying parity and benchmarks, update the **Go baseline commit** and **Benchmark Results** sections at the top of this file and commit.

@@ -1,4 +1,6 @@
 .git
 bin
+target
+ports
 web/node_modules
 **/*.test

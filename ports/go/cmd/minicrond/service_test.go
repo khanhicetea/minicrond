@@ -99,7 +99,7 @@ func TestUnitContent(t *testing.T) {
 }
 
 func TestExampleSystemdUnitDirectives(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "examples", "systemd", "minicrond.service"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "examples", "systemd", "minicrond.service"))
 	if err != nil {
 		t.Fatal(err)
 	}

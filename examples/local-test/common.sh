@@ -46,13 +46,14 @@ resolve_bin() {
 		BIN=$MINICROND_BIN
 		return
 	fi
-	if command -v go >/dev/null 2>&1; then
+	if command -v cargo >/dev/null 2>&1; then
 		mkdir -p "$EXAMPLE_DIR/.bin"
 		if [ ! -x "$EXAMPLE_DIR/.bin/minicrond" ]; then
 			notice "building minicrond from source (override with MINICROND_BIN in .env)"
 		fi
-		(cd "$REPO_ROOT" && CGO_ENABLED=0 go build -trimpath -o "$EXAMPLE_DIR/.bin/minicrond" ./cmd/minicrond) \
-			|| die "go build failed"
+		(cd "$REPO_ROOT" && cargo build --locked --release) \
+			|| die "cargo build failed"
+		cp --remove-destination "$REPO_ROOT/target/release/minicrond" "$EXAMPLE_DIR/.bin/minicrond"
 		BIN=$EXAMPLE_DIR/.bin/minicrond
 		return
 	fi
@@ -60,7 +61,7 @@ resolve_bin() {
 		BIN=$REPO_ROOT/bin/minicrond
 		return
 	fi
-	die "no usable binary: install go, or set MINICROND_BIN in .env, or run 'make build' first"
+	die "no usable binary: install cargo, or set MINICROND_BIN in .env, or run 'make build' first"
 }
 
 # Echo the running daemon's pid, or fail if it is not running.
