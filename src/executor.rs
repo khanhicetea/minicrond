@@ -652,6 +652,11 @@ pub struct Service {
     default_start_msg: String,
     default_path: String,
     dev_null: Option<OwnedFd>,
+    /// Optional snapshot of the filtered inherited process environment
+    /// `(key, value, is_home_user_logname)` populated once under
+    /// `Profile::Minimal` so `env_base = "inherit"` spawns borrow keys/values
+    /// without re-scanning `std::env::vars_os()`.
+    inherited_env: Option<Vec<(OsString, OsString, bool)>>,
     /// Shutdown grace cap in nanoseconds (`0` = no cap).
     shutdown_grace_ns: AtomicI64,
     /// Serializes overlap/capacity decisions between triggers and queue drains.
@@ -814,7 +819,7 @@ impl<F: Future> Future for CatchUnwindFuture<F> {
 }
 
 impl Service {
-    /// Creates a new execution service.
+    /// Creates a new execution service using [`crate::profile::Profile::Default`].
     pub fn new(
         store: Arc<Store>,
         logs: Arc<LogStore>,
@@ -823,8 +828,29 @@ impl Service {
         trusted_path: Option<Vec<String>>,
         queue_opt: QueueOptions,
     ) -> Arc<Self> {
+        Self::new_with_profile(
+            store,
+            logs,
+            max_concurrent,
+            max_line,
+            trusted_path,
+            queue_opt,
+            crate::profile::Profile::Default,
+        )
+    }
+
+    /// Creates a new execution service configured for `profile`.
+    pub fn new_with_profile(
+        store: Arc<Store>,
+        logs: Arc<LogStore>,
+        max_concurrent: usize,
+        max_line: usize,
+        trusted_path: Option<Vec<String>>,
+        queue_opt: QueueOptions,
+        profile: crate::profile::Profile,
+    ) -> Arc<Self> {
         let max_concurrent = if max_concurrent == 0 {
-            32
+            profile.default_max_concurrent_runs().max(1) as usize
         } else {
             max_concurrent
         };
@@ -848,6 +874,9 @@ impl Service {
             .map(|tp| tp.join(":"))
             .unwrap_or_else(|| "/usr/bin:/bin".to_string());
         let dev_null = open_dev_null();
+        let inherited_env = profile
+            .cache_inherited_env()
+            .then(snapshot_inherited_env);
         let (bg_done_tx, _) = watch::channel(false);
         Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
@@ -862,6 +891,7 @@ impl Service {
             default_start_msg,
             default_path,
             dev_null,
+            inherited_env,
             shutdown_grace_ns: AtomicI64::new(0),
             admission: Semaphore::new(1),
             stopping: CancellationToken::new(),
@@ -4186,6 +4216,7 @@ impl Service {
             cred,
             &mut home,
             start_msg,
+            self.inherited_env.as_deref(),
         )
     }
 }
@@ -4379,7 +4410,16 @@ fn build_command_spec_inner<'a>(
         Some(tp) => Cow::Owned(tp.join(":")),
         None => Cow::Borrowed("/usr/bin:/bin"),
     };
-    build_command_spec_with_identity(d, r, paths, default_path, cred, &mut home, start_msg)
+    build_command_spec_with_identity(
+        d,
+        r,
+        paths,
+        default_path,
+        cred,
+        &mut home,
+        start_msg,
+        None,
+    )
 }
 
 fn build_command_spec_with_identity<'a>(
@@ -4390,9 +4430,10 @@ fn build_command_spec_with_identity<'a>(
     cred: Option<Credential>,
     home: &mut Cow<'a, str>,
     start_msg: Cow<'a, str>,
+    cached_inherited: Option<&'a [(OsString, OsString, bool)]>,
 ) -> Result<CommandSpec<'a>, String> {
     trustedpath::validate(paths).map_err(|e| format!("trusted PATH: {e}"))?;
-    let env = build_environment(d, home.clone(), r, default_path)?;
+    let env = build_environment(d, home.clone(), r, default_path, cached_inherited)?;
 
     let (raw_program, args) = match d.argv.as_deref() {
         Some(argv) if !argv.is_empty() => (argv[0].as_str(), CommandArgs::Argv(&argv[1..])),
@@ -4820,33 +4861,63 @@ fn lookup_group_gid(name_or_id: &str) -> Result<u32, String> {
     Err(format!("group {name_or_id:?} not found"))
 }
 
+fn snapshot_inherited_env() -> Vec<(OsString, OsString, bool)> {
+    let mut out = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        let ks = k.to_string_lossy();
+        if ks.starts_with("MINICROND_") {
+            continue;
+        }
+        let is_identity = matches!(ks.as_ref(), "HOME" | "USER" | "LOGNAME");
+        out.push((k, v, is_identity));
+    }
+    out
+}
+
 fn build_environment<'a>(
     d: &'a Definition,
     home: Cow<'a, str>,
     r: &'a Run,
     default_path: Cow<'a, str>,
+    cached_inherited: Option<&'a [(OsString, OsString, bool)]>,
 ) -> Result<EnvPairs<'a>, String> {
     let extra_cap = d.env.as_ref().map_or(0, BTreeMap::len)
         + d.secret_env.as_ref().map_or(0, BTreeMap::len)
         + 8;
 
     let mut env: Vec<(Cow<'a, OsStr>, Cow<'a, OsStr>)> = if d.env_base == "inherit" {
-        let mut inherited = Vec::with_capacity(extra_cap + 16);
-        for (k, v) in std::env::vars_os() {
-            let ks = k.to_string_lossy();
-            if ks.starts_with("MINICROND_") {
-                continue;
+        if let Some(cached) = cached_inherited {
+            let mut inherited = Vec::with_capacity(cached.len() + extra_cap);
+            let skip_identity = home.is_empty();
+            for (k, v, is_identity) in cached {
+                if skip_identity && *is_identity {
+                    continue;
+                }
+                inherited.push((Cow::Borrowed(k.as_os_str()), Cow::Borrowed(v.as_os_str())));
             }
-            if home.is_empty() && matches!(ks.as_ref(), "HOME" | "USER" | "LOGNAME") {
-                continue;
+            inherited.push((
+                Cow::Borrowed(OsStr::new("TZ")),
+                Cow::Borrowed(OsStr::new(d.timezone.as_str())),
+            ));
+            inherited
+        } else {
+            let mut inherited = Vec::with_capacity(extra_cap + 16);
+            for (k, v) in std::env::vars_os() {
+                let ks = k.to_string_lossy();
+                if ks.starts_with("MINICROND_") {
+                    continue;
+                }
+                if home.is_empty() && matches!(ks.as_ref(), "HOME" | "USER" | "LOGNAME") {
+                    continue;
+                }
+                inherited.push((Cow::Owned(k), Cow::Owned(v)));
             }
-            inherited.push((Cow::Owned(k), Cow::Owned(v)));
+            inherited.push((
+                Cow::Borrowed(OsStr::new("TZ")),
+                Cow::Borrowed(OsStr::new(d.timezone.as_str())),
+            ));
+            inherited
         }
-        inherited.push((
-            Cow::Borrowed(OsStr::new("TZ")),
-            Cow::Borrowed(OsStr::new(d.timezone.as_str())),
-        ));
-        inherited
     } else {
         let mut clean = Vec::with_capacity(extra_cap);
         let path_os = match default_path {
@@ -7983,5 +8054,70 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_ne!(lines[0], "0", "{out}");
         assert_eq!(lines[2], d.working_dir, "{out}");
+    }
+
+    #[test]
+    fn cached_inherited_env_matches_default_filtering_and_overlays() {
+        let cached = vec![
+            (OsString::from("APP_ENV"), OsString::from("production"), false),
+            (OsString::from("HOME"), OsString::from("/var/www"), true),
+            (OsString::from("USER"), OsString::from("www-data"), true),
+            (OsString::from("LOGNAME"), OsString::from("www-data"), true),
+        ];
+        let mut d = Definition {
+            name: "artisan".into(),
+            kind: crate::model::KIND_JOB.into(),
+            command: "true".into(),
+            timezone: "UTC".into(),
+            env_base: "inherit".into(),
+            ..Default::default()
+        };
+        let mut extra = BTreeMap::new();
+        extra.insert("CUSTOM".into(), "42".into());
+        d.env = Some(extra);
+
+        let r = Run {
+            id: "r-env-1".into(),
+            trigger: "manual".into(),
+            attempt: 1,
+            ..Default::default()
+        };
+
+        // With non-empty home: HOME/USER/LOGNAME and APP_ENV are preserved.
+        let with_home = build_environment(
+            &d,
+            Cow::Borrowed("/var/www"),
+            &r,
+            Cow::Borrowed("/usr/bin:/bin"),
+            Some(&cached),
+        )
+        .unwrap();
+        let keys_with_home: Vec<String> = with_home
+            .iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(keys_with_home.contains(&"APP_ENV".to_string()));
+        assert!(keys_with_home.contains(&"HOME".to_string()));
+        assert!(keys_with_home.contains(&"USER".to_string()));
+        assert!(keys_with_home.contains(&"CUSTOM".to_string()));
+        assert!(keys_with_home.contains(&"MINICROND_JOB".to_string()));
+
+        // With empty home: HOME/USER/LOGNAME are stripped, APP_ENV stays.
+        let without_home = build_environment(
+            &d,
+            Cow::Borrowed(""),
+            &r,
+            Cow::Borrowed("/usr/bin:/bin"),
+            Some(&cached),
+        )
+        .unwrap();
+        let keys_no_home: Vec<String> = without_home
+            .iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(keys_no_home.contains(&"APP_ENV".to_string()));
+        assert!(!keys_no_home.contains(&"HOME".to_string()));
+        assert!(!keys_no_home.contains(&"USER".to_string()));
+        assert!(!keys_no_home.contains(&"LOGNAME".to_string()));
     }
 }

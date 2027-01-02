@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 use crate::cron::CompiledSchedule;
 use crate::executor;
 use crate::model::{self, Definition};
+use crate::profile::Profile;
 use crate::store::{Store, StoreError};
 use crate::{log_error, log_info, log_warn};
 
@@ -68,6 +69,7 @@ pub enum SchedulerError {
 pub struct Scheduler {
     store: Arc<Store>,
     exec: Arc<executor::Service>,
+    profile: Profile,
     state: Mutex<SchedulerState>,
     #[cfg(test)]
     loop_hook: parking_lot::Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
@@ -89,11 +91,21 @@ struct ScheduledLoop {
 }
 
 impl Scheduler {
-    /// Creates a new scheduler backed by `store` and `exec`.
+    /// Creates a new scheduler backed by `store` and `exec` using [`Profile::Default`].
     pub fn new(store: Arc<Store>, exec: Arc<executor::Service>) -> Arc<Self> {
+        Self::new_with_profile(store, exec, Profile::Default)
+    }
+
+    /// Creates a new scheduler configured for `profile`.
+    pub fn new_with_profile(
+        store: Arc<Store>,
+        exec: Arc<executor::Service>,
+        profile: Profile,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
             exec,
+            profile,
             state: Mutex::new(SchedulerState {
                 running: HashMap::new(),
                 stopped: false,
@@ -157,6 +169,7 @@ impl Scheduler {
             let store = Arc::clone(&self.store);
             let exec = Arc::clone(&self.exec);
             let loop_def = Arc::clone(&d);
+            let use_timerfd = self.profile.use_realtime_timerfd();
             #[cfg(test)]
             let hook = self.loop_hook.lock().clone();
 
@@ -168,6 +181,7 @@ impl Scheduler {
                     exec,
                     inner_cancel,
                     loop_def,
+                    use_timerfd,
                     #[cfg(test)]
                     hook,
                 )))
@@ -420,6 +434,134 @@ impl ScheduleMemory {
     }
 }
 
+/// Sleeps until wall-clock `target` or cancellation.
+///
+/// Returns `false` if `cancel` fired before reaching `target`, and `true` if
+/// `target` elapsed or the system realtime clock stepped (the caller should
+/// re-check `Utc::now()`).
+///
+/// On Linux when `use_timerfd` is `true`, arms a `CLOCK_REALTIME` `timerfd`
+/// with `TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET` via Tokio's `AsyncFd`
+/// so long sleeps incur zero periodic wakeups while still waking immediately
+/// on NTP/VM-resume clock jumps (`ECANCELED`).
+pub(crate) async fn sleep_until_wall_time(
+    target: DateTime<Utc>,
+    cancel: &CancellationToken,
+    use_timerfd: bool,
+) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    let now = Utc::now();
+    if now >= target {
+        return true;
+    }
+
+    #[cfg(target_os = "linux")]
+    if use_timerfd {
+        if let Ok(completed) = sleep_until_wall_time_timerfd(target, cancel).await {
+            return completed;
+        }
+    }
+
+    let wait = (target - now)
+        .to_std()
+        .unwrap_or(Duration::ZERO)
+        .min(MAX_WALL_WAIT);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        _ = tokio::time::sleep(wait) => true,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn sleep_until_wall_time_timerfd(
+    target: DateTime<Utc>,
+    cancel: &CancellationToken,
+) -> std::io::Result<bool> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use tokio::io::unix::AsyncFd;
+    use tokio::io::Interest;
+
+    let secs = target.timestamp();
+    if secs <= 0 {
+        return Ok(true);
+    }
+    let nsecs = target.timestamp_subsec_nanos().min(999_999_999) as libc::c_long;
+
+    // SAFETY: `timerfd_create` with valid clock & flags; returned fd is owned immediately.
+    let raw_fd = unsafe {
+        libc::timerfd_create(
+            libc::CLOCK_REALTIME,
+            libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd >= 0` is a freshly created file descriptor exclusively owned here.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let spec = libc::itimerspec {
+        it_interval: libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_value: libc::timespec {
+            tv_sec: secs as _,
+            tv_nsec: nsecs,
+        },
+    };
+    // SAFETY: valid owned timerfd and properly initialized `itimerspec`.
+    let rc = unsafe {
+        libc::timerfd_settime(
+            owned.as_raw_fd(),
+            libc::TFD_TIMER_ABSTIME | libc::TFD_TIMER_CANCEL_ON_SET,
+            &spec,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // SAFETY: `owned` is an exclusively owned `OwnedFd` that remains valid and
+    // open for the full lifetime of the returned `AsyncFd`.
+    let async_fd = unsafe { AsyncFd::register_with_interest(owned, Interest::READABLE) }?;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(false),
+            ready = async_fd.readable() => {
+                let mut guard = ready?;
+                let mut buf = [0u8; 8];
+                // SAFETY: reading 8 bytes into stack buffer from valid non-blocking timerfd.
+                let n = unsafe {
+                    libc::read(
+                        guard.get_inner().as_raw_fd(),
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                    )
+                };
+                if n == 8 {
+                    return Ok(true);
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ECANCELED) {
+                    // System realtime clock jumped; wake caller immediately.
+                    return Ok(true);
+                }
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    guard.clear_ready();
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
 /// Outer scheduling loop: restarts a failed scheduling pass with capped
 /// exponential backoff (`1s` .. `60s`), resetting to `1s` after a pass that
 /// ran longer than `60s`.
@@ -428,6 +570,7 @@ async fn run_loop(
     exec: Arc<executor::Service>,
     cancel: CancellationToken,
     d: Arc<Definition>,
+    use_timerfd: bool,
     #[cfg(test)] hook: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 ) {
     #[cfg(test)]
@@ -439,7 +582,7 @@ async fn run_loop(
     let mut state = ScheduleMemory::default();
     loop {
         let started = Instant::now();
-        let res = run_pass(&store, &exec, &cancel, &d, &mut state).await;
+        let res = run_pass(&store, &exec, &cancel, &d, use_timerfd, &mut state).await;
         if res.is_ok() || cancel.is_cancelled() {
             return;
         }
@@ -544,6 +687,7 @@ async fn run_pass(
     exec: &Arc<executor::Service>,
     cancel: &CancellationToken,
     d: &Arc<Definition>,
+    use_timerfd: bool,
     mem: &mut ScheduleMemory,
 ) -> Result<(), String> {
     if cancel.is_cancelled() {
@@ -844,15 +988,42 @@ async fn run_pass(
             if now >= next {
                 break;
             }
-            let wait = (next - now)
-                .to_std()
-                .unwrap_or(Duration::ZERO)
-                .min(MAX_WALL_WAIT);
-            sleep.as_mut().reset(tokio::time::Instant::now() + wait);
-            tokio::select! {
-                biased;
-                _ = &mut cancelled => return Ok(()),
-                _ = &mut sleep => {}
+            let raw_wait = (next - now).to_std().unwrap_or(Duration::ZERO);
+            #[cfg(target_os = "linux")]
+            if use_timerfd && raw_wait > MAX_WALL_WAIT {
+                match sleep_until_wall_time_timerfd(next, cancel).await {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(()),
+                    Err(_) => {
+                        sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + MAX_WALL_WAIT);
+                        tokio::select! {
+                            biased;
+                            _ = &mut cancelled => return Ok(()),
+                            _ = &mut sleep => {}
+                        }
+                    }
+                }
+            } else {
+                let wait = raw_wait.min(MAX_WALL_WAIT);
+                sleep.as_mut().reset(tokio::time::Instant::now() + wait);
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return Ok(()),
+                    _ = &mut sleep => {}
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = use_timerfd;
+                let wait = raw_wait.min(MAX_WALL_WAIT);
+                sleep.as_mut().reset(tokio::time::Instant::now() + wait);
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return Ok(()),
+                    _ = &mut sleep => {}
+                }
             }
             // Recompute from wall time after each bounded monotonic wait only
             // while the pending slot is still ahead; next_fire is strictly
@@ -2127,5 +2298,40 @@ mod tests {
 
         env.sched.stop().await;
         let _ = env.exec.shutdown(Duration::from_secs(5)).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn realtime_timerfd_fires_and_respects_cancellation() {
+        let cancel = CancellationToken::new();
+        let target = Utc::now() + chrono::Duration::milliseconds(80);
+        let started = Instant::now();
+        let woke = sleep_until_wall_time_timerfd(target, &cancel)
+            .await
+            .expect("timerfd sleep");
+        assert!(woke);
+        assert!(
+            started.elapsed() >= Duration::from_millis(50),
+            "timerfd returned too early: {:?}",
+            started.elapsed()
+        );
+
+        let far = Utc::now() + chrono::Duration::hours(24);
+        let cancel2 = CancellationToken::new();
+        let cancel_bg = cancel2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_bg.cancel();
+        });
+        let cancel_start = Instant::now();
+        let woke2 = sleep_until_wall_time_timerfd(far, &cancel2)
+            .await
+            .expect("timerfd cancel");
+        assert!(!woke2, "cancelled timerfd must return false");
+        assert!(
+            cancel_start.elapsed() < Duration::from_secs(2),
+            "timerfd cancellation took too long: {:?}",
+            cancel_start.elapsed()
+        );
     }
 }

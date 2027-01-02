@@ -24,6 +24,7 @@ use crate::api::assets;
 use crate::config::Config;
 use crate::logstore;
 use crate::model;
+use crate::profile::Profile;
 
 /// Default CLI HTTP timeout (matches Go's `5 * time.Minute`).
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -1301,12 +1302,13 @@ fn init_config<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
 }
 
 fn validate<W: Write>(args: &[String], out: &mut W) -> Result<(), String> {
+    let profile = Profile::from_env()?;
     let path = if !args.is_empty() {
         args[0].clone()
     } else {
         env_or("MINICROND_CONFIG", "minicrond.toml")
     };
-    Config::load(Path::new(&path))?;
+    Config::load_with_profile(Path::new(&path), profile)?;
     write_out(out, b"valid configuration\n")
 }
 

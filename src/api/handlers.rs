@@ -603,6 +603,17 @@ pub(crate) async fn reload_handler(State(s): State<Arc<Server>>) -> Response<Bod
 // Jobs & Definitions CRUD
 // ============================================================================
 
+#[derive(Serialize)]
+struct ItemsEnvelope<'a, T: Serialize> {
+    items: &'a [T],
+}
+
+#[derive(Serialize)]
+struct RunsEnvelope<'a> {
+    items: &'a [Run],
+    next_before: &'a str,
+}
+
 pub(crate) async fn list_jobs(State(s): State<Arc<Server>>) -> Response<Body> {
     let st = Arc::clone(&s.store);
     let loaded = tokio::task::spawn_blocking(move || {
@@ -643,7 +654,7 @@ pub(crate) async fn list_jobs(State(s): State<Arc<Server>>) -> Response<Body> {
         });
     }
 
-    json_response(StatusCode::OK, &serde_json::json!({ "items": items }))
+    json_response(StatusCode::OK, &ItemsEnvelope { items: &items })
 }
 
 pub(crate) async fn get_job(
@@ -1556,7 +1567,7 @@ pub(crate) async fn list_alert_channels(State(s): State<Arc<Server>>) -> Respons
         .as_ref()
         .map(|f| (f)().into_iter().map(|ch| ch.redacted()).collect())
         .unwrap_or_default();
-    json_response(StatusCode::OK, &serde_json::json!({ "items": items }))
+    json_response(StatusCode::OK, &ItemsEnvelope { items: &items })
 }
 
 pub(crate) async fn put_alert_channel(
@@ -1787,7 +1798,10 @@ pub(crate) async fn list_runs(State(s): State<Arc<Server>>, uri: Uri) -> Respons
 
     json_response(
         StatusCode::OK,
-        &serde_json::json!({ "items": runs, "next_before": next_before }),
+        &RunsEnvelope {
+            items: &runs,
+            next_before: &next_before,
+        },
     )
 }
 
@@ -1822,7 +1836,7 @@ pub(crate) async fn run_alerts(
     .await;
 
     match res {
-        Ok(Ok(items)) => json_response(StatusCode::OK, &serde_json::json!({ "items": items })),
+        Ok(Ok(items)) => json_response(StatusCode::OK, &ItemsEnvelope { items: &items }),
         Ok(Err(StoreError::NotFound)) => {
             error_response(StatusCode::NOT_FOUND, "not_found", "run not found")
         }

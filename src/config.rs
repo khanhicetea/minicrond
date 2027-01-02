@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::cron;
 use crate::model::{self, Definition, KIND_JOB, KIND_WORKER, SOURCE_CONFIG};
+use crate::profile::Profile;
 use crate::trustedpath;
 
 /// Default filesystem free-space headroom (in MiB) kept when `logs.disk_min_free`
@@ -788,11 +789,24 @@ impl RawTomlDefinition {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawSchedulerConfig {
+    #[serde(default)]
+    trusted_path: Option<Vec<String>>,
+    #[serde(default)]
+    timezone: String,
+    #[serde(default)]
+    max_concurrent_runs: i64,
+    #[serde(default)]
+    shutdown_grace: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawConfig {
     #[serde(default)]
     server: ServerConfig,
     #[serde(default)]
-    scheduler: SchedulerConfig,
+    scheduler: RawSchedulerConfig,
     #[serde(default)]
     queue: QueueConfig,
     #[serde(default)]
@@ -968,29 +982,58 @@ struct ExportTomlBundle {
 impl Config {
     /// Returns a `Config` with all built-in defaults applied.
     pub fn with_defaults() -> Self {
+        Self::with_defaults_for_profile(Profile::Default)
+    }
+
+    /// Returns a `Config` with built-in defaults for `profile` applied.
+    pub fn with_defaults_for_profile(profile: Profile) -> Self {
         let mut cfg = Self::default();
-        apply_config_defaults(&mut cfg);
+        apply_config_defaults(&mut cfg, profile, false);
         cfg
     }
 
     /// Reads, strictly decodes, applies defaults to, and validates a TOML
     /// configuration file at `path`.
     pub fn load(path: &Path) -> Result<Config, String> {
+        Self::load_with_profile(path, Profile::Default)
+    }
+
+    /// Reads, strictly decodes, applies `profile` defaults (where omitted) to,
+    /// and validates a TOML configuration file at `path`.
+    pub fn load_with_profile(path: &Path, profile: Profile) -> Result<Config, String> {
         let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::parse_toml_inner(&raw, Some(&path.display().to_string()))
+        Self::parse_toml_inner(&raw, Some(&path.display().to_string()), profile)
     }
 
     /// Strictly decodes, applies defaults to, and validates a TOML configuration
     /// document.
     pub fn parse_toml(text: &str) -> Result<Config, String> {
-        Self::parse_toml_inner(text, None)
+        Self::parse_toml_inner(text, None, Profile::Default)
     }
 
-    fn parse_toml_inner(text: &str, source_path: Option<&str>) -> Result<Config, String> {
+    /// Strictly decodes, applies `profile` defaults (where omitted) to, and
+    /// validates a TOML configuration document.
+    pub fn parse_toml_with_profile(text: &str, profile: Profile) -> Result<Config, String> {
+        Self::parse_toml_inner(text, None, profile)
+    }
+
+    fn parse_toml_inner(
+        text: &str,
+        source_path: Option<&str>,
+        profile: Profile,
+    ) -> Result<Config, String> {
         let raw: RawConfig = toml::from_str(text).map_err(|e| match source_path {
             Some(path) => format!("{path}: {e}"),
             None => e.to_string(),
         })?;
+
+        let explicit_shutdown_grace = raw.scheduler.shutdown_grace.is_some();
+        let scheduler = SchedulerConfig {
+            trusted_path: raw.scheduler.trusted_path,
+            timezone: raw.scheduler.timezone,
+            max_concurrent_runs: raw.scheduler.max_concurrent_runs,
+            shutdown_grace: raw.scheduler.shutdown_grace.unwrap_or(0),
+        };
 
         let (defaults, _) = raw.defaults.into_definition_and_explicit();
         let mut init_pairs = Vec::with_capacity(raw.init.len());
@@ -1008,7 +1051,7 @@ impl Config {
 
         let mut cfg = Config {
             server: raw.server,
-            scheduler: raw.scheduler,
+            scheduler,
             queue: raw.queue,
             storage: raw.storage,
             logs: raw.logs,
@@ -1019,7 +1062,7 @@ impl Config {
             workers: Vec::with_capacity(worker_pairs.len()),
         };
 
-        apply_config_defaults(&mut cfg);
+        apply_config_defaults(&mut cfg, profile, explicit_shutdown_grace);
         validate_config(&cfg)?;
 
         for (mut d, ex) in init_pairs {
@@ -1271,7 +1314,7 @@ pub fn canonical(d: &Definition) -> Result<(Vec<u8>, String), serde_json::Error>
     model::canonical_definition(d)
 }
 
-fn apply_config_defaults(c: &mut Config) {
+fn apply_config_defaults(c: &mut Config, profile: Profile, explicit_shutdown_grace: bool) {
     if c.server.bind.is_empty() {
         c.server.bind = "127.0.0.1:7423".to_string();
     }
@@ -1279,13 +1322,18 @@ fn apply_config_defaults(c: &mut Config) {
         c.scheduler.timezone = "UTC".to_string();
     }
     if c.scheduler.max_concurrent_runs == 0 {
-        c.scheduler.max_concurrent_runs = 32;
+        c.scheduler.max_concurrent_runs = profile.default_max_concurrent_runs();
+    }
+    if !explicit_shutdown_grace && c.scheduler.shutdown_grace == 0 {
+        c.scheduler.shutdown_grace = profile.default_shutdown_grace();
     }
     if c.queue.max_items == 0 {
-        c.queue.max_items = 100;
+        c.queue.max_items = profile.default_queue_max_items();
     }
     if c.queue.max_per_job == 0 {
-        c.queue.max_per_job = 25.min(c.queue.max_items);
+        c.queue.max_per_job = profile
+            .default_queue_max_per_job()
+            .min(c.queue.max_items);
     }
     if c.queue.max_bytes == 0 {
         c.queue.max_bytes = 256;
@@ -1297,7 +1345,7 @@ fn apply_config_defaults(c: &mut Config) {
         c.queue.drain_rate = 5;
     }
     if c.queue.max_pending_retries == 0 {
-        c.queue.max_pending_retries = 500;
+        c.queue.max_pending_retries = profile.default_queue_max_pending_retries();
     }
     if c.storage.keep_runs_default == 0 {
         c.storage.keep_runs_default = 10000;
@@ -1336,10 +1384,10 @@ fn apply_config_defaults(c: &mut Config) {
         c.logs.disk_min_free = Some(DEFAULT_DISK_MIN_FREE_MIB);
     }
     if c.reads.slots == 0 {
-        c.reads.slots = 4;
+        c.reads.slots = profile.default_reads_slots();
     }
     if c.reads.budget == 0 {
-        c.reads.budget = 32;
+        c.reads.budget = profile.default_reads_budget();
     }
     if c.reads.work_timeout == 0 {
         c.reads.work_timeout = 20;
@@ -3168,5 +3216,47 @@ disk_min_free = 0
                 assert!(err.contains(".kind"), "err={err}");
             }
         }
+    }
+
+    #[test]
+    fn minimal_profile_defaults_and_explicit_toml_overrides() {
+        // Omitted fields adopt Profile::Minimal container-sized defaults while
+        // keeping disk_budget=0, db_max_size=0, and disk_min_free=512 unchanged.
+        let cfg = Config::parse_toml_with_profile("", crate::profile::Profile::Minimal).unwrap();
+        assert_eq!(cfg.scheduler.shutdown_grace, 5);
+        assert_eq!(cfg.scheduler.max_concurrent_runs, 8);
+        assert_eq!(cfg.reads.slots, 2);
+        assert_eq!(cfg.reads.budget, 8);
+        assert_eq!(cfg.queue.max_items, 32);
+        assert_eq!(cfg.queue.max_per_job, 8);
+        assert_eq!(cfg.queue.max_pending_retries, 64);
+        assert_eq!(cfg.logs.disk_budget, 0);
+        assert_eq!(cfg.logs.db_max_size, 0);
+        assert_eq!(cfg.logs.disk_min_free, Some(512));
+
+        // Explicit shutdown_grace = 0 and explicit overrides in TOML always win.
+        let toml = r#"
+[scheduler]
+shutdown_grace = 0
+max_concurrent_runs = 16
+
+[reads]
+slots = 4
+budget = 16
+
+[queue]
+max_items = 64
+max_per_job = 12
+max_pending_retries = 128
+"#;
+        let overridden =
+            Config::parse_toml_with_profile(toml, crate::profile::Profile::Minimal).unwrap();
+        assert_eq!(overridden.scheduler.shutdown_grace, 0);
+        assert_eq!(overridden.scheduler.max_concurrent_runs, 16);
+        assert_eq!(overridden.reads.slots, 4);
+        assert_eq!(overridden.reads.budget, 16);
+        assert_eq!(overridden.queue.max_items, 64);
+        assert_eq!(overridden.queue.max_per_job, 12);
+        assert_eq!(overridden.queue.max_pending_retries, 128);
     }
 }

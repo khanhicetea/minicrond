@@ -116,6 +116,21 @@ and `max_concurrent_runs` are unitless.
   whitespace ignored). Any other value enables embedding by omitting
   `X-Frame-Options` and CSP's `frame-ancestors` directive. Restart the daemon
   after changing it.
+- `MINICROND_PROFILE` — optional environment variable selecting the runtime
+  profile (`default` when unset/empty, or `minimal`, case-insensitive; unknown
+  values fail fast on `daemon` and `validate`). `MINICROND_PROFILE=minimal`
+  tunes `minicrond` for high-density per-container sidecars ([ADR-28](adr/0028-minimal-profile.md)):
+  single-thread Tokio runtime, lazy `minicrond-logs.db` and ADR-27 log threads,
+  idle-exiting archiver/sync threads, bounded SQLite caches with 30 s idle
+  reader reaping, Linux `timerfd` clock-jump sleeps, deferred startup sweeps,
+  and a 7 s staged shutdown budget. When omitted in `minicrond.toml`, it also
+  lowers container-sized defaults to `scheduler.shutdown_grace = 5`,
+  `scheduler.max_concurrent_runs = 8`, `reads.slots = 2`, `reads.budget = 8`,
+  `queue.max_items = 32`, `queue.max_per_job = 8`, and
+  `queue.max_pending_retries = 64` (explicit values in `minicrond.toml`,
+  including `scheduler.shutdown_grace = 0`, always win; `logs.disk_budget`,
+  `logs.db_max_size`, and `logs.disk_min_free` are unchanged). Restart the
+  daemon after changing it.
 - `scheduler.shutdown_grace` — seconds (0..3600, default 0). When positive,
   a run stopped because the daemon is shutting down gets at most this long
   after its `stop_signal` before SIGKILL, instead of its own `grace` (a shorter

@@ -9,13 +9,15 @@
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::Once;
-use std::time::Instant;
+use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use percent_encoding::{percent_encode, AsciiSet, CONTROLS};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 use serde::Serialize;
+
+use crate::profile::Profile;
 
 /// Maximum number of connections in a read-only pool.
 /// Readers never block the writer in WAL mode, so API reads cannot delay run transitions.
@@ -34,8 +36,15 @@ pub const LOG_APP_ID: u32 = 0x4d43524c;
 /// Current schema version for both metadata and log databases.
 pub const SCHEMA_VERSION: i32 = 1;
 
-/// Prepared statement cache capacity per SQLite connection.
+/// Prepared statement cache capacity per SQLite connection under `Profile::Default`.
+#[allow(dead_code)]
 const STMT_CACHE_CAPACITY: usize = 64;
+
+/// Releases unused SQLite page-cache memory held by `conn` back to the
+/// allocator (`PRAGMA shrink_memory`, invoking `sqlite3_db_release_memory`).
+pub fn shrink_connection_memory(conn: &Connection) {
+    let _ = conn.execute_batch("PRAGMA shrink_memory;");
+}
 
 /// Ensures `SQLITE_CONFIG_MEMSTATUS` is disabled at most once before the first
 /// SQLite connection is opened in this process.
@@ -90,9 +99,19 @@ const SQLITE_URI_PATH_ENCODE: &AsciiSet = &CONTROLS
 pub struct Options {
     /// SQLite synchronous mode: `"full"` (the default) or `"normal"`.
     pub synchronous: String,
+    /// Runtime profile controlling cache bounds, WAL checkpoints, and reader pools.
+    pub profile: Profile,
 }
 
 impl Options {
+    /// Constructs options with an explicit synchronous mode and runtime profile.
+    pub fn with_profile(synchronous: impl Into<String>, profile: Profile) -> Self {
+        Self {
+            synchronous: synchronous.into(),
+            profile,
+        }
+    }
+
     /// Normalized SQLite `PRAGMA synchronous` value (`"NORMAL"` or `"FULL"`).
     pub fn sync_mode(&self) -> &'static str {
         if self.synchronous.eq_ignore_ascii_case("normal") {
@@ -183,42 +202,56 @@ fn open_writer_conn(uri: &str, opt: &Options) -> Result<Connection, SqliteError>
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(uri, flags)?;
-    conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
+    conn.set_prepared_statement_cache_capacity(opt.profile.sqlite_stmt_cache_capacity());
     // `PRAGMA temp_store = MEMORY` keeps ephemeral/temp B-trees in RAM (faster
     // sorts/CTEs and avoids disk writes on full volumes under ADR-16).
-    let pragmas = format!(
+    let mut pragmas = format!(
         "PRAGMA synchronous = {};\n\
          PRAGMA temp_store = MEMORY;\n\
          PRAGMA foreign_keys = ON;\n\
          PRAGMA busy_timeout = 5000;\n\
          PRAGMA journal_size_limit = {};",
         opt.sync_mode(),
-        JOURNAL_SIZE_LIMIT,
+        opt.profile.sqlite_journal_size_limit(),
     );
+    if let Some(cache_kib) = opt.profile.sqlite_writer_cache_kib() {
+        pragmas.push_str(&format!("\nPRAGMA cache_size = -{cache_kib};"));
+    }
+    if let Some(autockpt) = opt.profile.sqlite_wal_autocheckpoint() {
+        pragmas.push_str(&format!("\nPRAGMA wal_autocheckpoint = {autockpt};"));
+    }
     conn.execute_batch(&pragmas)?;
     Ok(conn)
 }
 
-fn open_reader_conn(uri: &str, immutable: bool) -> Result<Connection, SqliteError> {
+fn open_reader_conn(
+    uri: &str,
+    immutable: bool,
+    profile: Profile,
+) -> Result<Connection, SqliteError> {
     disable_memstatus_once();
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(uri, flags)?;
-    conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
-    if immutable {
-        conn.execute_batch(
+    conn.set_prepared_statement_cache_capacity(profile.sqlite_stmt_cache_capacity());
+    let mut pragmas = if immutable {
+        String::from(
             "PRAGMA temp_store = MEMORY;\n\
              PRAGMA foreign_keys = ON;",
-        )?;
+        )
     } else {
-        conn.execute_batch(
+        String::from(
             "PRAGMA query_only = 1;\n\
              PRAGMA temp_store = MEMORY;\n\
              PRAGMA foreign_keys = ON;\n\
              PRAGMA busy_timeout = 5000;",
-        )?;
+        )
+    };
+    if let Some(cache_kib) = profile.sqlite_reader_cache_kib() {
+        pragmas.push_str(&format!("\nPRAGMA cache_size = -{cache_kib};"));
     }
+    conn.execute_batch(&pragmas)?;
     Ok(conn)
 }
 
@@ -428,6 +461,17 @@ impl WriterPool {
         begin_immediate(conn)
     }
 
+    /// Releases unused SQLite page-cache memory on the writer connection when
+    /// it is currently idle in the pool (non-blocking if checked out).
+    pub fn shrink_memory(&self) {
+        let Some(guard) = self.mu.try_lock() else {
+            return;
+        };
+        if let Some(ref conn) = guard.conn {
+            shrink_connection_memory(conn);
+        }
+    }
+
     /// Returns a lock-free snapshot of connection pool statistics.
     pub fn stats(&self) -> PoolStats {
         PoolStats {
@@ -506,18 +550,20 @@ pub fn begin_immediate<'a>(conn: &'a mut Connection) -> rusqlite::Result<Transac
 }
 
 struct ReaderState {
-    idle: Vec<Connection>,
+    idle: Vec<(Connection, Instant)>,
     open: usize,
     in_use: usize,
     opening: usize,
+    idle_timeout: Option<Duration>,
+    reaper_armed: bool,
     closed: bool,
 }
 
-/// Small bounded pool of up to [`READER_CONNS`] read-only SQLite connections.
-pub struct ReaderPool {
+struct ReaderPoolInner {
     uri: String,
     immutable: bool,
     max_conns: usize,
+    profile: Profile,
     mu: Mutex<ReaderState>,
     cond: Condvar,
     open: AtomicI64,
@@ -526,78 +572,118 @@ pub struct ReaderPool {
     wait_ns: AtomicU64,
 }
 
+/// Small bounded pool of read-only SQLite connections.
+pub struct ReaderPool {
+    inner: Arc<ReaderPoolInner>,
+}
+
 impl ReaderPool {
     /// Opens a read-only pool for queries that must not queue behind writes.
     /// The database file must already exist.
     pub fn open_reader(path: impl AsRef<Path>) -> Result<Self, SqliteError> {
+        Self::open_reader_with_profile(path, Profile::Default)
+    }
+
+    /// Opens a read-only pool configured for `profile` (`Profile::Minimal`
+    /// caps connections at 2, opens lazily on first read, shrinks caches on
+    /// return, and reaps idle connections after 30 s).
+    pub fn open_reader_with_profile(
+        path: impl AsRef<Path>,
+        profile: Profile,
+    ) -> Result<Self, SqliteError> {
         let uri = build_sqlite_uri(path.as_ref(), Some("mode=ro"))?;
-        Self::open_internal(uri, false, READER_CONNS)
+        Self::open_internal(uri, false, profile)
     }
 
     /// Opens a read-only immutable pool (`mode=ro&immutable=1`) for reading a
     /// database on storage this process cannot write (no locking and no `-shm`
     /// file required). Only use while no other process writes the database.
     pub fn open_immutable(path: impl AsRef<Path>) -> Result<Self, SqliteError> {
-        let uri = build_sqlite_uri(path.as_ref(), Some("mode=ro&immutable=1"))?;
-        Self::open_internal(uri, true, READER_CONNS)
+        Self::open_immutable_with_profile(path, Profile::Default)
     }
 
-    fn open_internal(uri: String, immutable: bool, max_conns: usize) -> Result<Self, SqliteError> {
-        let initial = open_reader_conn(&uri, immutable)?;
+    /// Opens a read-only immutable pool configured for `profile`.
+    pub fn open_immutable_with_profile(
+        path: impl AsRef<Path>,
+        profile: Profile,
+    ) -> Result<Self, SqliteError> {
+        let uri = build_sqlite_uri(path.as_ref(), Some("mode=ro&immutable=1"))?;
+        Self::open_internal(uri, true, profile)
+    }
+
+    fn open_internal(
+        uri: String,
+        immutable: bool,
+        profile: Profile,
+    ) -> Result<Self, SqliteError> {
+        let max_conns = profile.sqlite_reader_max_conns();
+        let lazy = profile.sqlite_reader_lazy_open() && !immutable;
         let mut idle = Vec::with_capacity(max_conns);
-        idle.push(initial);
+        let initial_open = if lazy {
+            0
+        } else {
+            let initial = open_reader_conn(&uri, immutable, profile)?;
+            idle.push((initial, Instant::now()));
+            1
+        };
         Ok(Self {
-            uri,
-            immutable,
-            max_conns,
-            mu: Mutex::new(ReaderState {
-                idle,
-                open: 1,
-                in_use: 0,
-                opening: 0,
-                closed: false,
+            inner: Arc::new(ReaderPoolInner {
+                uri,
+                immutable,
+                max_conns,
+                profile,
+                mu: Mutex::new(ReaderState {
+                    idle,
+                    open: initial_open,
+                    in_use: 0,
+                    opening: 0,
+                    idle_timeout: profile.sqlite_reader_idle_timeout(),
+                    reaper_armed: false,
+                    closed: false,
+                }),
+                cond: Condvar::new(),
+                open: AtomicI64::new(initial_open as i64),
+                in_use: AtomicI64::new(0),
+                wait_count: AtomicI64::new(0),
+                wait_ns: AtomicU64::new(0),
             }),
-            cond: Condvar::new(),
-            open: AtomicI64::new(1),
-            in_use: AtomicI64::new(0),
-            wait_count: AtomicI64::new(0),
-            wait_ns: AtomicU64::new(0),
         })
     }
 
     /// Checks out a read-only connection from the pool, opening a new one if
-    /// below [`READER_CONNS`] or waiting on a condvar until one is returned.
+    /// below the pool cap or waiting on a condvar until one is returned.
     pub fn get(&self) -> Result<ReaderGuard<'_>, SqliteError> {
-        let mut state = self.mu.lock();
+        let inner = &self.inner;
+        let mut state = inner.mu.lock();
         let mut wait_start: Option<Instant> = None;
 
         loop {
             if state.closed {
-                self.record_wait(wait_start);
+                inner.record_wait(wait_start);
                 return Err(SqliteError::Closed);
             }
 
-            if let Some(conn) = state.idle.pop() {
+            if let Some((conn, _)) = state.idle.pop() {
                 state.in_use += 1;
-                self.in_use.store(state.in_use as i64, Ordering::Relaxed);
-                self.record_wait(wait_start);
+                inner.in_use.store(state.in_use as i64, Ordering::Relaxed);
+                inner.record_wait(wait_start);
                 return Ok(ReaderGuard {
                     pool: self,
                     conn: Some(conn),
                 });
             }
 
-            if state.open + state.opening < self.max_conns {
+            if state.open + state.opening < inner.max_conns {
                 state.opening += 1;
                 drop(state);
-                self.record_wait(wait_start);
+                inner.record_wait(wait_start);
                 return self.finish_open();
             }
 
             if wait_start.is_none() {
                 wait_start = Some(Instant::now());
             }
-            self.cond.wait(&mut state);
+            inner.cond.wait(&mut state);
         }
     }
 
@@ -610,13 +696,48 @@ impl ReaderPool {
         f(&guard)
     }
 
+    /// Closes any idle connections whose idle time has reached the configured
+    /// idle timeout. Returns the number of connections closed.
+    pub fn reap_idle(&self) -> usize {
+        let to_drop = {
+            let mut state = self.inner.mu.lock();
+            let Some(timeout) = state.idle_timeout else {
+                return 0;
+            };
+            self.inner.drain_expired_locked(&mut state, timeout)
+        };
+        let n = to_drop.len();
+        drop(to_drop);
+        n
+    }
+
+    /// Immediately closes all idle connections in the pool (leaving checked-out
+    /// connections undisturbed). Returns the number of connections closed.
+    pub fn close_idle(&self) -> usize {
+        let to_drop = {
+            let mut state = self.inner.mu.lock();
+            let dropped: Vec<Connection> = state.idle.drain(..).map(|(c, _)| c).collect();
+            state.open = state.open.saturating_sub(dropped.len());
+            self.inner.open.store(state.open as i64, Ordering::Relaxed);
+            dropped
+        };
+        let n = to_drop.len();
+        drop(to_drop);
+        n
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_idle_timeout(&self, timeout: Option<Duration>) {
+        self.inner.mu.lock().idle_timeout = timeout;
+    }
+
     /// Returns a lock-free snapshot of connection pool statistics.
     pub fn stats(&self) -> PoolStats {
         PoolStats {
-            open: self.open.load(Ordering::Relaxed),
-            in_use: self.in_use.load(Ordering::Relaxed),
-            wait_count: self.wait_count.load(Ordering::Relaxed),
-            wait_ms: (self.wait_ns.load(Ordering::Relaxed) / 1_000_000) as i64,
+            open: self.inner.open.load(Ordering::Relaxed),
+            in_use: self.inner.in_use.load(Ordering::Relaxed),
+            wait_count: self.inner.wait_count.load(Ordering::Relaxed),
+            wait_ms: (self.inner.wait_ns.load(Ordering::Relaxed) / 1_000_000) as i64,
         }
     }
 
@@ -624,25 +745,20 @@ impl ReaderPool {
     /// [`SqliteError::Closed`], and ensures checked-out connections close on
     /// drop rather than returning to the idle list.
     pub fn close(&self) {
-        let mut state = self.mu.lock();
-        state.closed = true;
-        let dropped = state.idle.len();
-        state.idle.clear();
-        state.open = state.open.saturating_sub(dropped);
-        self.open.store(state.open as i64, Ordering::Relaxed);
-        self.cond.notify_all();
-    }
-
-    fn record_wait(&self, start: Option<Instant>) {
-        if let Some(start) = start {
-            let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            self.wait_count.fetch_add(1, Ordering::Relaxed);
-            self.wait_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
-        }
+        let dropped = {
+            let mut state = self.inner.mu.lock();
+            state.closed = true;
+            let dropped: Vec<Connection> = state.idle.drain(..).map(|(c, _)| c).collect();
+            state.open = state.open.saturating_sub(dropped.len());
+            self.inner.open.store(state.open as i64, Ordering::Relaxed);
+            self.inner.cond.notify_all();
+            dropped
+        };
+        drop(dropped);
     }
 
     fn finish_open(&self) -> Result<ReaderGuard<'_>, SqliteError> {
-        struct OpeningSlot<'a>(&'a ReaderPool, bool);
+        struct OpeningSlot<'a>(&'a ReaderPoolInner, bool);
         impl Drop for OpeningSlot<'_> {
             fn drop(&mut self) {
                 if !self.1 {
@@ -653,34 +769,121 @@ impl ReaderPool {
             }
         }
 
-        let mut slot = OpeningSlot(self, false);
-        let opened = open_reader_conn(&self.uri, self.immutable);
+        let inner = &self.inner;
+        let mut slot = OpeningSlot(inner, false);
+        let opened = open_reader_conn(&inner.uri, inner.immutable, inner.profile);
 
-        let mut state = self.mu.lock();
+        let mut state = inner.mu.lock();
         state.opening = state.opening.saturating_sub(1);
         slot.1 = true;
 
         match opened {
             Err(err) => {
-                self.cond.notify_one();
+                inner.cond.notify_one();
                 Err(err)
             }
             Ok(conn) => {
                 if state.closed {
                     drop(conn);
-                    self.cond.notify_all();
+                    inner.cond.notify_all();
                     return Err(SqliteError::Closed);
                 }
                 state.open += 1;
                 state.in_use += 1;
-                self.open.store(state.open as i64, Ordering::Relaxed);
-                self.in_use.store(state.in_use as i64, Ordering::Relaxed);
+                inner.open.store(state.open as i64, Ordering::Relaxed);
+                inner.in_use.store(state.in_use as i64, Ordering::Relaxed);
                 Ok(ReaderGuard {
                     pool: self,
                     conn: Some(conn),
                 })
             }
         }
+    }
+}
+
+impl ReaderPoolInner {
+    fn record_wait(&self, start: Option<Instant>) {
+        if let Some(start) = start {
+            let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.wait_count.fetch_add(1, Ordering::Relaxed);
+            self.wait_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        }
+    }
+
+    fn drain_expired_locked(
+        &self,
+        state: &mut ReaderState,
+        timeout: Duration,
+    ) -> Vec<Connection> {
+        let now = Instant::now();
+        let mut keep = Vec::with_capacity(state.idle.len());
+        let mut expired = Vec::new();
+        for (conn, returned_at) in state.idle.drain(..) {
+            if now.saturating_duration_since(returned_at) >= timeout {
+                expired.push(conn);
+            } else {
+                keep.push((conn, returned_at));
+            }
+        }
+        state.idle = keep;
+        if !expired.is_empty() {
+            state.open = state.open.saturating_sub(expired.len());
+            self.open.store(state.open as i64, Ordering::Relaxed);
+        }
+        expired
+    }
+
+    fn arm_reaper_locked(self: &Arc<Self>, state: &mut ReaderState) {
+        if state.reaper_armed || state.closed || state.idle.is_empty() || state.idle_timeout.is_none()
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        state.reaper_armed = true;
+        let weak = Arc::downgrade(self);
+        handle.spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let (sleep_dur, dropped) = {
+                    let mut st = inner.mu.lock();
+                    if st.closed {
+                        st.reaper_armed = false;
+                        return;
+                    }
+                    let Some(timeout) = st.idle_timeout else {
+                        st.reaper_armed = false;
+                        return;
+                    };
+                    let dropped = inner.drain_expired_locked(&mut st, timeout);
+                    if st.idle.is_empty() {
+                        st.reaper_armed = false;
+                        (None, dropped)
+                    } else {
+                        let oldest = st.idle[0].1;
+                        let elapsed = Instant::now().saturating_duration_since(oldest);
+                        let wait = timeout
+                            .saturating_sub(elapsed)
+                            .max(Duration::from_millis(1));
+                        (Some(wait), dropped)
+                    }
+                };
+                let reaped_any = !dropped.is_empty();
+                drop(dropped);
+                match sleep_dur {
+                    Some(wait) => tokio::time::sleep(wait).await,
+                    None => {
+                        if reaped_any {
+                            inner.profile.maybe_trim_allocator();
+                        }
+                        return;
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -711,19 +914,24 @@ impl DerefMut for ReaderGuard<'_> {
 impl Drop for ReaderGuard<'_> {
     fn drop(&mut self) {
         let conn = self.conn.take();
-        let mut state = self.pool.mu.lock();
+        let inner = &self.pool.inner;
+        if inner.profile.sqlite_shrink_on_idle() {
+            if let Some(ref c) = conn {
+                shrink_connection_memory(c);
+            }
+        }
+        let mut state = inner.mu.lock();
         state.in_use = state.in_use.saturating_sub(1);
         if state.closed {
             drop(conn);
             state.open = state.open.saturating_sub(1);
-            self.pool.open.store(state.open as i64, Ordering::Relaxed);
+            inner.open.store(state.open as i64, Ordering::Relaxed);
         } else if let Some(conn) = conn {
-            state.idle.push(conn);
+            state.idle.push((conn, Instant::now()));
+            inner.arm_reaper_locked(&mut state);
         }
-        self.pool
-            .in_use
-            .store(state.in_use as i64, Ordering::Relaxed);
-        self.pool.cond.notify_one();
+        inner.in_use.store(state.in_use as i64, Ordering::Relaxed);
+        inner.cond.notify_one();
     }
 }
 
@@ -880,24 +1088,28 @@ mod tests {
 
         let normal_lower = Options {
             synchronous: "normal".to_string(),
+            ..Options::default()
         };
         assert_eq!(normal_lower.sync_mode(), "NORMAL");
         assert!(!normal_lower.sync_full());
 
         let normal_upper = Options {
             synchronous: "NORMAL".to_string(),
+            ..Options::default()
         };
         assert_eq!(normal_upper.sync_mode(), "NORMAL");
         assert!(!normal_upper.sync_full());
 
         let normal_mixed = Options {
             synchronous: "NoRmAl".to_string(),
+            ..Options::default()
         };
         assert_eq!(normal_mixed.sync_mode(), "NORMAL");
         assert!(!normal_mixed.sync_full());
 
         let other = Options {
             synchronous: "full".to_string(),
+            ..Options::default()
         };
         assert_eq!(other.sync_mode(), "FULL");
         assert!(other.sync_full());
@@ -964,6 +1176,7 @@ mod tests {
             &path,
             Options {
                 synchronous: "normal".to_string(),
+                ..Options::default()
             },
         )
         .unwrap();
@@ -1509,5 +1722,62 @@ mod tests {
 
         pool.close();
         assert!(matches!(pool.take_conn(), Err(SqliteError::Closed)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn minimal_profile_pragmas_lazy_reader_and_idle_reaper() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("minimal.db");
+
+        let wpool = WriterPool::open(&path, Options::with_profile("full", Profile::Minimal)).unwrap();
+        wpool
+            .with_conn(|conn| -> Result<(), SqliteError> {
+                assert_eq!(query_pragma_i64(conn, "cache_size"), -512);
+                assert_eq!(query_pragma_i64(conn, "wal_autocheckpoint"), 250);
+                assert_eq!(query_pragma_i64(conn, "journal_size_limit"), 4 << 20);
+                conn.execute_batch(
+                    "PRAGMA journal_mode = WAL; CREATE TABLE items (id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        wpool.shrink_memory();
+
+        // Lazy reader starts with 0 open connections.
+        let rpool = ReaderPool::open_reader_with_profile(&path, Profile::Minimal).unwrap();
+        rpool.set_idle_timeout(Some(Duration::from_millis(60)));
+        assert_eq!(rpool.stats().open, 0);
+
+        {
+            let g1 = rpool.get().unwrap();
+            assert_eq!(query_pragma_i64(&g1, "cache_size"), -256);
+            let g2 = rpool.get().unwrap();
+            assert_eq!(rpool.stats().open, 2);
+            assert_eq!(rpool.stats().in_use, 2);
+            let v: i64 = g2.query_row("SELECT id FROM items", [], |r| r.get(0)).unwrap();
+            assert_eq!(v, 1);
+        }
+        assert_eq!(rpool.stats().in_use, 0);
+        assert_eq!(rpool.stats().open, 2);
+
+        // Background async reaper closes idle connections automatically.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rpool.stats().open > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(rpool.stats().open, 0, "idle readers must be reaped to 0");
+
+        // Reopens cleanly on the next read after being reaped.
+        let v: i64 = rpool
+            .with_conn(|conn| -> Result<i64, SqliteError> {
+                Ok(conn.query_row("SELECT id FROM items", [], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(v, 1);
+        assert_eq!(rpool.close_idle(), 1);
+        assert_eq!(rpool.stats().open, 0);
+
+        rpool.close();
+        wpool.close();
     }
 }

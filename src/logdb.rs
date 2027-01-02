@@ -188,6 +188,7 @@ impl LogDb {
 
         let path = data_dir.join("minicrond-logs.db");
         let files = data_dir.join(FILES_DIR_NAME);
+        let profile = opt.profile;
         let db = WriterPool::open(&path, opt)?;
 
         if let Err(err) = init_schema(&db) {
@@ -195,7 +196,7 @@ impl LogDb {
             return Err(err);
         }
 
-        let rdb = match ReaderPool::open_reader(&path) {
+        let rdb = match ReaderPool::open_reader_with_profile(&path, profile) {
             Ok(pool) => pool,
             Err(err) => {
                 db.close();
@@ -229,6 +230,13 @@ impl LogDb {
     pub fn close(&self) {
         self.rdb.close();
         self.db.close();
+    }
+
+    /// Releases unused SQLite page-cache memory and closes idle read-only
+    /// connections when background log archival goes idle.
+    pub fn shrink_idle(&self) {
+        self.rdb.close_idle();
+        self.db.shrink_memory();
     }
 
     /// Reports connection pool statistics for `(writer, reader)`.
@@ -978,17 +986,28 @@ fn is_canceled(cancel: Option<&CancellationToken>) -> bool {
 
 fn init_schema(db: &WriterPool) -> Result<(), LogDbError> {
     db.with_conn(|conn| {
-        // Incremental auto-vacuum must be chosen before the file has a header,
-        // which switching to WAL writes. On an existing file it is a no-op.
-        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
-        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            // Incremental auto-vacuum must be chosen before the file has a header,
+            // which switching to WAL writes. On an existing file it is a no-op.
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        }
         sqlite::ensure_schema(conn, "log", APPLICATION_ID, SCHEMA_VERSION, SCHEMA)?;
-        // Unused index from earlier builds; best-effort cleanup.
-        if let Err(err) = conn.execute_batch("DROP INDEX IF EXISTS idx_log_runs_time;") {
-            crate::log_warn!(
-                "dropping an unused log database index failed; it is retried at the next start",
-                "error" => err
-            );
+        // Unused index from earlier builds; check read-only before running DDL
+        // so warm starts issue zero unnecessary write-lock probes.
+        let has_legacy_idx: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_log_runs_time')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_legacy_idx {
+            if let Err(err) = conn.execute_batch("DROP INDEX IF EXISTS idx_log_runs_time;") {
+                crate::log_warn!(
+                    "dropping an unused log database index failed; it is retried at the next start",
+                    "error" => err
+                );
+            }
         }
         Ok(())
     })

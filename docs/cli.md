@@ -20,6 +20,7 @@ With no arguments the binary starts the daemon (same as `daemon`).
 |---|---|---|
 | `MINICROND_CONFIG` | `minicrond.toml` | Bootstrap config path (`daemon`, `init`, `validate`) |
 | `MINICROND_DATA` | `~/.local/share/minicrond` | Data directory (`daemon`, `logs`, local CLI socket) |
+| `MINICROND_PROFILE` | `default` | Runtime profile (`default` or `minimal`; `minimal` optimizes RAM, threads, wakeups, and 7 s shutdown for per-container sidecars — see [ADR-28](adr/0028-minimal-profile.md)) |
 | `GOGC` | unset (daemon uses `50`) | Go garbage-collector target. The daemon collects at +50% heap growth when this is unset; set `GOGC=100` for the Go default, or see [ADR-17](adr/0017-gc-pacing.md) |
 | `MINICROND_URL` | unset | Switch CLI to TCP/HTTP mode |
 | `MINICROND_TOKEN` | unset | Bearer token for `MINICROND_URL` and `export` |

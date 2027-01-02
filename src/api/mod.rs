@@ -889,6 +889,26 @@ impl Server {
         local: bool,
     ) -> Response<Body> {
         let allow_iframe = self.allow_iframe.load(Ordering::Acquire);
+
+        // Zero-allocation fast path for periodic `/healthz` probes (bypasses
+        // `String` cloning, `Uri` rewriting, and Axum `Router::clone`).
+        if req.method() == Method::GET && req.uri().query().is_none() {
+            let path = req.uri().path();
+            let is_healthz = {
+                let base = self.base_path.read();
+                if base.is_empty() {
+                    path == "/healthz"
+                } else {
+                    path.strip_prefix(base.as_str()) == Some("/healthz")
+                }
+            };
+            if is_healthz {
+                let mut resp = plain_response(StatusCode::OK, "ok\n");
+                apply_security_headers(&mut resp, allow_iframe);
+                return resp;
+            }
+        }
+
         let method = req.method().as_str().to_string();
         let orig_path = req.uri().path().to_string();
 
@@ -3375,6 +3395,45 @@ mod tests {
         assert_eq!(first["run_id"], again["run_id"]);
         let (st, body) = trigger(b"k\xe9y").await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "body={body}");
+        env.exec.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn healthz_fast_path_respects_base_path_and_security_headers() {
+        let env = setup();
+        let (st, hdrs, body) = call(&env.server, false, "GET", "/healthz", "", "", &[]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(&body[..], b"ok\n");
+        assert_eq!(
+            hdrs.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            hdrs.get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+
+        // Under MINICROND_BASE_PATH, `/healthz` returns 404 and `<base>/healthz` returns 200.
+        env.server.set_base_path("/apps/demo/scheduler").unwrap();
+        let (st_miss, _, _) = call(&env.server, false, "GET", "/healthz", "", "", &[]).await;
+        assert_eq!(st_miss, StatusCode::NOT_FOUND);
+        let (st_hit, hdrs_hit, body_hit) = call(
+            &env.server,
+            false,
+            "GET",
+            "/apps/demo/scheduler/healthz",
+            "",
+            "",
+            &[],
+        )
+        .await;
+        assert_eq!(st_hit, StatusCode::OK);
+        assert_eq!(&body_hit[..], b"ok\n");
+        assert_eq!(
+            hdrs_hit.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
         env.exec.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 }

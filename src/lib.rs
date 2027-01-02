@@ -12,6 +12,7 @@ pub mod logio;
 pub mod logstore;
 pub mod model;
 pub mod procstats;
+pub mod profile;
 pub mod scheduler;
 pub mod sqlite;
 pub mod store;

@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -26,6 +27,7 @@ use crate::model::{
     canonical_definition, to_go_json_string, AlertChannel, Definition, InvalidAlertChannelError,
     ResourceUsage, Run, WorkerExhaustion, MAX_ALERT_CHANNELS, SOURCE_CONFIG,
 };
+use crate::profile::Profile;
 use crate::sqlite::{
     self, begin_immediate, PoolStats, ReaderPool, SqliteError, SyncMode, WriterPool,
     METADATA_APP_ID, SCHEMA_VERSION as SQLITE_SCHEMA_VERSION,
@@ -518,6 +520,18 @@ impl Backend {
             }
         }
     }
+
+    fn shrink_idle(&self) {
+        match self {
+            Backend::ReadWrite { writer, reader, .. } => {
+                reader.close_idle();
+                writer.shrink_memory();
+            }
+            Backend::ReadOnly { reader } => {
+                reader.close_idle();
+            }
+        }
+    }
 }
 
 /// Returns the storage-unavailable error used when an async write targets a
@@ -649,6 +663,7 @@ struct MetaWriterState {
 /// Lock hierarchy (strictly acyclic): `close_mu -> mu -> writer.mu`.
 struct MetaWriter {
     writer: Arc<WriterPool>,
+    profile: Profile,
     sync_full: bool,
     deferred: bool,
     /// Serializes concurrent `close()` calls so only one caller joins the actor
@@ -662,7 +677,12 @@ struct MetaWriter {
 }
 
 impl MetaWriter {
-    fn new(writer: Arc<WriterPool>, sync_full: bool, env_override: Option<&str>) -> Self {
+    fn new(
+        writer: Arc<WriterPool>,
+        profile: Profile,
+        sync_full: bool,
+        env_override: Option<&str>,
+    ) -> Self {
         let mut deferred = sync_full;
         if let Some(v) = env_override {
             if !v.is_empty() {
@@ -678,6 +698,7 @@ impl MetaWriter {
         }
         Self {
             writer,
+            profile,
             sync_full,
             deferred,
             close_mu: Mutex::new(()),
@@ -711,6 +732,7 @@ impl MetaWriter {
         let bg_meta = Arc::clone(self);
         match thread::Builder::new()
             .name("minicrond-meta-writer".to_string())
+            .stack_size(self.profile.thread_stack_size())
             .spawn(move || meta_writer_loop(bg_meta, prev_handle))
         {
             Ok(handle) => {
@@ -1774,6 +1796,8 @@ fn meta_writer_loop(meta: Arc<MetaWriter>, prev_handle: Option<JoinHandle<()>>) 
                         drop(conn_opt.take());
                         meta.writer.return_conn(None, default_sync);
                         current_sync = default_sync;
+                    } else if meta.profile.sqlite_shrink_on_idle() {
+                        sqlite::shrink_connection_memory(conn);
                     }
                 }
                 let mut st = meta.mu.lock();
@@ -1787,6 +1811,8 @@ fn meta_writer_loop(meta: Arc<MetaWriter>, prev_handle: Option<JoinHandle<()>>) 
                     meta.borrow_cond.notify_all();
                     meta.cond.notify_all();
                     cleanup.armed = false;
+                    drop(st);
+                    meta.profile.maybe_trim_allocator();
                     return;
                 }
                 continue;
@@ -1852,6 +1878,7 @@ pub struct Store {
     backend: Arc<Backend>,
     read_only: bool,
     sync_full: bool,
+    mutations_seq: AtomicU64,
 }
 
 impl Drop for Store {
@@ -1881,11 +1908,12 @@ impl Store {
 
         let path = data_dir.join("minicrond.db");
         let sync_full = opt.sync_full();
+        let profile = opt.profile;
 
         let writer = match WriterPool::open(&path, opt) {
             Ok(w) => w,
             Err(err) => {
-                return open_read_only(&path, StoreError::from(err));
+                return open_read_only(&path, profile, StoreError::from(err));
             }
         };
 
@@ -1894,10 +1922,10 @@ impl Store {
             if matches!(err, StoreError::UnsupportedSchema(_)) {
                 return Err(err);
             }
-            return open_read_only(&path, err);
+            return open_read_only(&path, profile, err);
         }
 
-        let reader = match ReaderPool::open_reader(&path) {
+        let reader = match ReaderPool::open_reader_with_profile(&path, profile) {
             Ok(r) => r,
             Err(err) => {
                 writer.close();
@@ -1906,7 +1934,12 @@ impl Store {
         };
 
         let writer = Arc::new(writer);
-        let meta = Arc::new(MetaWriter::new(Arc::clone(&writer), sync_full, history_env));
+        let meta = Arc::new(MetaWriter::new(
+            Arc::clone(&writer),
+            profile,
+            sync_full,
+            history_env,
+        ));
         let store = Arc::new(Self {
             backend: Arc::new(Backend::ReadWrite {
                 writer,
@@ -1915,6 +1948,7 @@ impl Store {
             }),
             read_only: false,
             sync_full,
+            mutations_seq: AtomicU64::new(0),
         });
 
         for suffix in ["", "-wal", "-shm"] {
@@ -1940,6 +1974,41 @@ impl Store {
     /// data directory is not writable (ADR-16).
     pub fn read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Monotonic counter incremented whenever runs, definitions, idempotency
+    /// keys, or alert channels are mutated. Used to skip idle maintenance
+    /// sweeps when nothing changed.
+    pub fn mutations_seq(&self) -> u64 {
+        self.mutations_seq.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_mutations(&self) {
+        self.mutations_seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Releases unused SQLite page-cache memory and closes idle read-only
+    /// connections.
+    pub fn shrink_idle(&self) {
+        self.backend.shrink_idle();
+    }
+
+    /// Fast read-only probe checking whether any rows exist that retention or
+    /// metadata pruning could ever act on (including over time). Uses the
+    /// already-open writer connection so idle checks do not open a lazy reader.
+    pub fn has_prunable_rows(&self, audit_keep: usize) -> Result<bool, StoreError> {
+        self.backend.with_writer(|conn| {
+            let has_any: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs)
+                 OR EXISTS(SELECT 1 FROM idempotency)
+                 OR (SELECT COUNT(*) FROM audit) > ?
+                 OR EXISTS(SELECT 1 FROM definition_revisions GROUP BY definition_id HAVING COUNT(*) > 100)",
+                params![audit_keep as i64],
+                |r| r.get(0),
+            )?;
+            Ok(has_any)
+        })
     }
 
     /// Checks database connectivity.
@@ -2204,6 +2273,7 @@ impl Store {
             tx.commit()?;
             d.id = id;
             d.revision = rev;
+            self.bump_mutations();
             Ok(d)
         })
     }
@@ -2263,6 +2333,7 @@ impl Store {
                 )?;
             }
             tx.commit()?;
+            self.bump_mutations();
             Ok(())
         })
     }
@@ -2270,18 +2341,67 @@ impl Store {
     /// Atomically mirrors config-file definitions into the registry.
     /// Names already owned by an API definition are never taken over.
     pub fn sync_config_definitions(&self, defs: &[Definition]) -> Result<(), StoreError> {
-        self.backend.with_writer(|conn| {
+        let mut prepared = Vec::with_capacity(defs.len());
+        let mut unique_names = HashSet::with_capacity(defs.len());
+        let mut has_duplicate_names = false;
+        for def in defs {
+            if !unique_names.insert(def.name.as_str()) {
+                has_duplicate_names = true;
+            }
+            let mut d = def.clone();
+            d.source = SOURCE_CONFIG.to_string();
+            let (bytes, hash) = canonical_definition(&d)?;
+            let spec_str = String::from_utf8(bytes).expect("canonical JSON is valid UTF-8");
+            prepared.push((d, spec_str, hash));
+        }
+
+        let wrote = self.backend.with_writer(|conn| {
+            // Fast read-only check before opening a write transaction so warm
+            // restarts with unchanged config definitions issue zero writes/fsyncs.
+            if !has_duplicate_names {
+                let mut needs_write = false;
+                for (d, _, hash) in &prepared {
+                    validate_alert_references_conn(conn, d)?;
+                    let existing: Option<(String, String, Option<i64>)> = conn
+                        .query_row(
+                            "SELECT spec_hash,source,deleted_us FROM definitions WHERE name=?",
+                            params![&d.name],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    match existing {
+                        Some((_, source, _)) if source != SOURCE_CONFIG => {
+                            return Err(StoreError::InvalidInput(format!(
+                                "config definition {:?} conflicts with registry definition",
+                                d.name
+                            )));
+                        }
+                        Some((old_hash, _, None)) if &old_hash == hash => {}
+                        _ => {
+                            needs_write = true;
+                            break;
+                        }
+                    }
+                }
+                if !needs_write {
+                    let active_config_count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM definitions WHERE source='config' AND deleted_us IS NULL",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    if active_config_count as usize == prepared.len() {
+                        return Ok(false);
+                    }
+                }
+            }
+
             let tx = begin_immediate(conn)?;
             let now = now_us();
-            let mut seen = HashSet::with_capacity(defs.len());
+            let mut seen = HashSet::with_capacity(prepared.len());
 
-            for def in defs {
-                validate_alert_references_tx(&tx, def)?;
-                seen.insert(def.name.clone());
-                let mut d = def.clone();
-                d.source = SOURCE_CONFIG.to_string();
-                let (bytes, hash) = canonical_definition(&d)?;
-                let spec_str = String::from_utf8(bytes).expect("canonical JSON is valid UTF-8");
+            for (d, spec_str, hash) in &prepared {
+                validate_alert_references_conn(&tx, d)?;
+                seen.insert(d.name.as_str());
 
                 let existing: Option<(i64, i64, String, String, String, Option<i64>)> = tx
                     .query_row(
@@ -2307,8 +2427,8 @@ impl Store {
                             params![
                                 &d.name,
                                 &d.kind,
-                                &spec_str,
-                                &hash,
+                                spec_str,
+                                hash,
                                 d.is_enabled(),
                                 SOURCE_CONFIG,
                                 now,
@@ -2324,13 +2444,13 @@ impl Store {
                                 d.name
                             )));
                         }
-                        if old_hash == hash && deleted.is_none() {
+                        if old_hash == *hash && deleted.is_none() {
                             continue;
                         }
                         rev += 1;
                         tx.execute(
                             "UPDATE definitions SET kind=?,spec=?,spec_hash=?,revision=?,enabled=?,updated_us=?,deleted_us=NULL WHERE definition_id=?",
-                            params![&d.kind, &spec_str, &hash, rev, d.is_enabled(), now, id],
+                            params![&d.kind, spec_str, hash, rev, d.is_enabled(), now, id],
                         )?;
                         if !d.is_enabled() {
                             drop_definition_queued_tx(&tx, id, "definition_disabled", now)?;
@@ -2341,11 +2461,11 @@ impl Store {
 
                 tx.execute(
                     "INSERT INTO definition_revisions(definition_id,revision,spec,spec_hash,actor,at_us) VALUES(?,?,?,?,?,?)",
-                    params![id, rev, &spec_str, &hash, SOURCE_CONFIG, now],
+                    params![id, rev, spec_str, hash, SOURCE_CONFIG, now],
                 )?;
                 tx.execute(
                     "INSERT INTO audit(at_us,actor,action,target,before,after) VALUES(?,?,?,?,?,?)",
-                    params![now, SOURCE_CONFIG, "sync", &d.name, &before, &spec_str],
+                    params![now, SOURCE_CONFIG, "sync", &d.name, &before, spec_str],
                 )?;
             }
 
@@ -2357,7 +2477,7 @@ impl Store {
                 let mut list = Vec::new();
                 for row in rows {
                     let (id, name) = row?;
-                    if !seen.contains(&name) {
+                    if !seen.contains(name.as_str()) {
                         list.push((id, name));
                     }
                 }
@@ -2377,8 +2497,12 @@ impl Store {
             }
 
             tx.commit()?;
-            Ok(())
-        })
+            Ok(true)
+        })?;
+        if wrote {
+            self.bump_mutations();
+        }
+        Ok(())
     }
 
     /// Soft-deletes a registry-owned definition and skips any queued runs.
@@ -2404,6 +2528,7 @@ impl Store {
             )?;
             drop_definition_queued_tx(&tx, definition_id, "definition_removed", now)?;
             tx.commit()?;
+            self.bump_mutations();
             Ok(())
         })
     }
@@ -2441,6 +2566,7 @@ impl Store {
                 drop_definition_queued_tx(&tx, id, "definition_disabled", now)?;
             }
             tx.commit()?;
+            self.bump_mutations();
             Ok(())
         })
     }
@@ -2512,11 +2638,16 @@ impl Store {
     /// `"minicrond-meta-writer"` actor for zero-delay opportunistic group
     /// commit under ADR-23 deferred history sync.
     pub async fn create_run_async(&self, r: Arc<Run>) -> Result<(), StoreError> {
-        self.submit_await(MetaCmdKind::CreateRun {
-            run: r,
-            synced: false,
-        })
-        .await
+        let res = self
+            .submit_await(MetaCmdKind::CreateRun {
+                run: r,
+                synced: false,
+            })
+            .await;
+        if res.is_ok() {
+            self.bump_mutations();
+        }
+        res
     }
 
     /// Stores a new run row with the configured `FULL` durability (ADR-19
@@ -2529,15 +2660,21 @@ impl Store {
     /// `on_history_unavailable = "skip"`). Always commits individually under
     /// configured `FULL` durability.
     pub async fn create_run_synced_async(&self, r: Arc<Run>) -> Result<(), StoreError> {
-        self.submit_await(MetaCmdKind::CreateRun {
-            run: r,
-            synced: true,
-        })
-        .await
+        let res = self
+            .submit_await(MetaCmdKind::CreateRun {
+                run: r,
+                synced: true,
+            })
+            .await;
+        if res.is_ok() {
+            self.bump_mutations();
+        }
+        res
     }
 
     fn create_run_inner(&self, r: &Run, synced: bool) -> Result<(), StoreError> {
         self.exec_history(synced, CREATE_RUN_SQL, |stmt| exec_create_run_stmt(stmt, r))?;
+        self.bump_mutations();
         Ok(())
     }
 
@@ -2568,6 +2705,7 @@ impl Store {
                 params![principal, operation, key, request_hash, &r.id, now_us()],
             )?;
             tx.commit()?;
+            self.bump_mutations();
             Ok(None)
         })
     }
@@ -2697,19 +2835,24 @@ impl Store {
         truncated: bool,
         usage: Option<ResourceUsage>,
     ) -> Result<(), StoreError> {
-        self.submit_await(MetaCmdKind::FinishRun {
-            id,
-            status,
-            reason,
-            code,
-            signal,
-            at_us: at.timestamp_micros(),
-            bytes,
-            truncated,
-            usage,
-            synced: false,
-        })
-        .await
+        let res = self
+            .submit_await(MetaCmdKind::FinishRun {
+                id,
+                status,
+                reason,
+                code,
+                signal,
+                at_us: at.timestamp_micros(),
+                bytes,
+                truncated,
+                usage,
+                synced: false,
+            })
+            .await;
+        if res.is_ok() {
+            self.bump_mutations();
+        }
+        res
     }
 
     /// Async hot-path version of [`Store::finish_run_synced`] (ADR-19
@@ -2728,19 +2871,24 @@ impl Store {
         truncated: bool,
         usage: Option<ResourceUsage>,
     ) -> Result<(), StoreError> {
-        self.submit_await(MetaCmdKind::FinishRun {
-            id,
-            status,
-            reason,
-            code,
-            signal,
-            at_us: at.timestamp_micros(),
-            bytes,
-            truncated,
-            usage,
-            synced: true,
-        })
-        .await
+        let res = self
+            .submit_await(MetaCmdKind::FinishRun {
+                id,
+                status,
+                reason,
+                code,
+                signal,
+                at_us: at.timestamp_micros(),
+                bytes,
+                truncated,
+                usage,
+                synced: true,
+            })
+            .await;
+        if res.is_ok() {
+            self.bump_mutations();
+        }
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2780,6 +2928,7 @@ impl Store {
         if n != 1 {
             return Err(StoreError::InvalidTransition);
         }
+        self.bump_mutations();
         Ok(())
     }
 
@@ -2855,15 +3004,27 @@ impl Store {
     /// Marks stranded `pending`, `running`, and orphaned `queued` runs (without
     /// a matching `exec_queue` row) as `interrupted` / `crash_recovery`.
     pub fn recover(&self) -> Result<(), StoreError> {
-        let now = now_us();
-        self.backend.with_writer(|conn| {
+        let wrote = self.backend.with_writer(|conn| {
+            let has_stranded: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE status IN ('queued','pending','running') AND (status<>'queued' OR run_id NOT IN (SELECT run_id FROM exec_queue)))",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_stranded {
+                return Ok(false);
+            }
+            let now = now_us();
             conn.execute(
                 "UPDATE runs SET status='interrupted',end_reason='crash_recovery',ended_us=?
                  WHERE status IN ('queued','pending','running') AND (status<>'queued' OR run_id NOT IN (SELECT run_id FROM exec_queue))",
                 params![now],
             )?;
-            Ok(())
-        })
+            Ok(true)
+        })?;
+        if wrote {
+            self.bump_mutations();
+        }
+        Ok(())
     }
 
     /// Lists recent runs for `job` (or all jobs when `job.is_empty()`), clamped
@@ -3171,6 +3332,7 @@ impl Store {
                 )));
             }
             tx.commit()?;
+            self.bump_mutations();
             Ok(None)
         })
     }
@@ -3400,6 +3562,7 @@ impl Store {
                 params![now_us(), actor, "save_alert_channel", &ch.name, &safe],
             )?;
             tx.commit()?;
+            self.bump_mutations();
             Ok(())
         })
     }
@@ -3495,6 +3658,7 @@ impl Store {
                 params![now, actor, "delete_alert_channel", name],
             )?;
             tx.commit()?;
+            self.bump_mutations();
             Ok(())
         })
     }
@@ -3595,8 +3759,16 @@ impl Store {
 
     /// Marks in-memory alert deliveries stranded by a restart as `interrupted`.
     pub fn interrupt_alerts(&self) -> Result<(), StoreError> {
-        let now = now_us();
         self.backend.with_writer(|conn| {
+            let has_stranded: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM alert_deliveries WHERE status IN ('queued','sending'))",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_stranded {
+                return Ok(());
+            }
+            let now = now_us();
             conn.execute(
                 "UPDATE alert_deliveries SET status='interrupted',last_error='daemon restarted before delivery completed',updated_us=? WHERE status IN ('queued','sending')",
                 params![now],
@@ -4077,11 +4249,15 @@ ORDER BY sort_us DESC,r.run_id DESC LIMIT ?",
 // Private helpers
 // -----------------------------------------------------------------------------
 
-fn open_read_only(path: &Path, cause: StoreError) -> Result<Arc<Store>, StoreError> {
+fn open_read_only(
+    path: &Path,
+    profile: Profile,
+    cause: StoreError,
+) -> Result<Arc<Store>, StoreError> {
     if std::fs::metadata(path).is_err() {
         return Err(cause);
     }
-    let reader = match ReaderPool::open_immutable(path) {
+    let reader = match ReaderPool::open_immutable_with_profile(path, profile) {
         Ok(r) => r,
         Err(_) => return Err(cause),
     };
@@ -4104,18 +4280,30 @@ fn open_read_only(path: &Path, cause: StoreError) -> Result<Arc<Store>, StoreErr
         backend: Arc::new(Backend::ReadOnly { reader }),
         read_only: true,
         sync_full: false,
+        mutations_seq: AtomicU64::new(0),
     }))
 }
 
 fn init_schema(writer: &WriterPool) -> Result<(), StoreError> {
     writer.with_conn(|conn| {
-        conn.execute_batch("PRAGMA journal_mode=WAL")?;
+        let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            conn.execute_batch("PRAGMA journal_mode=WAL")?;
+        }
         sqlite::ensure_schema(conn, "metadata", APPLICATION_ID, SCHEMA_VERSION, SCHEMA)?;
-        if let Err(err) = conn.execute_batch("DROP INDEX IF EXISTS idx_runs_definition_terminal") {
-            log_warn!(
-                "dropping an unused metadata index failed; it is retried at the next start",
-                "error" => err,
-            );
+        let has_legacy_idx: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_runs_definition_terminal')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_legacy_idx {
+            if let Err(err) = conn.execute_batch("DROP INDEX IF EXISTS idx_runs_definition_terminal")
+            {
+                log_warn!(
+                    "dropping an unused metadata index failed; it is retried at the next start",
+                    "error" => err,
+                );
+            }
         }
         Ok(())
     })
@@ -4365,6 +4553,10 @@ fn drop_definition_queued_tx(
 }
 
 fn validate_alert_references_tx(tx: &Transaction<'_>, d: &Definition) -> Result<(), StoreError> {
+    validate_alert_references_conn(tx, d)
+}
+
+fn validate_alert_references_conn(conn: &Connection, d: &Definition) -> Result<(), StoreError> {
     let Some(alerts) = &d.alerts else {
         return Ok(());
     };
@@ -4376,7 +4568,7 @@ fn validate_alert_references_tx(tx: &Transaction<'_>, d: &Definition) -> Result<
                 d.name
             )));
         }
-        let exists = tx
+        let exists = conn
             .query_row(
                 "SELECT 1 FROM alert_channels WHERE name=?",
                 params![name],
@@ -5407,6 +5599,7 @@ mod tests {
             dir2.path(),
             sqlite::Options {
                 synchronous: "normal".into(),
+                ..sqlite::Options::default()
             },
             None,
         )
@@ -6005,5 +6198,52 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn warm_start_sync_recover_and_interrupt_are_zero_write_and_prunable_probe_tracks_runs() {
+        let dir = TempDir::new().unwrap();
+        let st = Store::open_with_history_env(
+            dir.path(),
+            sqlite::Options::with_profile("full", Profile::Minimal),
+            None,
+        )
+        .unwrap();
+        assert_eq!(st.pool_stats().1.open, 0, "minimal reader must open lazily");
+
+        let cfg_job = job_def("daily-clean");
+        st.sync_config_definitions(std::slice::from_ref(&cfg_job))
+            .unwrap();
+        assert_eq!(st.mutations_seq(), 1);
+        assert!(
+            !st.has_prunable_rows(1000).unwrap(),
+            "fresh DB with synced config job only has no prunable rows"
+        );
+
+        // Warm-restart operations with unchanged config and clean state must
+        // issue zero mutations.
+        let seq_before = st.mutations_seq();
+        st.interrupt_alerts().unwrap();
+        st.recover().unwrap();
+        st.sync_config_definitions(std::slice::from_ref(&cfg_job))
+            .unwrap();
+        assert_eq!(st.mutations_seq(), seq_before);
+
+        // Registry conflict is still detected on the fast read-only check.
+        let mut api_job = job_def("user-job");
+        api_job.command = "true".into();
+        st.put_definition(api_job.clone(), 0, "api").unwrap();
+        let conflict = st.sync_config_definitions(&[cfg_job.clone(), api_job]);
+        assert!(matches!(conflict, Err(StoreError::InvalidInput(_))));
+
+        // Adding a run flips has_prunable_rows and bumps mutations_seq.
+        let (def, _) = st.definition("daily-clean").unwrap();
+        let run = make_run(&def, "run-1", "succeeded", Utc::now());
+        st.create_run(&run).unwrap();
+        assert!(st.mutations_seq() > seq_before);
+        assert!(st.has_prunable_rows(1000).unwrap());
+
+        st.shrink_idle();
+        st.close().unwrap();
     }
 }

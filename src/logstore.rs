@@ -33,7 +33,8 @@ use crate::fault;
 use crate::logdb::{self, Chunk as DbChunk, LogDb, LogDbError, RunBatch};
 use crate::logio::LogIo;
 use crate::model::{rfc3339_nano, zero_utc};
-use crate::sqlite::PoolStats;
+use crate::profile::Profile;
+use crate::sqlite::{self, PoolStats};
 
 // ============================================================================
 // Constants & Frame Types
@@ -1710,6 +1711,9 @@ struct ArchiverState {
     overflow_total: i64,
     cancel: CancellationToken,
     workers: Vec<JoinHandle<()>>,
+    /// Join handle of a lazily-spawned worker that exited after idle timeout,
+    /// reaped on next spawn or `stop_archiver`.
+    prev_worker: Option<JoinHandle<()>>,
     sealed: HashMap<String, SealedRun>,
     sealed_bytes: i64,
     oldest: Instant,
@@ -1728,6 +1732,7 @@ impl ArchiverState {
             overflow_total: 0,
             cancel: CancellationToken::new(),
             workers: Vec::new(),
+            prev_worker: None,
             sealed: HashMap::new(),
             sealed_bytes: 0,
             oldest: Instant::now(),
@@ -1765,17 +1770,25 @@ struct MovedChunk {
 /// Hybrid live/archive zstd log store.
 pub struct Store {
     self_weak: Weak<Store>,
+    profile: Profile,
     root: PathBuf,
     /// Cached `O_RDONLY | O_DIRECTORY | O_CLOEXEC` fd for `self.root` (`logs/`)
     /// enabling zero-allocation `openat`/`unlinkat`/`fstatat`/`renameat`/`fsync`.
     #[cfg(unix)]
     root_fd: Option<std::os::unix::io::OwnedFd>,
     db: RwLock<Option<Arc<LogDb>>>,
+    /// Deferred `LogDb::open` parameters used under `Profile::Minimal` so
+    /// `minicrond-logs.db` is not opened until the first archive/read/prune.
+    db_opener: Mutex<Option<(PathBuf, sqlite::Options)>>,
+    db_open_failed: AtomicBool,
     mu: Mutex<StoreCore>,
     released: Condvar,
     archiver_cond: Condvar,
     archiver_idle_cond: Condvar,
     archive_slots: ArchiveSlots,
+    /// Notified whenever a run writer is registered (`open` / `open_deferred`)
+    /// so idle background loops can park without periodic wakeups.
+    writer_opened: Arc<tokio::sync::Notify>,
 
     frame_sync: AtomicBool,
     sync_interval_ns: AtomicI64,
@@ -1793,7 +1806,7 @@ pub struct Store {
     sync_file_hook: RwLock<Option<SyncFileFn>>,
 
     /// Pooled bulk compressors + scratch buffers for archive-time compression of
-    /// plain chunks (at most `ARCHIVE_WORKERS`).
+    /// plain chunks (at most `profile.archive_workers()`).
     archive_enc_pool: Mutex<Vec<ArchiveCompressor>>,
     archived_from_image: AtomicI64,
 
@@ -1804,6 +1817,10 @@ pub struct Store {
     active_tail_bytes: AtomicI64,
     capture_retry_min_ns: AtomicI64,
     capture_retry_max_ns: AtomicI64,
+    #[cfg(test)]
+    archiver_idle_exit_override: Mutex<Option<Duration>>,
+    #[cfg(test)]
+    sync_timer_idle_exit_override: Mutex<Option<Option<Duration>>>,
 
     // Observability & disk budget.
     disk: DiskState,
@@ -1842,18 +1859,34 @@ pub struct WriterOptions {
 }
 
 impl Store {
-    /// Creates a new log store rooted at `root`.
+    /// Creates a new log store rooted at `root` using [`Profile::Default`].
     pub fn new(root: impl AsRef<Path>) -> Result<Arc<Self>, LogStoreError> {
+        Self::new_with_profile(root, Profile::Default)
+    }
+
+    /// Creates a new log store rooted at `root` configured for `profile`.
+    pub fn new_with_profile(
+        root: impl AsRef<Path>,
+        profile: Profile,
+    ) -> Result<Arc<Self>, LogStoreError> {
         let root = root.as_ref().to_path_buf();
         create_dir_0700(&root)?;
         #[cfg(unix)]
         let root_fd = open_dir_fd(&root).ok();
+        let sync_helpers = if profile.is_minimal() {
+            3
+        } else {
+            SYNC_POOL_HELPERS
+        };
         let store = Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
+            profile,
             root,
             #[cfg(unix)]
             root_fd,
             db: RwLock::new(None),
+            db_opener: Mutex::new(None),
+            db_open_failed: AtomicBool::new(false),
             mu: Mutex::new(StoreCore {
                 writers: HashMap::new(),
                 run_locks: HashMap::new(),
@@ -1865,7 +1898,8 @@ impl Store {
             released: Condvar::new(),
             archiver_cond: Condvar::new(),
             archiver_idle_cond: Condvar::new(),
-            archive_slots: ArchiveSlots::new(ARCHIVE_WORKERS),
+            archive_slots: ArchiveSlots::new(profile.archive_workers()),
+            writer_opened: Arc::new(tokio::sync::Notify::new()),
             frame_sync: AtomicBool::new(false),
             sync_interval_ns: AtomicI64::new(DEFAULT_SYNC_INTERVAL.as_nanos() as i64),
             sync_max_dirty: AtomicI64::new(DEFAULT_SYNC_MAX_DIRTY),
@@ -1880,7 +1914,7 @@ impl Store {
             }),
             sync_cond: Condvar::new(),
             sync_thread: Mutex::new(None),
-            sync_pool: SyncPool::new(),
+            sync_pool: SyncPool::new(sync_helpers, profile.thread_stack_size()),
             io: OnceLock::new(),
             flush_mu: Mutex::new(()),
             started: SystemTime::now(),
@@ -1893,6 +1927,10 @@ impl Store {
             active_tail_bytes: AtomicI64::new(DEFAULT_ACTIVE_TAIL_BYTES),
             capture_retry_min_ns: AtomicI64::new(DEFAULT_CAPTURE_RETRY_MIN.as_nanos() as i64),
             capture_retry_max_ns: AtomicI64::new(DEFAULT_CAPTURE_RETRY_MAX.as_nanos() as i64),
+            #[cfg(test)]
+            archiver_idle_exit_override: Mutex::new(None),
+            #[cfg(test)]
+            sync_timer_idle_exit_override: Mutex::new(None),
             disk: DiskState::new(),
             lock_waits: LockWaitStats::new(),
             maint: Mutex::new(BTreeMap::new()),
@@ -2064,13 +2102,186 @@ impl Store {
             .expect("Store must live inside an Arc")
     }
 
-    fn get_db(&self) -> Option<Arc<LogDb>> {
+    fn get_db_attached(&self) -> Option<Arc<LogDb>> {
         self.db.read().clone()
+    }
+
+    /// Reports whether `minicrond-logs.db` is currently open and attached.
+    pub fn has_db_attached(&self) -> bool {
+        self.db.read().is_some()
+    }
+
+    /// Reports whether an archive DB is either attached or configured for lazy open.
+    pub fn has_db_configured(&self) -> bool {
+        self.db.read().is_some() || self.db_opener.lock().is_some()
+    }
+
+    fn lazy_db_dir(&self) -> Option<PathBuf> {
+        self.db_opener.lock().as_ref().map(|(dir, _)| dir.clone())
+    }
+
+    /// Configures deferred opening of `<data_dir>/minicrond-logs.db` on first
+    /// archive, read, or prune operation (`Profile::Minimal`).
+    pub fn set_lazy_db(&self, data_dir: PathBuf, opt: sqlite::Options) {
+        *self.db_opener.lock() = Some((data_dir, opt));
+        self.db_open_failed.store(false, Ordering::Relaxed);
+    }
+
+    /// Returns the attached `LogDb`, lazily opening it if `set_lazy_db` was
+    /// configured. Failures are non-fatal per ADR-16.
+    pub fn ensure_db(&self) -> Option<Arc<LogDb>> {
+        if let Some(db) = self.get_db_attached() {
+            return Some(db);
+        }
+        let mut opener = self.db_opener.lock();
+        if let Some(db) = self.get_db_attached() {
+            return Some(db);
+        }
+        let (data_dir, opt) = opener.as_ref()?.clone();
+        self.open_db_locked(&mut opener, &data_dir, opt)
+    }
+
+    /// Returns the attached `LogDb`, or lazily opens it only if
+    /// `minicrond-logs.db` already exists on disk (avoiding creating an empty
+    /// archive file during reads, deletes, or prunes on idle instances).
+    pub fn ensure_db_if_exists(&self) -> Option<Arc<LogDb>> {
+        if let Some(db) = self.get_db_attached() {
+            return Some(db);
+        }
+        let mut opener = self.db_opener.lock();
+        if let Some(db) = self.get_db_attached() {
+            return Some(db);
+        }
+        let (data_dir, opt) = opener.as_ref()?.clone();
+        if !data_dir.join("minicrond-logs.db").exists() {
+            return None;
+        }
+        self.open_db_locked(&mut opener, &data_dir, opt)
+    }
+
+    fn open_db_locked(
+        &self,
+        opener: &mut Option<(PathBuf, sqlite::Options)>,
+        data_dir: &Path,
+        opt: sqlite::Options,
+    ) -> Option<Arc<LogDb>> {
+        match LogDb::open(data_dir, opt) {
+            Ok(db) => {
+                *self.db.write() = Some(Arc::clone(&db));
+                *opener = None;
+                if self.db_open_failed.swap(false, Ordering::AcqRel) {
+                    crate::log_info!("log archive database opened after earlier failure");
+                }
+                Some(db)
+            }
+            Err(err) => {
+                if err.is_unsupported_schema() {
+                    *opener = None;
+                }
+                if !self.db_open_failed.swap(true, Ordering::AcqRel) {
+                    crate::log_error!(
+                        "opening the log archive database failed; running with file log buffers only until storage recovers",
+                        "error" => err
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    /// Detaches and returns the attached `LogDb` (if ever opened) and clears
+    /// any pending lazy opener so shutdown closes only what was opened.
+    pub fn take_db(&self) -> Option<Arc<LogDb>> {
+        *self.db_opener.lock() = None;
+        self.db.write().take()
     }
 
     /// Enables or removes SQLite archival into `db`.
     pub fn attach_db(&self, db: Option<Arc<LogDb>>) {
+        if db.is_some() {
+            *self.db_opener.lock() = None;
+        }
         *self.db.write() = db;
+    }
+
+    /// Reports whether the dedicated ADR-27 log I/O runtime has been initialized.
+    pub fn has_io(&self) -> bool {
+        self.io.get().is_some()
+    }
+
+    /// Reports whether any active run writer is currently registered.
+    pub fn has_active_writers(&self) -> bool {
+        !self.mu.lock().writers.is_empty()
+    }
+
+    /// Fast peek checking whether `logs/` contains any flat buffer file.
+    pub fn has_buffer_files(&self) -> bool {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|s| buffer_entry(s).is_some())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Notification signaled whenever a writer opens so idle maintenance loops
+    /// can park without periodic timers.
+    pub fn writer_opened_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.writer_opened)
+    }
+
+    fn archiver_idle_exit(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = *self.archiver_idle_exit_override.lock() {
+            return d;
+        }
+        self.profile.archiver_idle_exit()
+    }
+
+    fn sync_timer_idle_exit(&self) -> Option<Duration> {
+        #[cfg(test)]
+        if let Some(opt) = *self.sync_timer_idle_exit_override.lock() {
+            return opt;
+        }
+        self.profile.sync_timer_idle_exit()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_archiver_idle_exit(&self, d: Duration) {
+        *self.archiver_idle_exit_override.lock() = Some(d);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_sync_timer_idle_exit(&self, d: Option<Duration>) {
+        *self.sync_timer_idle_exit_override.lock() = Some(d);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn archiver_worker_count(&self) -> usize {
+        self.mu.lock().archiver.workers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_timer_running(&self) -> bool {
+        self.sync_mu.lock().timer_spawned
+    }
+
+    #[cfg(test)]
+    pub(crate) fn archive_enc_pool_len(&self) -> usize {
+        self.archive_enc_pool.lock().len()
     }
 
     /// Selects strict per-frame fsync (`true`) vs batched group sync (`false`).
@@ -2137,9 +2348,16 @@ impl Store {
         self.capture_failures.load(Ordering::Relaxed)
     }
 
-    /// Reports archive database connection pool statistics.
+    /// Reports archive database connection pool statistics without forcing a
+    /// lazy `LogDb` open.
     pub fn archive_pool_stats(&self) -> Option<(PoolStats, PoolStats)> {
-        self.get_db().map(|db| db.pool_stats())
+        if let Some(db) = self.get_db_attached() {
+            Some(db.pool_stats())
+        } else if self.has_db_configured() {
+            Some((PoolStats::default(), PoolStats::default()))
+        } else {
+            None
+        }
     }
 
     /// Reports how many sealed runs are queued for background archival.
@@ -2437,6 +2655,7 @@ impl Store {
             let mut st = self.mu.lock();
             st.writers.insert(run_id.to_string(), Arc::clone(&writer));
         }
+        self.writer_opened.notify_waiters();
         // Transfer `lock`'s `run_locks` reference directly to `writer` (released
         // on close), avoiding a redundant refs += 1 followed by refs -= 1.
         lock.own_ref = true;
@@ -2473,6 +2692,7 @@ impl Store {
             .lock()
             .writers
             .insert(run_id.to_string(), Arc::clone(&writer));
+        self.writer_opened.notify_waiters();
         writer
     }
 
@@ -2494,7 +2714,8 @@ impl Store {
     /// Threads that async code hands all log file I/O to (ADR-27). Their number
     /// is chosen here at first use; a later change of `durability` keeps it.
     pub fn io(&self) -> &Arc<LogIo> {
-        self.io.get_or_init(|| LogIo::new(self.is_frame_sync()))
+        self.io
+            .get_or_init(|| LogIo::new_with_profile(self.is_frame_sync(), self.profile))
     }
 
     /// Returns `(current, desired)` if the log I/O runtime is already running
@@ -2538,7 +2759,7 @@ impl Store {
                     w.dirty_registered.store(false, Ordering::Release);
                 }
             }
-            let has_db = err.is_ok() && self.get_db().is_some();
+            let has_db = err.is_ok() && self.has_db_configured();
             let mut enqueued = false;
             {
                 let mut st = self.mu.lock();
@@ -2594,10 +2815,12 @@ impl Store {
         }
         if !st.timer_spawned {
             st.timer_spawned = true;
+            let prev = self.sync_thread.lock().take();
             let weak = self.self_weak.clone();
             if let Ok(handle) = thread::Builder::new()
                 .name("minicrond-log-sync".to_string())
-                .spawn(move || sync_timer_loop(weak))
+                .stack_size(self.profile.thread_stack_size())
+                .spawn(move || sync_timer_loop(weak, prev))
             {
                 *self.sync_thread.lock() = Some(handle);
             } else {
@@ -2848,7 +3071,7 @@ impl Store {
 
     /// Starts the background archiver workers (no-op if already running or no DB).
     pub fn start_archiver(&self) {
-        if self.get_db().is_none() {
+        if !self.has_db_configured() {
             return;
         }
         let mut st = self.mu.lock();
@@ -2860,13 +3083,41 @@ impl Store {
         a.queue.clear();
         a.queued.clear();
         a.cancel = CancellationToken::new();
-        for i in 0..ARCHIVE_WORKERS {
+        if self.profile.lazy_idle_archiver() {
+            // Spawn the single archiver worker on demand when the first sealed
+            // run or overflow arrives, and exit it after idle timeout.
+            return;
+        }
+        let n = self.profile.archive_workers();
+        for i in 0..n {
             let store = self.arc_self();
             let handle = thread::Builder::new()
                 .name(format!("minicrond-archiver-{i}"))
-                .spawn(move || store.archive_loop())
+                .stack_size(self.profile.thread_stack_size())
+                .spawn(move || store.archive_loop(None))
                 .expect("spawn archiver worker");
             a.workers.push(handle);
+        }
+    }
+
+    fn ensure_archiver_worker_locked(&self, a: &mut ArchiverState) {
+        if !self.profile.lazy_idle_archiver() || !a.running || !a.workers.is_empty() {
+            return;
+        }
+        let prev = a.prev_worker.take();
+        let store = self.arc_self();
+        match thread::Builder::new()
+            .name("minicrond-archiver-0".to_string())
+            .stack_size(self.profile.thread_stack_size())
+            .spawn(move || store.archive_loop(prev))
+        {
+            Ok(handle) => a.workers.push(handle),
+            Err(err) => {
+                crate::log_error!(
+                    "spawning lazy log archiver thread failed; buffers will be archived on the next pass",
+                    "error" => err
+                );
+            }
         }
     }
 
@@ -2883,28 +3134,42 @@ impl Store {
         let (workers, archiver_cancel) = {
             let mut st = self.mu.lock();
             if !st.archiver.running {
+                let prev = st.archiver.prev_worker.take();
                 drop(st);
+                if let Some(h) = prev {
+                    let _ = join_workers_with_cancel(vec![h], cancel, || {});
+                }
                 self.stop_sync_timer(cancel);
                 return match sync_err {
                     Some(e) => Err(e),
                     None => Ok(()),
                 };
             }
+            if !st.archiver.queue.is_empty() && st.archiver.workers.is_empty() {
+                self.ensure_archiver_worker_locked(&mut st.archiver);
+            }
             st.archiver.running = false;
             st.archiver.sealed.clear();
             st.archiver.sealed_bytes = 0;
-            let workers = std::mem::take(&mut st.archiver.workers);
+            let mut workers = std::mem::take(&mut st.archiver.workers);
+            if let Some(prev) = st.archiver.prev_worker.take() {
+                workers.push(prev);
+            }
             let archiver_cancel = st.archiver.cancel.clone();
             self.archiver_cond.notify_all();
             (workers, archiver_cancel)
         };
 
-        let timed_out = join_workers_with_cancel(workers, cancel, || {
-            archiver_cancel.cancel();
-            self.archiver_cond.notify_all();
-            self.released.notify_all();
-            self.archive_slots.notify_all();
-        });
+        let timed_out = if workers.is_empty() {
+            false
+        } else {
+            join_workers_with_cancel(workers, cancel, || {
+                archiver_cancel.cancel();
+                self.archiver_cond.notify_all();
+                self.released.notify_all();
+                self.archive_slots.notify_all();
+            })
+        };
         archiver_cancel.cancel();
         if timed_out {
             self.stop_sync_timer(cancel);
@@ -2973,6 +3238,7 @@ impl Store {
             if !a.running || (a.queue.is_empty() && a.busy == 0) {
                 return;
             }
+            self.ensure_archiver_worker_locked(a);
             a.flush = true;
             self.archiver_cond.notify_all();
         }
@@ -2999,7 +3265,7 @@ impl Store {
             if let Some(run) = r {
                 let img_len = run.image.len() as i64;
                 if !a.sealed.contains_key(run_id)
-                    && a.sealed_bytes + img_len <= MAX_SEALED_IMAGES
+                    && a.sealed_bytes + img_len <= self.profile.max_sealed_images()
                 {
                     a.sealed_bytes += img_len;
                     a.sealed.insert(run_id.to_string(), run);
@@ -3026,6 +3292,7 @@ impl Store {
                 a.queue.push_back(run_id.to_string());
             }
         }
+        self.ensure_archiver_worker_locked(a);
         // Only wake an archiver worker when transitioning empty -> non-empty,
         // reaching a full multi-run batch, flushing on group sync, handling
         // overflow, or operating in frame_sync mode (0 linger).
@@ -3040,7 +3307,10 @@ impl Store {
         queued
     }
 
-    fn archive_loop(&self) {
+    fn archive_loop(&self, prev_worker: Option<JoinHandle<()>>) {
+        if let Some(prev) = prev_worker {
+            let _ = prev.join();
+        }
         loop {
             let (batch, sweep, cancel) = {
                 let mut st = self.mu.lock();
@@ -3082,6 +3352,29 @@ impl Store {
                     if !st.archiver.running {
                         // Stopping: queue is empty or shutdown deadline passed.
                         return;
+                    }
+                    if self.profile.lazy_idle_archiver() {
+                        let idle_wait = self.archiver_idle_exit();
+                        let res = self.archiver_cond.wait_for(&mut st, idle_wait);
+                        if res.timed_out()
+                            && st.archiver.running
+                            && st.archiver.queue.is_empty()
+                            && !st.archiver.overflow
+                            && !st.archiver.sweeping
+                            && st.archiver.busy == 0
+                        {
+                            if let Some(h) = st.archiver.workers.pop() {
+                                st.archiver.prev_worker = Some(h);
+                            }
+                            drop(st);
+                            self.archive_enc_pool.lock().clear();
+                            if let Some(db) = self.get_db_attached() {
+                                db.shrink_idle();
+                            }
+                            self.profile.maybe_trim_allocator();
+                            return;
+                        }
+                        continue;
                     }
                     // Completely idle: sleep on Condvar — zero polling, zero wakeups.
                     self.archiver_cond.wait(&mut st);
@@ -3171,7 +3464,7 @@ impl Store {
     }
 
     fn archive_short_runs(&self, cancel: &CancellationToken, ids: &[String]) -> Vec<String> {
-        let Some(db) = self.get_db() else {
+        let Some(db) = self.ensure_db() else {
             return ids.to_vec();
         };
         let Ok(_slot) = self.archive_slots.acquire(Some(cancel)) else {
@@ -3416,7 +3709,7 @@ impl Store {
         }
         {
             let mut pool = self.archive_enc_pool.lock();
-            if pool.len() < ARCHIVE_WORKERS {
+            if pool.len() < self.profile.archive_workers() {
                 pool.push(entry);
             }
         }
@@ -3592,7 +3885,7 @@ impl Store {
         if is_canceled(cancel) {
             return Err(LogStoreError::Canceled);
         }
-        let Some(db) = self.get_db() else {
+        let Some(db) = self.ensure_db() else {
             return Ok(false);
         };
         let file_min = self.file_chunk_min();
@@ -3688,7 +3981,7 @@ impl Store {
         base: &Path,
         extra: &[ChunkFile],
     ) -> Result<(), LogStoreError> {
-        let Some(db) = self.get_db() else {
+        let Some(db) = self.ensure_db() else {
             return Ok(());
         };
         let (idx, sealed) = read_orphan_index(base)?;
@@ -3897,7 +4190,7 @@ impl Store {
     /// Periodic checkpoint for all open writers (workers): seals & archives
     /// completed chunks and releases encoders back to plain mode.
     pub fn flush_active(&self, cancel: Option<&CancellationToken>) -> Result<(), LogStoreError> {
-        if self.get_db().is_none() {
+        if !self.has_db_configured() {
             return Ok(());
         }
         let ids: Vec<String> = self.mu.lock().writers.keys().cloned().collect();
@@ -3921,10 +4214,13 @@ impl Store {
     /// Sweeps inactive buffers into the archive, salvaging crash-orphaned chunks
     /// and quarantining corrupt chunks/buffers.
     pub fn archive_orphans(&self, cancel: Option<&CancellationToken>) -> Result<(), LogStoreError> {
-        if self.get_db().is_none() {
+        if !self.has_db_configured() {
             return Ok(());
         }
         let runs = self.list_buffers(false)?;
+        if runs.is_empty() {
+            return Ok(());
+        }
         let mut errs: Vec<String> = Vec::new();
         for r in runs {
             if is_canceled(cancel) {
@@ -4013,7 +4309,22 @@ impl Store {
         &self,
         cancel: Option<&CancellationToken>,
     ) -> Result<(), LogStoreError> {
-        let Some(db) = self.get_db() else {
+        let db = if let Some(db) = self.get_db_attached() {
+            db
+        } else if let Some(data_dir) = self.lazy_db_dir() {
+            let files_dir = data_dir.join(logdb::FILES_DIR_NAME);
+            let has_entries = fs::read_dir(&files_dir)
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some();
+            if !has_entries {
+                return Ok(());
+            }
+            let Some(db) = self.ensure_db_if_exists() else {
+                return Ok(());
+            };
+            db
+        } else {
             return Ok(());
         };
         let runs = match fs::read_dir(db.files_dir()) {
@@ -4272,7 +4583,7 @@ impl Store {
             ..Default::default()
         };
         let mut errs: Vec<String> = Vec::new();
-        if let Some(db) = self.get_db() {
+        if let Some(db) = self.get_db_attached() {
             match db.file_bytes() {
                 Ok((db_b, wal_b)) => {
                     u.archive_bytes = db_b + wal_b + db.chunk_file_bytes();
@@ -4283,6 +4594,14 @@ impl Store {
                     u.archive_bytes = db.chunk_file_bytes();
                 }
             }
+        } else if let Some(data_dir) = self.lazy_db_dir() {
+            let db_path = data_dir.join("minicrond-logs.db");
+            let db_b = fs::metadata(&db_path).map_or(0, |m| m.len() as i64);
+            let wal_b = fs::metadata(data_dir.join("minicrond-logs.db-wal"))
+                .map_or(0, |m| m.len() as i64);
+            let files_b = measure_dir_bytes(&data_dir.join(logdb::FILES_DIR_NAME));
+            u.archive_bytes = db_b + wal_b + files_b;
+            u.archive_wal_bytes = wal_b;
         }
         let (qb, qe, qo) = quarantine_usage(&self.root.join(QUARANTINE_DIR));
         u.quarantine_bytes = qb;
@@ -4457,7 +4776,7 @@ impl Store {
         st.pressure_passes += 1;
 
         // Stage 1: archived chunks, oldest first, keeping running runs' recent tail.
-        if let Some(db) = self.get_db() {
+        if let Some(db) = self.ensure_db_if_exists() {
             let guard = self.reclaim_guard(&db, cancel);
             let (res, err) = db.prune_oldest(want, guard, cancel);
             if let Some(err) = err {
@@ -4894,7 +5213,7 @@ impl Store {
             }
         };
 
-        if let Some(db) = self.get_db() {
+        if let Some(db) = self.ensure_db_if_exists() {
             let mut more = true;
             db.each_chunk::<LogStoreError, _>(run_id, after, cancel, |c| {
                 if c.file_bytes > 0 {
@@ -4958,7 +5277,7 @@ impl Store {
             if self.active(run_id).is_some() {
                 return Err(LogStoreError::ActiveWriter);
             }
-            if let Some(db) = self.get_db() {
+            if let Some(db) = self.ensure_db_if_exists() {
                 db.delete_run(run_id, cancel)?;
             }
             remove_run(&self.base(run_id), &[])?;
@@ -5008,7 +5327,11 @@ impl Store {
             valid.push(id.to_string());
         }
 
-        let db = self.get_db();
+        let db = if valid.is_empty() {
+            None
+        } else {
+            self.ensure_db_if_exists()
+        };
         let mut batch_failed = false;
         if let (Some(ref db), false) = (&db, valid.is_empty()) {
             if let Err(err) = db.delete_runs(&valid, cancel) {
@@ -5401,7 +5724,7 @@ impl Writer {
         self.store.claim_wait(&self.run_id, cancel)?;
         let res = (|| {
             let through = self.seal_for_archive()?;
-            if through == 0 || self.store.get_db().is_none() {
+            if through == 0 || !self.store.has_db_configured() {
                 return Ok(());
             }
             self.store.archive_writer(cancel, self, through)
@@ -5413,7 +5736,7 @@ impl Writer {
     fn seal_for_archive(&self) -> Result<i32, LogStoreError> {
         let _lock = self.lock_run_timed();
         let mut inner = self.mu.lock();
-        if inner.closed || self.store.get_db().is_none() {
+        if inner.closed || !self.store.has_db_configured() {
             return Ok(0);
         }
         // ADR-21: worker checkpoint resets capture mode to plain and releases encoder.
@@ -6707,6 +7030,8 @@ struct SyncPoolState {
 }
 
 struct SyncPoolInner {
+    max_helpers: usize,
+    stack_size: usize,
     mu: Mutex<SyncPoolState>,
     cond: Condvar,
 }
@@ -6716,17 +7041,19 @@ struct SyncPoolInner {
 /// Replaces per-pass `std::thread::scope` thread creation:
 /// - Caller thread always acts as worker #0, so `items.len() <= 1` executes
 ///   inline with zero mutex locks and zero helper wakeups.
-/// - Up to `SYNC_POOL_HELPERS` (3) helper threads spawn lazily on multi-item
-///   passes and automatically exit after `SYNC_POOL_IDLE_TIMEOUT` (15 s) idle,
+/// - Up to `max_helpers` helper threads spawn lazily on multi-item
+///   passes and automatically exit after `SYNC_POOL_IDLE_TIMEOUT` idle,
 ///   preserving zero idle threads and 0 ctxsw/s on idle daemons.
 struct SyncPool {
     inner: Arc<SyncPoolInner>,
 }
 
 impl SyncPool {
-    fn new() -> Self {
+    fn new(max_helpers: usize, stack_size: usize) -> Self {
         Self {
             inner: Arc::new(SyncPoolInner {
+                max_helpers,
+                stack_size,
                 mu: Mutex::new(SyncPoolState {
                     jobs: VecDeque::new(),
                     live_helpers: 0,
@@ -6749,7 +7076,8 @@ impl SyncPool {
             return job;
         }
 
-        let helpers_wanted = (len - 1).min(SYNC_POOL_HELPERS);
+        let max_helpers = self.inner.max_helpers;
+        let helpers_wanted = (len - 1).min(max_helpers);
         let mut submitted = false;
         {
             let mut st = self.inner.mu.lock();
@@ -6759,11 +7087,12 @@ impl SyncPool {
                 submitted = true;
                 let need_spawn = helpers_wanted
                     .saturating_sub(st.idle_helpers)
-                    .min(SYNC_POOL_HELPERS.saturating_sub(st.live_helpers));
+                    .min(max_helpers.saturating_sub(st.live_helpers));
                 for _ in 0..need_spawn {
                     let inner = Arc::clone(&self.inner);
                     if let Ok(handle) = thread::Builder::new()
                         .name("minicrond-log-fsync".to_string())
+                        .stack_size(self.inner.stack_size)
                         .spawn(move || sync_pool_worker(inner))
                     {
                         st.live_helpers += 1;
@@ -6857,7 +7186,43 @@ fn sync_pool_worker(inner: Arc<SyncPoolInner>) {
     }
 }
 
-fn sync_timer_loop(weak: Weak<Store>) {
+fn measure_dir_bytes(dir: &Path) -> i64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0i64;
+    let mut dirs_seen = 0usize;
+    for entry in entries.flatten() {
+        if dirs_seen >= MAX_ARCHIVE_STAT_DIRS {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_file() {
+            if let Ok(m) = entry.metadata() {
+                total += m.len() as i64;
+            }
+        } else if ft.is_dir() {
+            dirs_seen += 1;
+            if let Ok(sub) = fs::read_dir(entry.path()) {
+                for f in sub.flatten() {
+                    if let Ok(m) = f.metadata() {
+                        if m.is_file() {
+                            total += m.len() as i64;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+fn sync_timer_loop(weak: Weak<Store>, prev: Option<JoinHandle<()>>) {
+    if let Some(h) = prev {
+        let _ = h.join();
+    }
     loop {
         let Some(store) = weak.upgrade() else {
             return;
@@ -6870,8 +7235,21 @@ fn sync_timer_loop(weak: Weak<Store>) {
                 }
                 match st.deadline {
                     None => {
-                        // Idle: sleep indefinitely on Condvar — zero CPU, zero wakeups.
-                        store.sync_cond.wait(&mut st);
+                        if let Some(idle_exit) = store.sync_timer_idle_exit() {
+                            let res = store.sync_cond.wait_for(&mut st, idle_exit);
+                            if res.timed_out()
+                                && !st.stopped
+                                && st.deadline.is_none()
+                                && st.dirty.is_empty()
+                                && st.sealed.is_empty()
+                            {
+                                st.timer_spawned = false;
+                                return;
+                            }
+                        } else {
+                            // Idle: sleep indefinitely on Condvar — zero CPU, zero wakeups.
+                            store.sync_cond.wait(&mut st);
+                        }
                     }
                     Some(dl) => {
                         if Instant::now() >= dl {
@@ -8284,5 +8662,122 @@ mod tests {
             Duration::from_millis(80),
         ));
         assert_eq!(store2.io_thread_mismatch(false), None);
+    }
+
+    #[test]
+    fn minimal_profile_lazy_logdb_idle_archiver_and_sync_timer() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let logs = Store::new_with_profile(data_dir.join("logs"), Profile::Minimal).unwrap();
+        logs.set_lazy_db(
+            data_dir.clone(),
+            sqlite::Options::with_profile("full", Profile::Minimal),
+        );
+        logs.set_group_sync(Duration::from_millis(50), 1 << 20);
+        logs.set_archiver_idle_exit(Duration::from_millis(80));
+        logs.set_sync_timer_idle_exit(Some(Duration::from_millis(80)));
+        logs.start_archiver();
+
+        // At boot under Profile::Minimal: no LogDb opened, no LogIo started,
+        // no archiver workers, no sync timer.
+        assert!(!logs.has_db_attached());
+        assert!(!logs.has_io());
+        assert_eq!(logs.archiver_worker_count(), 0);
+        assert!(!logs.sync_timer_running());
+        assert!(!data_dir.join("minicrond-logs.db").exists());
+        assert!(logs.archive_pool_stats().is_some());
+        assert!(!logs.has_db_attached(), "pool stats must not open LogDb");
+
+        // Reading when minicrond-logs.db doesn't exist must not create it.
+        let empty = logs.read("missing", 0, 10, None).unwrap();
+        assert!(empty.is_empty());
+        assert!(!data_dir.join("minicrond-logs.db").exists());
+
+        // Write and seal a short run: lazily spawns archiver + opens LogDb.
+        let w = logs
+            .open("run-lazy-1", "job-a", "job", WriterOptions::default())
+            .unwrap();
+        w.write(STDOUT, b"hello minimal\n", 0).unwrap();
+        logs.seal("run-lazy-1").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if logs.has_db_attached()
+                && logs.archive_backlog() == 0
+                && !logs.has_buffer_files()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(logs.has_db_attached(), "LogDb must open lazily on first archive");
+        assert!(data_dir.join("minicrond-logs.db").exists());
+
+        // After idle timeout, archiver worker exits, encoder pool clears, and
+        // sync timer exits back to 0 background threads.
+        let idle_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < idle_deadline {
+            if logs.archiver_worker_count() == 0 && !logs.sync_timer_running() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(logs.archiver_worker_count(), 0);
+        assert_eq!(logs.archive_enc_pool_len(), 0);
+        assert!(!logs.sync_timer_running());
+
+        // Archived frame is readable even after archiver exited.
+        let frames = logs.read("run-lazy-1", 0, 10, None).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload, b"hello minimal\n");
+
+        logs.stop_archiver(None).unwrap();
+        if let Some(db) = logs.take_db() {
+            db.close();
+        }
+
+        // Reopen fresh Store with lazy DB against the existing minicrond-logs.db:
+        // 8 concurrent readers must all observe the lazily-opened LogDb without
+        // racing past `db_opener` and returning empty frames.
+        let logs2 = Store::new_with_profile(data_dir.join("logs"), Profile::Minimal).unwrap();
+        logs2.set_lazy_db(
+            data_dir,
+            sqlite::Options::with_profile("full", Profile::Minimal),
+        );
+        assert!(!logs2.has_db_attached());
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut readers = Vec::new();
+        for _ in 0..8 {
+            let l = Arc::clone(&logs2);
+            let b = Arc::clone(&barrier);
+            readers.push(thread::spawn(move || {
+                b.wait();
+                l.read("run-lazy-1", 0, 10, None).unwrap()
+            }));
+        }
+        for r in readers {
+            let frames2 = r.join().unwrap();
+            assert_eq!(frames2.len(), 1);
+            assert_eq!(frames2[0].payload, b"hello minimal\n");
+        }
+        assert!(logs2.has_db_attached());
+        // Verify LogIo blocking threads can drop a minimal ReaderGuard (arms
+        // idle reaper on LogIo's timer driver without panicking).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let l_io = Arc::clone(&logs2);
+        let io_frames = rt.block_on(async move {
+            let l_bg = Arc::clone(&l_io);
+            l_io.io()
+                .spawn_blocking(move || l_bg.read("run-lazy-1", 0, 10, None).unwrap())
+                .await
+                .unwrap()
+        });
+        assert_eq!(io_frames.len(), 1);
+        if let Some(db) = logs2.take_db() {
+            db.close();
+        }
     }
 }

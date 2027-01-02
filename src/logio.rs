@@ -15,6 +15,7 @@ use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::profile::Profile;
 use crate::{log_error, log_warn};
 
 /// Async threads (pipe pumps, system lines, seals) with batched durability. One
@@ -26,6 +27,7 @@ const LOG_THREADS: usize = 1;
 const FRAME_SYNC_LOG_THREADS: usize = 4;
 
 /// Blocking threads: log readers and log maintenance passes. Idle ones exit.
+#[allow(dead_code)]
 const LOG_BLOCKING_THREADS: usize = 8;
 
 /// How long a caller waits for a log before asking whether it makes progress.
@@ -78,21 +80,41 @@ impl LogIo {
     }
 
     pub fn new(frame_sync: bool) -> Arc<Self> {
-        Self::with(Self::threads_for(frame_sync), PROBE_AFTER, STALL_AFTER)
+        Self::new_with_profile(frame_sync, Profile::Default)
+    }
+
+    pub fn new_with_profile(frame_sync: bool, profile: Profile) -> Arc<Self> {
+        Self::with_profile(
+            Self::threads_for(frame_sync),
+            PROBE_AFTER,
+            STALL_AFTER,
+            profile,
+        )
     }
 
     pub fn worker_threads(&self) -> usize {
         self.worker_threads
     }
 
+    #[cfg(test)]
     pub(crate) fn with(threads: usize, probe_after: Duration, stall_after: Duration) -> Arc<Self> {
+        Self::with_profile(threads, probe_after, stall_after, Profile::Default)
+    }
+
+    pub(crate) fn with_profile(
+        threads: usize,
+        probe_after: Duration,
+        stall_after: Duration,
+        profile: Profile,
+    ) -> Arc<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)
-            .max_blocking_threads(LOG_BLOCKING_THREADS)
+            .max_blocking_threads(profile.logio_max_blocking_threads())
             .thread_name("minicrond-log")
-            .thread_stack_size(2 * 1024 * 1024)
-            .thread_keep_alive(Duration::from_secs(10))
+            .thread_stack_size(profile.thread_stack_size())
+            .thread_keep_alive(profile.main_thread_keep_alive(1))
             .enable_io()
+            .enable_time()
             .build()
             .expect("start log threads");
         Arc::new(Self {

@@ -35,6 +35,7 @@ use crate::executor;
 use crate::logdb::LogDb;
 use crate::logstore::{self, Store as LogStore};
 use crate::model::{self, AlertChannel, Definition};
+use crate::profile::Profile;
 use crate::scheduler::Scheduler;
 use crate::sqlite;
 use crate::store::{AlertUpdate, RetentionCandidate, Store};
@@ -46,38 +47,12 @@ use crate::tz::Zone;
 // Constants
 // ============================================================================
 
-/// Overall shutdown budget up to alert drain (reload wait, executor,
-/// supervisor, maintenance, alerts). HTTP cleanup and archiver stop keep small
-/// reserved slices (5s and at least 2s).
-const SHUTDOWN_BUDGET: Duration = Duration::from_secs(45);
-
-/// Default wait bound for maintenance loops after cancellation.
-const DEFAULT_MAINTENANCE_JOIN_BUDGET: Duration = Duration::from_secs(10);
-
-/// Minimum time alert delivery gets to drain at shutdown.
-const ALERT_DRAIN_FLOOR: Duration = Duration::from_secs(5);
-
-/// Maximum time alert delivery gets to drain at shutdown.
-const ALERT_DRAIN_CEIL: Duration = Duration::from_secs(20);
-
-/// Default graceful run stop budget at shutdown before forced kill.
-const DEFAULT_EXECUTOR_SHUTDOWN_BUDGET: Duration = Duration::from_secs(15);
-
 /// Cooldown between log disk-budget passes.
 const DEFAULT_DISK_CHECK_COOLDOWN: Duration = Duration::from_secs(10);
 
 /// Bound on waiting for the reload lock and reading the definitions in one
 /// post-commit reconcile attempt (Go's `reconcileAttemptTimeout`).
 const RECONCILE_PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Bound on closing each database at exit. A stalled disk must not keep the
-/// daemon from exiting.
-const STORE_CLOSE_BUDGET: Duration = Duration::from_secs(10);
-
-/// What the archiver may take past its own deadline at exit.
-const ARCHIVER_STOP_SLACK: Duration = Duration::from_secs(2);
-
-/// Wait at exit for blocking calls that outlived the staged shutdown.
-const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Maximum alert delivery observations parked while awaiting deferred run rows (ADR-16).
 const MAX_PARKED_ALERTS: usize = 256;
@@ -89,40 +64,46 @@ const RETENTION_PAGE_SIZE: usize = 128;
 // CLI Entrypoint
 // ============================================================================
 
-/// Runs the minicrond daemon from the CLI with a CPU-affinity-aware Tokio
-/// runtime and Unix signal handlers (`SIGINT`, `SIGTERM`, `SIGQUIT`, `SIGHUP`).
+/// Runs the minicrond daemon from the CLI with a CPU-affinity- and
+/// profile-aware Tokio runtime and Unix signal handlers (`SIGINT`, `SIGTERM`,
+/// `SIGQUIT`, `SIGHUP`).
 pub fn run_daemon_cli(config_path: PathBuf, data_dir: PathBuf) -> Result<(), String> {
+    let profile = Profile::from_env()?;
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
 
-    let rt = if cpus <= 1 {
+    let rt = if profile.force_current_thread() || cpus <= 1 {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .max_blocking_threads(6)
-            .thread_stack_size(2 * 1024 * 1024)
-            .thread_keep_alive(Duration::from_secs(10))
+            .max_blocking_threads(profile.main_max_blocking_threads(cpus))
+            .thread_stack_size(profile.thread_stack_size())
+            .thread_keep_alive(profile.main_thread_keep_alive(cpus))
             .build()
             .map_err(|e| format!("build tokio runtime: {e}"))?
     } else {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(cpus.min(4))
-            .max_blocking_threads(8)
-            .thread_stack_size(2 * 1024 * 1024)
-            .thread_keep_alive(Duration::from_secs(15))
+            .max_blocking_threads(profile.main_max_blocking_threads(cpus))
+            .thread_stack_size(profile.thread_stack_size())
+            .thread_keep_alive(profile.main_thread_keep_alive(cpus))
             .enable_all()
             .build()
             .map_err(|e| format!("build tokio runtime: {e}"))?
     };
 
-    let res = rt.block_on(run_daemon_with_signals(config_path, data_dir));
+    let res = rt.block_on(run_daemon_with_signals(config_path, data_dir, profile));
     // Dropping the runtime waits without limit for blocking calls. One that is
     // stuck in a stalled disk has used up the shutdown budget already.
-    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    rt.shutdown_timeout(profile.runtime_shutdown_timeout());
     res
 }
 
-async fn run_daemon_with_signals(config_path: PathBuf, data_dir: PathBuf) -> Result<(), String> {
+async fn run_daemon_with_signals(
+    config_path: PathBuf,
+    data_dir: PathBuf,
+    profile: Profile,
+) -> Result<(), String> {
     use tokio::signal::unix::{signal, SignalKind};
 
     let mut sig_int = signal(SignalKind::interrupt())
@@ -135,7 +116,7 @@ async fn run_daemon_with_signals(config_path: PathBuf, data_dir: PathBuf) -> Res
         .map_err(|e| format!("register SIGHUP handler: {e}"))?;
 
     let cancel = CancellationToken::new();
-    let daemon = Daemon::new(config_path, data_dir);
+    let daemon = Daemon::new_with_profile(config_path, data_dir, profile);
 
     let stop_cancel = cancel.clone();
     let stop_task = tokio::spawn(async move {
@@ -440,7 +421,12 @@ impl Drop for DaemonLock {
     }
 }
 
+#[allow(dead_code)]
 fn acquire_lock(data_dir: &Path) -> Result<DaemonLock, String> {
+    acquire_lock_with_options(data_dir, false)
+}
+
+fn acquire_lock_with_options(data_dir: &Path, skip_pid_fsync: bool) -> Result<DaemonLock, String> {
     if let Ok(meta) = fs::symlink_metadata(data_dir) {
         if meta.file_type().is_symlink() {
             return Err("data directory must not be a symlink".to_string());
@@ -499,7 +485,7 @@ fn acquire_lock(data_dir: &Path) -> Result<DaemonLock, String> {
             "data directory is not writable; running without history writes",
             "path" => data_dir.display()
         );
-    } else if let Err(err) = write_lock_pid(&lock_file) {
+    } else if let Err(err) = write_lock_pid(&lock_file, skip_pid_fsync) {
         let _ = flock_unlock(lock_file.as_raw_fd());
         let _ = flock_unlock(dir_file.as_raw_fd());
         return Err(err);
@@ -633,14 +619,16 @@ fn flock_unlock(fd: i32) -> io::Result<()> {
     }
 }
 
-fn write_lock_pid(mut f: &File) -> Result<(), String> {
+fn write_lock_pid(mut f: &File, skip_fsync: bool) -> Result<(), String> {
     f.set_len(0)
         .map_err(|e| format!("truncate daemon lock: {e}"))?;
     f.seek(SeekFrom::Start(0))
         .map_err(|e| format!("seek daemon lock: {e}"))?;
     writeln!(f, "{}", std::process::id()).map_err(|e| format!("write daemon lock pid: {e}"))?;
-    f.sync_all()
-        .map_err(|e| format!("sync daemon lock: {e}"))?;
+    if !skip_fsync {
+        f.sync_all()
+            .map_err(|e| format!("sync daemon lock: {e}"))?;
+    }
     Ok(())
 }
 
@@ -702,8 +690,9 @@ pub struct Daemon {
     config_path: PathBuf,
     data_dir: PathBuf,
     version: String,
+    profile: Profile,
     /// Serializes `reload`, `reconcile`, `save_alert_channel`, and
-    /// `delete_alert_channel`. Shutdown waits for it only within a 5s budget.
+    /// `delete_alert_channel`. Shutdown waits for it only within a bounded budget.
     /// Never acquired by run-completion callbacks.
     reload_mu: AsyncMutex<()>,
     /// Short-held mutex guarding configuration and component handles.
@@ -725,9 +714,19 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Creates a new daemon configured for `config_path` and `data_dir`.
+    /// Creates a new daemon configured for `config_path` and `data_dir` using
+    /// [`Profile::Default`].
     pub fn new(config_path: PathBuf, data_dir: PathBuf) -> Arc<Self> {
-        Self::with_version(config_path, data_dir, crate::VERSION)
+        Self::with_version_and_profile(config_path, data_dir, crate::VERSION, Profile::Default)
+    }
+
+    /// Creates a new daemon configured for `config_path`, `data_dir`, and `profile`.
+    pub fn new_with_profile(
+        config_path: PathBuf,
+        data_dir: PathBuf,
+        profile: Profile,
+    ) -> Arc<Self> {
+        Self::with_version_and_profile(config_path, data_dir, crate::VERSION, profile)
     }
 
     /// Creates a new daemon with an explicit version string (useful for tests).
@@ -736,17 +735,28 @@ impl Daemon {
         data_dir: PathBuf,
         version: impl Into<String>,
     ) -> Arc<Self> {
+        Self::with_version_and_profile(config_path, data_dir, version, Profile::Default)
+    }
+
+    /// Creates a new daemon with an explicit version string and runtime profile.
+    pub fn with_version_and_profile(
+        config_path: PathBuf,
+        data_dir: PathBuf,
+        version: impl Into<String>,
+        profile: Profile,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config_path,
             data_dir,
             version: version.into(),
+            profile,
             reload_mu: AsyncMutex::new(()),
             mu: parking_lot::Mutex::new(DaemonState::default()),
             alerts: parking_lot::RwLock::new(None),
             disk_hint: Arc::new(Notify::new()),
             maint_wake: Arc::new(Notify::new()),
-            executor_shutdown_budget: DEFAULT_EXECUTOR_SHUTDOWN_BUDGET,
-            maintenance_join_budget: DEFAULT_MAINTENANCE_JOIN_BUDGET,
+            executor_shutdown_budget: profile.executor_shutdown_budget(),
+            maintenance_join_budget: profile.maintenance_join_budget(),
             disk_check_cooldown: DEFAULT_DISK_CHECK_COOLDOWN,
             #[cfg(test)]
             extra_maintenance_loop: parking_lot::Mutex::new(None),
@@ -760,17 +770,22 @@ impl Daemon {
         &self.version
     }
 
+    /// Returns the active runtime profile.
+    pub fn profile(&self) -> Profile {
+        self.profile
+    }
+
     /// Runs the full daemon lifecycle until `cancel` is triggered or a fatal
     /// HTTP listener error occurs, always executing staged shutdown before returning.
     pub async fn run(self: &Arc<Self>, cancel: CancellationToken) -> Result<(), String> {
-        let mut lock = acquire_lock(&self.data_dir)?;
+        let mut lock = acquire_lock_with_options(&self.data_dir, self.profile.skip_lock_fsync())?;
         let run_res = self.run_with_lock(cancel).await;
         let release_res = lock.release();
         join_results(run_res, release_res)
     }
 
     async fn run_with_lock(self: &Arc<Self>, cancel: CancellationToken) -> Result<(), String> {
-        let cfg = Config::load(&self.config_path)?;
+        let cfg = Config::load_with_profile(&self.config_path, self.profile)?;
         {
             let mut st = self.mu.lock();
             st.cfg = Some(cfg.clone());
@@ -779,9 +794,7 @@ impl Daemon {
         }
 
         let maintenance_stuck = Arc::new(AtomicBool::new(false));
-        let db_opts = sqlite::Options {
-            synchronous: cfg.storage.synchronous.clone(),
-        };
+        let db_opts = sqlite::Options::with_profile(cfg.storage.synchronous.clone(), self.profile);
 
         let data_dir = self.data_dir.clone();
         let db_opts_store = db_opts.clone();
@@ -802,7 +815,7 @@ impl Daemon {
             let st_close = Arc::clone(&st);
             teardown_step(
                 "close metadata store",
-                STORE_CLOSE_BUDGET,
+                self.profile.store_close_budget(),
                 &maintenance_stuck,
                 move || st_close.close().map_err(|err| err.to_string()),
             )
@@ -820,9 +833,9 @@ impl Daemon {
         db_opts: sqlite::Options,
         maintenance_stuck: Arc<AtomicBool>,
     ) -> Result<(), String> {
-        // ADR-16: startup writes that only maintain history must not keep jobs
-        // and workers from running.
-        {
+        if !self.profile.defer_startup_sweeps() {
+            // ADR-16: startup writes that only maintain history must not keep
+            // jobs and workers from running.
             let st_c = Arc::clone(&st);
             match tokio::task::spawn_blocking(move || st_c.interrupt_alerts()).await {
                 Ok(Ok(())) => {}
@@ -845,34 +858,39 @@ impl Daemon {
         }
 
         let logs_dir = self.data_dir.join("logs");
-        let logs = tokio::task::spawn_blocking(move || LogStore::new(logs_dir))
+        let profile = self.profile;
+        let logs = tokio::task::spawn_blocking(move || LogStore::new_with_profile(logs_dir, profile))
             .await
             .map_err(|e| format!("open logstore task: {e}"))?
             .map_err(|e| e.to_string())?;
 
         // ADR-16: opening/migrating the log archive DB is history; on failure
-        // run with file log buffers alone until the next start.
-        let data_dir_ldb = self.data_dir.clone();
-        let ldb = match tokio::task::spawn_blocking(move || LogDb::open(&data_dir_ldb, db_opts))
-            .await
-        {
-            Ok(Ok(db)) => Some(db),
-            Ok(Err(err)) => {
-                if cancel.is_cancelled() {
-                    return Err("context canceled".to_string());
+        // run with file log buffers alone until the next start. Under
+        // `Profile::Minimal`, defer opening until the first archive/read/prune.
+        let ldb = if self.profile.lazy_logdb() {
+            logs.set_lazy_db(self.data_dir.clone(), db_opts);
+            None
+        } else {
+            let data_dir_ldb = self.data_dir.clone();
+            match tokio::task::spawn_blocking(move || LogDb::open(&data_dir_ldb, db_opts)).await {
+                Ok(Ok(db)) => Some(db),
+                Ok(Err(err)) => {
+                    if cancel.is_cancelled() {
+                        return Err("context canceled".to_string());
+                    }
+                    log_error!(
+                        "opening the log archive database failed; running with file log buffers only until the next start",
+                        "error" => err
+                    );
+                    None
                 }
-                log_error!(
-                    "opening the log archive database failed; running with file log buffers only until the next start",
-                    "error" => err
-                );
-                None
-            }
-            Err(err) => {
-                log_error!(
-                    "opening the log archive database panicked; running with file log buffers only until the next start",
-                    "error" => err
-                );
-                None
+                Err(err) => {
+                    log_error!(
+                        "opening the log archive database panicked; running with file log buffers only until the next start",
+                        "error" => err
+                    );
+                    None
+                }
             }
         };
 
@@ -914,12 +932,13 @@ impl Daemon {
             )
             .await;
 
-        // Step 10: stop archiver with deadline `min(now+10s, max(overall_deadline, now+2s))`.
+        // Step 10: stop archiver with profile-bounded deadline.
         {
             let now = Instant::now();
-            let default_by = now + Duration::from_secs(10);
+            let (arch_floor, arch_ceil) = self.profile.archiver_stop_bounds();
+            let default_by = now + arch_ceil;
             let archive_by = match *shutdown_by.lock() {
-                Some(sb) => default_by.min(sb.max(now + Duration::from_secs(2))),
+                Some(sb) => default_by.min(sb.max(now + arch_floor)),
                 None => default_by,
             };
             let archive_dur = archive_by.saturating_duration_since(now);
@@ -939,7 +958,7 @@ impl Daemon {
             let logs_stop = Arc::clone(&logs);
             let stop_res = teardown_step(
                 "stop log archiver",
-                archive_dur + ARCHIVER_STOP_SLACK,
+                archive_dur + self.profile.archiver_stop_slack(),
                 &maintenance_stuck,
                 move || {
                     logs_stop
@@ -958,14 +977,15 @@ impl Daemon {
             }
         }
 
-        // Step 11a: close logdb if maintenance did not stick.
-        if let Some(db) = ldb {
+        // Step 11a: close logdb (including lazily opened one) if maintenance did not stick.
+        let taken_ldb = logs.take_db();
+        if let Some(db) = ldb.or(taken_ldb) {
             if maintenance_stuck.load(Ordering::Acquire) {
                 log_error!("not closing the log database: a maintenance or shutdown step is still running; SQLite recovers at the next start");
             } else {
                 let _ = teardown_step(
                     "close log database",
-                    STORE_CLOSE_BUDGET,
+                    self.profile.store_close_budget(),
                     &maintenance_stuck,
                     move || {
                         db.close();
@@ -991,13 +1011,14 @@ impl Daemon {
         shutdown_by: Arc<parking_lot::Mutex<Option<Instant>>>,
     ) -> Result<(), String> {
         let max_line = (cfg.logs.max_line.max(0) as usize) << 10;
-        let exec = executor::Service::new(
+        let exec = executor::Service::new_with_profile(
             Arc::clone(&st),
             Arc::clone(&logs),
             cfg.scheduler.max_concurrent_runs.max(0) as usize,
             max_line,
             cfg.scheduler.trusted_path.clone(),
             queue_options(&cfg.queue),
+            self.profile,
         );
         exec.set_shutdown_grace(Duration::from_secs(
             cfg.scheduler.shutdown_grace.max(0) as u64,
@@ -1029,40 +1050,42 @@ impl Daemon {
 
         self.mu.lock().exec = Some(Arc::clone(&exec));
 
-        // Crash recovery (non-fatal on DB error per ADR-16).
-        let recoverable = {
+        let (channels, defs) = if self.profile.defer_startup_sweeps() {
+            // Coalesce startup SQLite bootstrap onto one blocking call to avoid
+            // spawning multiple blocking threads during container boot while
+            // preserving exact ADR-16 per-step non-fatal semantics.
             let st_c = Arc::clone(&st);
-            match tokio::task::spawn_blocking(move || st_c.recoverable()).await {
-                Ok(Ok(runs)) => runs,
-                Ok(Err(err)) => {
-                    if cancel.is_cancelled() {
+            let exec_c = Arc::clone(&exec);
+            let cfg_defs = cfg.definitions();
+            let cancel_c = cancel.clone();
+            tokio::task::spawn_blocking(move || -> Result<(Vec<AlertChannel>, Vec<Definition>), String> {
+                if let Err(err) = st_c.interrupt_alerts() {
+                    if cancel_c.is_cancelled() {
                         return Err("context canceled".to_string());
                     }
                     log_error!(
-                        "reading runs to recover failed; continuing startup",
+                        "marking interrupted alerts failed; continuing startup",
                         "error" => err
                     );
-                    Vec::new()
                 }
-                Err(err) => {
-                    log_error!(
-                        "reading runs to recover panicked; continuing startup",
-                        "error" => err
-                    );
-                    Vec::new()
+                let recoverable = match st_c.recoverable() {
+                    Ok(runs) => runs,
+                    Err(err) => {
+                        if cancel_c.is_cancelled() {
+                            return Err("context canceled".to_string());
+                        }
+                        log_error!(
+                            "reading runs to recover failed; continuing startup",
+                            "error" => err
+                        );
+                        Vec::new()
+                    }
+                };
+                if !recoverable.is_empty() {
+                    exec_c.cleanup_recovered(&recoverable);
                 }
-            }
-        };
-        if !recoverable.is_empty() {
-            let exec_c = Arc::clone(&exec);
-            let _ = tokio::task::spawn_blocking(move || exec_c.cleanup_recovered(&recoverable)).await;
-        }
-        {
-            let st_c = Arc::clone(&st);
-            match tokio::task::spawn_blocking(move || st_c.recover()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if cancel.is_cancelled() {
+                if let Err(err) = st_c.recover() {
+                    if cancel_c.is_cancelled() {
                         return Err("context canceled".to_string());
                     }
                     log_error!(
@@ -1070,47 +1093,22 @@ impl Daemon {
                         "error" => err
                     );
                 }
-                Err(err) => {
-                    log_error!("marking interrupted runs panicked", "error" => err);
-                }
-            }
-        }
-
-        // Load & validate alert channels.
-        let channels = {
-            let st_c = Arc::clone(&st);
-            match tokio::task::spawn_blocking(move || st_c.alert_channels()).await {
-                Ok(Ok(ch)) => ch,
-                Ok(Err(err)) => {
-                    if cancel.is_cancelled() {
-                        return Err("context canceled".to_string());
+                let channels = match st_c.alert_channels() {
+                    Ok(ch) => ch,
+                    Err(err) => {
+                        if cancel_c.is_cancelled() {
+                            return Err("context canceled".to_string());
+                        }
+                        log_error!(
+                            "reading alert channels failed; starting without alert channels",
+                            "error" => err
+                        );
+                        Vec::new()
                     }
-                    log_error!(
-                        "reading alert channels failed; starting without alert channels",
-                        "error" => err
-                    );
-                    Vec::new()
-                }
-                Err(err) => {
-                    log_error!(
-                        "reading alert channels panicked; starting without alert channels",
-                        "error" => err
-                    );
-                    Vec::new()
-                }
-            }
-        };
-        validate_alert_references(&cfg.definitions(), &channels)?;
-
-        // Sync config-owned definitions (non-fatal on DB error per ADR-16).
-        {
-            let st_c = Arc::clone(&st);
-            let cfg_defs = cfg.definitions();
-            match tokio::task::spawn_blocking(move || st_c.sync_config_definitions(&cfg_defs)).await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if cancel.is_cancelled() {
+                };
+                validate_alert_references(&cfg_defs, &channels)?;
+                if let Err(err) = st_c.sync_config_definitions(&cfg_defs) {
+                    if cancel_c.is_cancelled() {
                         return Err("context canceled".to_string());
                     }
                     log_error!(
@@ -1118,42 +1116,180 @@ impl Daemon {
                         "error" => format!("sync config definitions: {err}")
                     );
                 }
-                Err(err) => {
-                    log_error!("syncing config definitions panicked", "error" => err);
+                let defs = match st_c.definitions() {
+                    Ok(d) => d,
+                    Err(err) => {
+                        if cancel_c.is_cancelled() {
+                            return Err("context canceled".to_string());
+                        }
+                        log_error!(
+                            "reading definitions failed; running config definitions only",
+                            "error" => err
+                        );
+                        cfg_defs
+                    }
+                };
+                validate_alert_references(&defs, &channels)?;
+                Ok((channels, defs))
+            })
+            .await
+            .map_err(|e| format!("startup bootstrap task: {e}"))??
+        } else {
+            // Crash recovery (non-fatal on DB error per ADR-16).
+            let recoverable = {
+                let st_c = Arc::clone(&st);
+                match tokio::task::spawn_blocking(move || st_c.recoverable()).await {
+                    Ok(Ok(runs)) => runs,
+                    Ok(Err(err)) => {
+                        if cancel.is_cancelled() {
+                            return Err("context canceled".to_string());
+                        }
+                        log_error!(
+                            "reading runs to recover failed; continuing startup",
+                            "error" => err
+                        );
+                        Vec::new()
+                    }
+                    Err(err) => {
+                        log_error!(
+                            "reading runs to recover panicked; continuing startup",
+                            "error" => err
+                        );
+                        Vec::new()
+                    }
+                }
+            };
+            if !recoverable.is_empty() {
+                let exec_c = Arc::clone(&exec);
+                let _ = tokio::task::spawn_blocking(move || exec_c.cleanup_recovered(&recoverable)).await;
+            }
+            {
+                let st_c = Arc::clone(&st);
+                match tokio::task::spawn_blocking(move || st_c.recover()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        if cancel.is_cancelled() {
+                            return Err("context canceled".to_string());
+                        }
+                        log_error!(
+                            "marking interrupted runs failed; they stay nonterminal until a later start recovers them",
+                            "error" => err
+                        );
+                    }
+                    Err(err) => {
+                        log_error!("marking interrupted runs panicked", "error" => err);
+                    }
                 }
             }
-        }
 
-        // Startup log sweeps via spawn_blocking.
-        {
-            let logs_c = Arc::clone(&logs);
-            let c1 = cancel.clone();
-            match tokio::task::spawn_blocking(move || logs_c.archive_orphans(Some(&c1))).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    log_error!("orphaned log sweep failed", "error" => err);
+            // Load & validate alert channels.
+            let channels = {
+                let st_c = Arc::clone(&st);
+                match tokio::task::spawn_blocking(move || st_c.alert_channels()).await {
+                    Ok(Ok(ch)) => ch,
+                    Ok(Err(err)) => {
+                        if cancel.is_cancelled() {
+                            return Err("context canceled".to_string());
+                        }
+                        log_error!(
+                            "reading alert channels failed; starting without alert channels",
+                            "error" => err
+                        );
+                        Vec::new()
+                    }
+                    Err(err) => {
+                        log_error!(
+                            "reading alert channels panicked; starting without alert channels",
+                            "error" => err
+                        );
+                        Vec::new()
+                    }
                 }
-                Err(err) => {
-                    log_error!("orphaned log sweep panicked", "error" => err);
+            };
+            validate_alert_references(&cfg.definitions(), &channels)?;
+
+            // Sync config-owned definitions (non-fatal on DB error per ADR-16).
+            {
+                let st_c = Arc::clone(&st);
+                let cfg_defs = cfg.definitions();
+                match tokio::task::spawn_blocking(move || st_c.sync_config_definitions(&cfg_defs))
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        if cancel.is_cancelled() {
+                            return Err("context canceled".to_string());
+                        }
+                        log_error!(
+                            "syncing config definitions failed; running the stored definitions",
+                            "error" => format!("sync config definitions: {err}")
+                        );
+                    }
+                    Err(err) => {
+                        log_error!("syncing config definitions panicked", "error" => err);
+                    }
                 }
             }
-        }
-        {
-            let logs_c = Arc::clone(&logs);
-            let c2 = cancel.clone();
-            match tokio::task::spawn_blocking(move || logs_c.sweep_archive_files(Some(&c2))).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    log_error!("archived log file sweep failed", "error" => err);
-                }
-                Err(err) => {
-                    log_error!("archived log file sweep panicked", "error" => err);
+
+            // Startup log sweeps via spawn_blocking.
+            {
+                let logs_c = Arc::clone(&logs);
+                let c1 = cancel.clone();
+                match tokio::task::spawn_blocking(move || logs_c.archive_orphans(Some(&c1))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        log_error!("orphaned log sweep failed", "error" => err);
+                    }
+                    Err(err) => {
+                        log_error!("orphaned log sweep panicked", "error" => err);
+                    }
                 }
             }
-        }
+            {
+                let logs_c = Arc::clone(&logs);
+                let c2 = cancel.clone();
+                match tokio::task::spawn_blocking(move || logs_c.sweep_archive_files(Some(&c2)))
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        log_error!("archived log file sweep failed", "error" => err);
+                    }
+                    Err(err) => {
+                        log_error!("archived log file sweep panicked", "error" => err);
+                    }
+                }
+            }
+
+            let defs = {
+                let st_c = Arc::clone(&st);
+                match tokio::task::spawn_blocking(move || st_c.definitions()).await {
+                    Ok(Ok(d)) => d,
+                    Ok(Err(err)) => {
+                        if cancel.is_cancelled() {
+                            return Err("context canceled".to_string());
+                        }
+                        log_error!(
+                            "reading definitions failed; running config definitions only",
+                            "error" => err
+                        );
+                        cfg.definitions()
+                    }
+                    Err(err) => {
+                        log_error!(
+                            "reading definitions panicked; running config definitions only",
+                            "error" => err
+                        );
+                        cfg.definitions()
+                    }
+                }
+            };
+            validate_alert_references(&defs, &channels)?;
+            (channels, defs)
+        };
 
         // Create Scheduler, Supervisor, and API Server.
-        let sched = Scheduler::new(Arc::clone(&st), Arc::clone(&exec));
+        let sched = Scheduler::new_with_profile(Arc::clone(&st), Arc::clone(&exec), self.profile);
         let superv = {
             let weak = Arc::downgrade(self);
             Supervisor::new(
@@ -1198,8 +1334,10 @@ impl Daemon {
             guard.api = Some(Arc::clone(&api_server));
         }
 
-        // Initialize bearer token.
-        {
+        // Initialize bearer token only when TCP is enabled (when TCP is
+        // disabled `initialize_token` is a no-op, so skip spawning a blocking
+        // task on Unix-socket-only sidecars).
+        if cfg.server.tcp_on() {
             let api_c = Arc::clone(&api_server);
             let token = match tokio::task::spawn_blocking(move || api_c.initialize_token()).await {
                 Ok(Ok(tok)) => tok,
@@ -1237,32 +1375,6 @@ impl Daemon {
             }
         }
 
-        // Load all definitions (fallback to config definitions on DB error) & start alert dispatcher.
-        let defs = {
-            let st_c = Arc::clone(&st);
-            match tokio::task::spawn_blocking(move || st_c.definitions()).await {
-                Ok(Ok(d)) => d,
-                Ok(Err(err)) => {
-                    if cancel.is_cancelled() {
-                        return Err("context canceled".to_string());
-                    }
-                    log_error!(
-                        "reading definitions failed; running config definitions only",
-                        "error" => err
-                    );
-                    cfg.definitions()
-                }
-                Err(err) => {
-                    log_error!(
-                        "reading definitions panicked; running config definitions only",
-                        "error" => err
-                    );
-                    cfg.definitions()
-                }
-            }
-        };
-        validate_alert_references(&defs, &channels)?;
-
         let parked_for_disp = Arc::clone(&parked);
         let record_cb: alerts::RecordFunc = Arc::new(move |records: Vec<AlertRecord>| {
             let updates: Vec<AlertUpdate> = records
@@ -1294,6 +1406,7 @@ impl Daemon {
                 &mut maint_handles,
                 &cfg,
                 &st,
+                &logs,
                 &exec,
                 &sched,
                 &superv,
@@ -1302,7 +1415,7 @@ impl Daemon {
             )
             .await;
 
-        let overall_deadline = Instant::now() + SHUTDOWN_BUDGET;
+        let overall_deadline = Instant::now() + self.profile.shutdown_budget();
         *shutdown_by.lock() = Some(overall_deadline);
 
         let shutdown_res = self
@@ -1330,6 +1443,7 @@ impl Daemon {
         maint_handles: &mut Vec<JoinHandle<()>>,
         cfg: &Config,
         st: &Arc<Store>,
+        logs: &Arc<LogStore>,
         exec: &Arc<executor::Service>,
         sched: &Arc<Scheduler>,
         superv: &Arc<Supervisor>,
@@ -1430,6 +1544,78 @@ impl Daemon {
         self.mu.lock().running = true;
         api_server.set_ready(true);
 
+        // Under `Profile::Minimal`, run startup orphan/archive sweeps only
+        // after ready and only when files actually exist on disk.
+        if self.profile.defer_startup_sweeps() {
+            let d = Arc::clone(self);
+            let logs_c = Arc::clone(logs);
+            let c = maint_cancel.clone();
+            maint_handles.push(tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = c.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+                let data_dir = d.data_dir.clone();
+                let logs_peek = Arc::clone(&logs_c);
+                let (has_bufs, has_files) = match tokio::task::spawn_blocking(move || {
+                    (
+                        logs_peek.has_buffer_files(),
+                        has_any_log_archive_files(&data_dir),
+                    )
+                })
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(_) => return,
+                };
+                if c.is_cancelled() {
+                    return;
+                }
+                if has_bufs {
+                    let logs_op = Arc::clone(&logs_c);
+                    let c1 = c.clone();
+                    match logs_c
+                        .io()
+                        .spawn_blocking(move || logs_op.archive_orphans(Some(&c1)))
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            if !c.is_cancelled() {
+                                log_error!("orphaned log sweep failed", "error" => err);
+                            }
+                        }
+                        Err(err) => {
+                            log_error!("orphaned log sweep panicked", "error" => err);
+                        }
+                    }
+                }
+                if has_files && !c.is_cancelled() {
+                    let logs_op = Arc::clone(&logs_c);
+                    let c2 = c.clone();
+                    match logs_c
+                        .io()
+                        .spawn_blocking(move || logs_op.sweep_archive_files(Some(&c2)))
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            if !c.is_cancelled() {
+                                log_error!("archived log file sweep failed", "error" => err);
+                            }
+                        }
+                        Err(err) => {
+                            log_error!("archived log file sweep panicked", "error" => err);
+                        }
+                    }
+                }
+                if (has_bufs || has_files) && !c.is_cancelled() {
+                    d.request_disk_check();
+                }
+            }));
+        }
+
         // Start 4 supervised maintenance loops (+ optional test loop).
         {
             let d = Arc::clone(self);
@@ -1489,6 +1675,7 @@ impl Daemon {
             .unwrap_or_default();
         log_info!(
             "minicrond ready",
+            "profile" => self.profile.as_str(),
             "tcp_enabled" => cfg.server.tcp_on(),
             "bind" => &cfg.server.bind,
             "socket" => socket_display
@@ -1541,8 +1728,10 @@ impl Daemon {
         }
         superv.begin_shutdown();
 
-        // 2. Wait up to 5s for an in-flight reload.
-        let reload_budget = remaining_capped(overall_deadline, Duration::from_secs(5));
+        let stage_cap = self.profile.stage_shutdown_cap();
+
+        // 2. Wait up to stage_cap for an in-flight reload.
+        let reload_budget = remaining_capped(overall_deadline, stage_cap);
         let reload_guard = tokio::time::timeout(reload_budget, self.reload_mu.lock())
             .await
             .ok();
@@ -1554,8 +1743,8 @@ impl Daemon {
         //    scheduler Trigger unblocks with ExecutorError::Shutdown.
         exec.begin_shutdown();
 
-        // 4. Stop scheduler up to 5s, then release reload_mu if held.
-        let sched_budget = remaining_capped(overall_deadline, Duration::from_secs(5));
+        // 4. Stop scheduler up to stage_cap, then release reload_mu if held.
+        let sched_budget = remaining_capped(overall_deadline, stage_cap);
         let sched_c = Arc::clone(&sched);
         let sched_task = tokio::spawn(async move {
             sched_c.stop().await;
@@ -1571,19 +1760,19 @@ impl Daemon {
         }
         drop(reload_guard);
 
-        // 5. Executor shutdown (15s).
+        // 5. Executor shutdown (15s default, 5s minimal).
         let exec_budget = remaining_capped(overall_deadline, self.executor_shutdown_budget);
         if let Err(err) = exec.shutdown(exec_budget).await {
             errs.push(err.to_string());
         }
 
-        // 6. Supervisor shutdown (5s).
-        let super_budget = remaining_capped(overall_deadline, Duration::from_secs(5));
+        // 6. Supervisor shutdown (5s default, 1s minimal).
+        let super_budget = remaining_capped(overall_deadline, stage_cap);
         if let Err(err) = superv.shutdown(super_budget).await {
             errs.push(format!("worker supervision shutdown: {err}"));
         }
 
-        // 7. Join maintenance tasks up to 10s; if stuck, skip closing DBs.
+        // 7. Join maintenance tasks up to budget; if stuck, skip closing DBs.
         if !maint_handles.is_empty() {
             let (joined_tx, joined_rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
@@ -1603,17 +1792,18 @@ impl Daemon {
             }
         }
 
-        // 8. Drain alerts with clamp(remaining, 5s, 20s) on spawn_blocking.
+        // 8. Drain alerts within profile bounds on spawn_blocking.
         let remaining = overall_deadline.saturating_duration_since(Instant::now());
-        let alert_budget = remaining.clamp(ALERT_DRAIN_FLOOR, ALERT_DRAIN_CEIL);
+        let (alert_floor, alert_ceil) = self.profile.alert_drain_bounds();
+        let alert_budget = remaining.clamp(alert_floor, alert_ceil);
         match tokio::task::spawn_blocking(move || dispatcher.close(alert_budget)).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => errs.push(err),
             Err(err) => errs.push(format!("alert dispatcher close task: {err}")),
         }
 
-        // 9. HTTP API shutdown (5s).
-        if let Err(err) = api_server.shutdown(Duration::from_secs(5)).await {
+        // 9. HTTP API shutdown (5s default, 1s minimal).
+        if let Err(err) = api_server.shutdown(stage_cap).await {
             errs.push(err);
         }
 
@@ -1729,7 +1919,7 @@ impl Daemon {
     pub async fn reload(&self) -> Result<(), String> {
         let _guard = self.reload_mu.lock().await;
         let current = self.ready_config()?;
-        let cfg = Config::load(&self.config_path)?;
+        let cfg = Config::load_with_profile(&self.config_path, self.profile)?;
         if let Some(diff) = current.restart_required_diff(&cfg) {
             return Err(diff);
         }
@@ -2045,21 +2235,93 @@ impl Daemon {
     }
 
     async fn retention_loop(&self, cancel: CancellationToken) {
-        self.sweep_retention(&cancel).await;
+        let mut last_mut_seq: Option<u64> = None;
+        let mut last_had_prunable = true;
+
+        if self.profile.defer_startup_sweeps() {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
+
+        let _ = self
+            .maybe_sweep_retention(&cancel, &mut last_mut_seq, &mut last_had_prunable)
+            .await;
+
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Consume the immediate first tick (we just swept).
+        // Consume the immediate first tick (we just checked/swept).
         interval.tick().await;
         loop {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
                 _ = interval.tick() => {
-                    self.sweep_retention(&cancel).await;
-                    self.request_disk_check();
+                    if self
+                        .maybe_sweep_retention(&cancel, &mut last_mut_seq, &mut last_had_prunable)
+                        .await
+                    {
+                        self.request_disk_check();
+                    }
                 }
             }
         }
+    }
+
+    /// Runs `sweep_retention` unless `Profile::Minimal` proves nothing in the
+    /// metadata store can be pruned and no mutation occurred since the last check.
+    /// Returns `true` if a retention sweep ran.
+    async fn maybe_sweep_retention(
+        &self,
+        cancel: &CancellationToken,
+        last_mut_seq: &mut Option<u64>,
+        last_had_prunable: &mut bool,
+    ) -> bool {
+        if !self.profile.is_minimal() {
+            self.sweep_retention(cancel).await;
+            return true;
+        }
+        let Some((st, audit_keep)) = ({
+            let guard = self.mu.lock();
+            match (guard.store.clone(), guard.cfg.as_ref()) {
+                (Some(st), Some(cfg)) => Some((st, cfg.storage.audit_keep.max(0) as usize)),
+                _ => None,
+            }
+        }) else {
+            return false;
+        };
+
+        let seq_before = st.mutations_seq();
+        if *last_mut_seq == Some(seq_before) && !*last_had_prunable {
+            return false;
+        }
+        let st_check = Arc::clone(&st);
+        let has_prunable = tokio::task::spawn_blocking(move || st_check.has_prunable_rows(audit_keep))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(true);
+        if !has_prunable {
+            *last_mut_seq = Some(seq_before);
+            *last_had_prunable = false;
+            return false;
+        }
+
+        self.sweep_retention(cancel).await;
+
+        let seq_after = st.mutations_seq();
+        let st_recheck = Arc::clone(&st);
+        let still_prunable =
+            tokio::task::spawn_blocking(move || st_recheck.has_prunable_rows(audit_keep))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(true);
+        *last_mut_seq = Some(seq_after);
+        *last_had_prunable = still_prunable;
+        true
     }
 
     async fn sweep_retention(&self, cancel: &CancellationToken) {
@@ -2232,9 +2494,31 @@ impl Daemon {
         let Some(logs) = self.mu.lock().logs.clone() else {
             return;
         };
+        let writer_opened = logs.writer_opened_notify();
         let mut interval = self.log_flush_interval();
         let mut next_tick = tokio::time::Instant::now() + interval;
         loop {
+            if self.profile.is_minimal() {
+                let opened = writer_opened.notified();
+                tokio::pin!(opened);
+                opened.as_mut().enable();
+                if !logs.has_active_writers() && !logs.has_buffer_files() {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = self.maint_wake.notified() => {
+                            interval = self.log_flush_interval();
+                            next_tick = tokio::time::Instant::now() + interval;
+                            continue;
+                        }
+                        _ = &mut opened => {
+                            interval = self.log_flush_interval();
+                            next_tick = tokio::time::Instant::now() + interval;
+                            continue;
+                        }
+                    }
+                }
+            }
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
@@ -2246,6 +2530,14 @@ impl Daemon {
                     }
                 }
                 _ = tokio::time::sleep_until(next_tick) => {
+                    if self.profile.is_minimal()
+                        && !logs.has_active_writers()
+                        && !logs.has_buffer_files()
+                    {
+                        interval = self.log_flush_interval();
+                        next_tick = tokio::time::Instant::now() + interval;
+                        continue;
+                    }
                     let start = Instant::now();
                     let logs_c = Arc::clone(&logs);
                     let c1 = cancel.clone();
@@ -2276,6 +2568,7 @@ impl Daemon {
     }
 
     async fn log_prune_loop(&self, cancel: CancellationToken) {
+        let use_timerfd = self.profile.use_realtime_timerfd();
         loop {
             let (clock, tz_name) = {
                 let guard = self.mu.lock();
@@ -2287,6 +2580,33 @@ impl Daemon {
             let now = Utc::now();
             let next = next_daily(now, &clock, &tz_name);
             let until = (next - now).to_std().unwrap_or(Duration::ZERO);
+            if use_timerfd && until > Duration::from_secs(30) {
+                let woke = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = self.maint_wake.notified() => continue,
+                    ok = crate::scheduler::sleep_until_wall_time(next, &cancel, true) => ok,
+                };
+                if !woke {
+                    return;
+                }
+                if Utc::now() < next {
+                    continue;
+                }
+                self.prune_logs(&cancel).await;
+                self.purge_quarantine(&cancel).await;
+                if !self.profile.is_minimal()
+                    || self
+                        .mu
+                        .lock()
+                        .logs
+                        .as_ref()
+                        .is_some_and(|l| l.has_io() || l.has_db_attached())
+                {
+                    self.request_disk_check();
+                }
+                continue;
+            }
             let wait = until.min(Duration::from_secs(3600));
             tokio::select! {
                 biased;
@@ -2305,18 +2625,31 @@ impl Daemon {
     }
 
     async fn prune_logs(&self, cancel: &CancellationToken) {
-        let (ldb, logs, keep_for, max_size) = {
+        let (ldb_opt, logs, keep_for, max_size) = {
             let guard = self.mu.lock();
-            match (guard.ldb.clone(), guard.logs.clone(), guard.cfg.as_ref()) {
-                (Some(ldb), Some(logs), Some(cfg)) => {
-                    (ldb, logs, cfg.logs.db_keep_for, cfg.logs.max_size_bytes())
-                }
+            match (guard.logs.clone(), guard.cfg.as_ref()) {
+                (Some(logs), Some(cfg)) => (
+                    guard.ldb.clone(),
+                    logs,
+                    cfg.logs.db_keep_for,
+                    cfg.logs.max_size_bytes(),
+                ),
                 _ => return,
             }
         };
+        if ldb_opt.is_none()
+            && !logs.has_db_attached()
+            && !self.data_dir.join("minicrond-logs.db").exists()
+        {
+            return;
+        }
         let _timed = TimedGuard::new(Arc::clone(&logs), "log_prune");
         let c = cancel.clone();
+        let logs_c = Arc::clone(&logs);
         let _ = logs.io().spawn_blocking(move || {
+            let Some(ldb) = ldb_opt.or_else(|| logs_c.ensure_db_if_exists()) else {
+                return;
+            };
             struct CompactGuard {
                 ldb: Arc<LogDb>,
                 cancel: CancellationToken,
@@ -2400,6 +2733,12 @@ impl Daemon {
         if !policy.enabled() {
             return;
         }
+        if self.profile.is_minimal()
+            && !logs.has_io()
+            && !logs.root().join(logstore::QUARANTINE_DIR).exists()
+        {
+            return;
+        }
         let _timed = TimedGuard::new(Arc::clone(&logs), "quarantine_purge");
         let c = cancel.clone();
         let logs_c = Arc::clone(&logs);
@@ -2415,7 +2754,25 @@ impl Daemon {
     }
 
     async fn disk_budget_loop(&self, cancel: CancellationToken) {
-        self.request_disk_check(); // one pass at startup
+        if !self.profile.defer_startup_sweeps() {
+            self.request_disk_check(); // one pass at startup
+        } else {
+            let has_budget = self
+                .mu
+                .lock()
+                .cfg
+                .as_ref()
+                .is_some_and(|c| c.logs.disk_budget > 0);
+            if has_budget {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                        self.request_disk_check();
+                    }
+                }
+            }
+        }
         loop {
             tokio::select! {
                 biased;
@@ -2629,6 +2986,13 @@ fn remaining_capped(overall_deadline: Instant, stage_cap: Duration) -> Duration 
     overall_deadline
         .saturating_duration_since(Instant::now())
         .min(stage_cap)
+}
+
+fn has_any_log_archive_files(data_dir: &Path) -> bool {
+    fs::read_dir(data_dir.join(crate::logdb::FILES_DIR_NAME))
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some()
 }
 
 fn join_results(a: Result<(), String>, b: Result<(), String>) -> Result<(), String> {
@@ -3391,12 +3755,13 @@ tcp_enabled = false
             config_path: cfg_path,
             data_dir,
             version: "test".to_string(),
+            profile: Profile::Default,
             reload_mu: AsyncMutex::new(()),
             mu: parking_lot::Mutex::new(DaemonState::default()),
             alerts: parking_lot::RwLock::new(None),
             disk_hint: Arc::new(Notify::new()),
             maint_wake: Arc::new(Notify::new()),
-            executor_shutdown_budget: DEFAULT_EXECUTOR_SHUTDOWN_BUDGET,
+            executor_shutdown_budget: Profile::Default.executor_shutdown_budget(),
             maintenance_join_budget: Duration::from_millis(250),
             disk_check_cooldown: DEFAULT_DISK_CHECK_COOLDOWN,
             extra_maintenance_loop: parking_lot::Mutex::new(None),
@@ -3460,13 +3825,14 @@ tcp_enabled = false
             config_path: cfg_path.clone(),
             data_dir,
             version: "test".to_string(),
+            profile: Profile::Default,
             reload_mu: AsyncMutex::new(()),
             mu: parking_lot::Mutex::new(DaemonState::default()),
             alerts: parking_lot::RwLock::new(None),
             disk_hint: Arc::new(Notify::new()),
             maint_wake: Arc::new(Notify::new()),
             executor_shutdown_budget: Duration::from_secs(1),
-            maintenance_join_budget: DEFAULT_MAINTENANCE_JOIN_BUDGET,
+            maintenance_join_budget: Profile::Default.maintenance_join_budget(),
             disk_check_cooldown: DEFAULT_DISK_CHECK_COOLDOWN,
             extra_maintenance_loop: parking_lot::Mutex::new(None),
             disk_pass_hook: parking_lot::Mutex::new(None),
@@ -3504,5 +3870,144 @@ tcp_enabled = false
         let _ = tokio::time::timeout(Duration::from_secs(5), reload_handle)
             .await
             .expect("reload never returned after shutdown");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_minimal_profile_lifecycle_lazy_subsystems_schema_and_bounded_shutdown() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("minicrond.toml");
+        let data_dir = tmp.path().join("data");
+        write_config(
+            &cfg_path,
+            r#"
+[server]
+tcp_enabled = false
+unix_socket = true
+
+[defaults]
+env_base = "inherit"
+
+[[job]]
+name = "zz-daily"
+schedule = "0 3 * * *"
+command = "echo daily"
+"#,
+        );
+
+        let d = Daemon::new_with_profile(cfg_path.clone(), data_dir.clone(), Profile::Minimal);
+        let cancel = CancellationToken::new();
+        let d_run = Arc::clone(&d);
+        let c_run = cancel.clone();
+        let mut done = tokio::spawn(async move { d_run.run(c_run).await });
+        wait_until_ready(&d, &mut done).await;
+
+        // While idle under Profile::Minimal: LogIo is not started, LogDb is not
+        // opened, and minicrond-logs.db is not even created on disk.
+        let logs = d.mu.lock().logs.clone().unwrap();
+        assert!(!logs.has_io(), "idle minimal daemon must not spawn LogIo");
+        assert!(!logs.has_db_attached(), "idle minimal daemon must not open LogDb");
+        assert!(!data_dir.join("minicrond-logs.db").exists());
+
+        // Reload works cleanly without spurious restart_required_diff.
+        d.reload().await.expect("minimal profile reload");
+
+        // Verify metadata DB schema identity (exact 10 tables, MCRN app_id, v1).
+        let db_path = data_dir.join("minicrond.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let (app_id, ver) = sqlite::schema_id(&conn).unwrap();
+        assert_eq!(app_id, sqlite::METADATA_APP_ID);
+        assert_eq!(ver, sqlite::SCHEMA_VERSION);
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap();
+        let tables: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            tables,
+            vec![
+                "alert_channels",
+                "alert_deliveries",
+                "audit",
+                "definition_revisions",
+                "definitions",
+                "exec_queue",
+                "idempotency",
+                "meta",
+                "runs",
+                "schedule_state",
+            ]
+        );
+        drop(stmt);
+        drop(conn);
+
+        // Trigger the job over the real Unix socket and verify /healthz,
+        // /api/v1/jobs, log capture, and lazy archival work cleanly.
+        let sock = data_dir.join("minicrond.sock");
+        let (st_hz, hz_body) = unix_http_request(&sock, "GET", "/healthz", None).await;
+        assert_eq!(st_hz, 200);
+        assert_eq!(hz_body, "ok\n");
+        let (st_jobs, _) = unix_http_request(&sock, "GET", "/api/v1/jobs", None).await;
+        assert_eq!(st_jobs, 200);
+        let (st_create, create_body) = unix_http_request(
+            &sock,
+            "POST",
+            "/api/v1/jobs",
+            Some(r#"{"name":"user-echo","kind":"job","command":"echo minimal-ok"}"#),
+        )
+        .await;
+        assert_eq!(st_create, 200, "body={create_body}");
+        let (st_trig, trig_body) =
+            unix_http_request(&sock, "POST", "/api/v1/jobs/user-echo/trigger", None).await;
+        assert_eq!(st_trig, 202, "body={trig_body}");
+        let trig_json: serde_json::Value = serde_json::from_str(&trig_body).unwrap();
+        let run_id = trig_json["run_id"].as_str().unwrap().to_string();
+
+        let exec = d.mu.lock().exec.clone().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), exec.wait_run(&run_id))
+            .await
+            .expect("triggered run finishes");
+        let (st_log, log_body) = unix_http_request(
+            &sock,
+            "GET",
+            &format!("/api/v1/runs/{run_id}/log"),
+            None,
+        )
+        .await;
+        assert_eq!(st_log, 200, "body={log_body}");
+        assert!(log_body.contains("bWluaW1hbC1vaw"), "body={log_body}");
+
+        // Add an uncooperative worker (ignores SIGTERM, grace=30s) and verify
+        // Profile::Minimal's default shutdown_grace=5s + 7s budget stops cleanly < 8s.
+        write_config(
+            &cfg_path,
+            r#"
+[server]
+tcp_enabled = false
+unix_socket = true
+
+[[worker]]
+name = "stubborn"
+command = "trap '' TERM; sleep 60"
+grace = 30
+"#,
+        );
+        d.reload().await.expect("reload stubborn worker");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let stop_start = Instant::now();
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(8), done)
+            .await
+            .expect("minimal shutdown must finish inside 8s container grace window")
+            .expect("join daemon");
+        assert!(res.is_ok(), "clean minimal shutdown failed: {res:?}");
+        assert!(
+            stop_start.elapsed() < Duration::from_secs(7),
+            "minimal shutdown took {:?} (>= 7s)",
+            stop_start.elapsed()
+        );
     }
 }
